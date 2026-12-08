@@ -20,7 +20,6 @@ jobs:
     runs-on: windows-latest
     env:
       FFMPEG_ARCHIVE_URL: https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n9.1-latest-win64-lgpl-shared-9.1.zip
-      FFMPEG_CACHE_DIR: ${{ runner.temp }}\ffmpeg-btbn
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -29,20 +28,22 @@ jobs:
         id: cache-ffmpeg
         uses: actions/cache@v4
         with:
-          path: ${{ env.FFMPEG_CACHE_DIR }}
+          path: ${{ runner.temp }}\ffmpeg-btbn
           key: win64-btbn-ffmpeg-n9.1-lgpl-shared-v1
       - name: Download prebuilt BtbN FFmpeg
         if: steps.cache-ffmpeg.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path $env:FFMPEG_CACHE_DIR | Out-Null
+          $cacheDir = "$env:RUNNER_TEMP\ffmpeg-btbn"
+          New-Item -ItemType Directory -Force -Path $cacheDir | Out-Null
           $zip = "$env:RUNNER_TEMP\ffmpeg.zip"
           Invoke-WebRequest -Uri $env:FFMPEG_ARCHIVE_URL -OutFile $zip
-          Expand-Archive -Path $zip -DestinationPath $env:FFMPEG_CACHE_DIR -Force
+          Expand-Archive -Path $zip -DestinationPath $cacheDir -Force
       - name: Configure FFmpeg and libclang paths
         shell: pwsh
         run: |
-          $root = Get-ChildItem -Path $env:FFMPEG_CACHE_DIR -Directory | Select-Object -First 1 -ExpandProperty FullName
+          $cacheDir = "$env:RUNNER_TEMP\ffmpeg-btbn"
+          $root = Get-ChildItem -Path $cacheDir -Directory | Select-Object -First 1 -ExpandProperty FullName
           echo "FFMPEG_DIR=$root" >> $env:GITHUB_ENV
           echo "$root\bin" >> $env:GITHUB_PATH
           if (-not (Test-Path "C:\Program Files\LLVM\bin\libclang.dll")) {
