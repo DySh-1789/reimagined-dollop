@@ -216,6 +216,9 @@ pub fn show(
     if full_rect.width() < HEADER_W + 40.0 || full_rect.height() < RULER_H + HSCROLL_ROW_H + 28.0 {
         return;
     }
+    // Lock the panel's used height to its exact allocated height so resizable Panel::bottom
+    // neither creeps upward nor shrinks on mouse movement.
+    ui.take_available_height();
 
     state.scroll_secs = state.scroll_secs.max(0.0);
     let canvas_left = full_rect.left() + HEADER_W;
@@ -349,10 +352,11 @@ pub fn show(
 
     ui.separator();
 
-    // 2. Scrollable tracks area (reserve space at the bottom for the horizontal scrollbar)
+    // 2. Scrollable tracks area (reserve exact space at the bottom for the horizontal scrollbar)
     let mut track_slots: Vec<TrackSlot> = Vec::new();
-    let tracks_max_h = (ui.available_height() - HSCROLL_ROW_H).max(24.0);
+    let tracks_max_h = (ui.available_height() - HSCROLL_ROW_H - 2.0).max(16.0);
     let tracks_area = egui::ScrollArea::vertical()
+        .min_scrolled_height(16.0)
         .max_height(tracks_max_h)
         .auto_shrink([false, false])
         .show(ui, |ui| {
@@ -815,16 +819,14 @@ pub fn show(
         );
     }
 
-    // 7. Interactive horizontal scrollbar along canvas_left..canvas_right
-    let (hscroll_row_rect, _) = ui.allocate_exact_size(
-        Vec2::new(full_rect.width(), HSCROLL_H + 2.0),
-        Sense::hover(),
-    );
+    // 7. Interactive horizontal scrollbar along canvas_left..canvas_right (anchored at full_rect bottom)
+    let track_bottom = full_rect.bottom() - 1.0;
+    let track_top = (track_bottom - HSCROLL_H).max(tracks_clip_rect.bottom() + 2.0);
     let track_rect = Rect::from_min_max(
-        Pos2::new(canvas_left, hscroll_row_rect.top() + 1.0),
-        Pos2::new(canvas_right, hscroll_row_rect.bottom() - 1.0),
+        Pos2::new(canvas_left, track_top),
+        Pos2::new(canvas_right, track_bottom),
     );
-    if track_rect.width() >= 12.0 {
+    if track_rect.width() >= 12.0 && track_rect.height() >= 8.0 {
         let visible_secs = canvas_w / state.px_per_sec.max(1.0);
         let timeline_dur_secs = project.timeline.duration().as_secs_f64() as f32;
         let hscroll_resp = ui.interact(
@@ -1376,5 +1378,198 @@ mod tests {
         // Extending past duration + 10s stretches total_secs via visible_secs + scroll_secs
         let extended = compute_hscroll_metrics(5.0, 10.0, 12.0, 600.0);
         assert!((extended.total_secs - 22.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn resizable_bottom_panel_does_not_creep_or_snap_back_on_mouse_move() {
+        let project = Project::new("Test");
+        let mut playback = PlaybackEngine::new(
+            project.clone(),
+            Box::new(kadr_audio::NullSink::new(48_000)),
+            std::sync::Arc::new(|| {}),
+        );
+        let thumbs = HashMap::new();
+        let waveforms = WaveformCache::default();
+        let mut tl_state = TimelineViewState::default();
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.interaction.resize_grab_radius_side = 6.0);
+
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 900.0));
+        let run_frame = |events: Vec<egui::Event>,
+                         pb: &mut PlaybackEngine,
+                         st: &mut TimelineViewState|
+         -> f32 {
+            let mut h = 0.0;
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                viewports: std::iter::once((
+                    egui::ViewportId::ROOT,
+                    egui::ViewportInfo {
+                        native_pixels_per_point: Some(1.25),
+                        ..Default::default()
+                    },
+                ))
+                .collect(),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                let mut actions = Vec::new();
+                egui::Panel::top("top_bar")
+                    .frame(
+                        egui::Frame::side_top_panel(&ctx.global_style())
+                            .fill(Color32::from_rgb(20, 22, 27)),
+                    )
+                    .show(ui, |ui| {
+                        ui.label("KADR");
+                    });
+
+                let tl_max = (ui.available_rect_before_wrap().height() * 0.75).max(140.0);
+                let resp = egui::Panel::bottom("timeline_panel")
+                    .resizable(true)
+                    .default_size(300.0)
+                    .min_size(140.0)
+                    .max_size(tl_max)
+                    .show_separator_line(true)
+                    .frame(
+                        egui::Frame::side_top_panel(&ctx.global_style())
+                            .fill(Color32::from_rgb(18, 20, 25)),
+                    )
+                    .show(ui, |ui| {
+                        show(
+                            ui,
+                            &project,
+                            pb,
+                            &thumbs,
+                            &waveforms,
+                            None,
+                            None,
+                            st,
+                            &mut actions,
+                        );
+                    });
+                h = resp.response.rect.height();
+
+                egui::CentralPanel::default().show(ui, |_ui| {});
+            });
+            out.textures_delta.clear();
+            h
+        };
+
+        // Initial idle frames + mouse movement must keep height stable at 300.0 (no +2px/frame creep)
+        let mut h = 0.0;
+        for step in 0..30 {
+            h = run_frame(
+                vec![egui::Event::PointerMoved(Pos2::new(
+                    400.0 + step as f32 * 5.0,
+                    200.0,
+                ))],
+                &mut playback,
+                &mut tl_state,
+            );
+        }
+        assert!(
+            (h - 300.0).abs() <= 2.0,
+            "timeline panel crept during mouse move: height={h}"
+        );
+
+        // Drag top border (y = 900 - 300 = 600) up to y = 500 (height = 400)
+        let _ = run_frame(
+            vec![
+                egui::Event::PointerMoved(Pos2::new(500.0, 600.0)),
+                egui::Event::PointerButton {
+                    pos: Pos2::new(500.0, 600.0),
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            &mut playback,
+            &mut tl_state,
+        );
+        let dragged_h = run_frame(
+            vec![egui::Event::PointerMoved(Pos2::new(500.0, 500.0))],
+            &mut playback,
+            &mut tl_state,
+        );
+        assert!(
+            (dragged_h - 400.0).abs() <= 3.0,
+            "dragged height mismatch: {dragged_h}"
+        );
+
+        // Release and move mouse around: height must remain ~400.0 and not snap back
+        let _ = run_frame(
+            vec![egui::Event::PointerButton {
+                pos: Pos2::new(500.0, 500.0),
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            &mut playback,
+            &mut tl_state,
+        );
+        for step in 0..30 {
+            h = run_frame(
+                vec![egui::Event::PointerMoved(Pos2::new(
+                    300.0 + step as f32 * 8.0,
+                    250.0,
+                ))],
+                &mut playback,
+                &mut tl_state,
+            );
+        }
+        assert!(
+            (h - dragged_h).abs() <= 2.0,
+            "timeline panel snapped back after release/mouse move: expected ~{dragged_h}, got {h}"
+        );
+
+        // Also verify dragging DOWN to 200.0 holds without snapping back
+        let top_y = 900.0 - h;
+        let _ = run_frame(
+            vec![
+                egui::Event::PointerMoved(Pos2::new(500.0, top_y)),
+                egui::Event::PointerButton {
+                    pos: Pos2::new(500.0, top_y),
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            &mut playback,
+            &mut tl_state,
+        );
+        let shrunk_h = run_frame(
+            vec![egui::Event::PointerMoved(Pos2::new(500.0, 700.0))],
+            &mut playback,
+            &mut tl_state,
+        );
+        assert!(
+            (shrunk_h - 200.0).abs() <= 3.0,
+            "shrunk height mismatch: {shrunk_h}"
+        );
+        let _ = run_frame(
+            vec![egui::Event::PointerButton {
+                pos: Pos2::new(500.0, 700.0),
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            &mut playback,
+            &mut tl_state,
+        );
+        for step in 0..30 {
+            h = run_frame(
+                vec![egui::Event::PointerMoved(Pos2::new(
+                    200.0 + step as f32 * 6.0,
+                    300.0,
+                ))],
+                &mut playback,
+                &mut tl_state,
+            );
+        }
+        assert!(
+            (h - shrunk_h).abs() <= 2.0,
+            "timeline panel snapped back after shrink/mouse move: expected ~{shrunk_h}, got {h}"
+        );
     }
 }

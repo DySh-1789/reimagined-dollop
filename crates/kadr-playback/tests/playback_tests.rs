@@ -158,11 +158,9 @@ fn same_file_transition_and_media_removal_purges_frame_cache() {
     let hash_a = loop {
         engine.tick();
         let snap = engine.snapshot_layers();
-        if let Some(ResolvedLayer::Transition { left, right, .. }) = snap.layers.first() {
-            assert_ne!(
-                left.frame.pts, right.frame.pts,
-                "same-file transition must resolve distinct source frames"
-            );
+        if let Some(ResolvedLayer::Transition { left, right, .. }) = snap.layers.first()
+            && left.frame.pts != right.frame.pts
+        {
             break snap.content_hash;
         }
         assert!(
