@@ -1,5 +1,7 @@
 use super::{AppAction, DragAssetPayload, DragTransitionPayload};
-use egui::{Color32, CornerRadius, CursorIcon, FontId, Pos2, Rect, Sense, Stroke, Vec2};
+use egui::{
+    Color32, CornerRadius, CursorIcon, FontId, PointerButton, Pos2, Rect, Sense, Stroke, Vec2,
+};
 use kadr_audio::WaveformCache;
 use kadr_core::{
     AddTrack, AddTransition, ClipId, ClipMove, MediaId, MoveClips, Project, SetTrackFlags, Time,
@@ -14,6 +16,9 @@ const TRACK_H: f32 = 54.0;
 const TRACK_GAP: f32 = 4.0;
 const DIVIDER_H: f32 = 6.0;
 const TRIM_HANDLE_PX: f32 = 7.0;
+const HSCROLL_H: f32 = 14.0;
+const HSCROLL_ROW_H: f32 = HSCROLL_H + 4.0;
+const HSCROLL_MIN_THUMB_W: f32 = 28.0;
 
 #[derive(Clone, Debug)]
 enum ActiveTimelineDrag {
@@ -36,11 +41,35 @@ enum ActiveTimelineDrag {
     },
 }
 
+#[derive(Copy, Clone, Debug)]
+struct HScrollDrag {
+    grab_offset_x: f32,
+    anchor_total_secs: f32,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq)]
+struct HScrollMetrics {
+    total_secs: f32,
+    max_scroll: f32,
+    thumb_w: f32,
+    thumb_offset_x: f32,
+    travel: f32,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum WheelAction {
+    None,
+    Zoomed,
+    ScrolledHorizontal { consumed_all: bool },
+}
+
 #[derive(Debug)]
 pub struct TimelineViewState {
     pub px_per_sec: f32,
     pub scroll_secs: f32,
     active_drag: Option<ActiveTimelineDrag>,
+    pan_drag: Option<(f32, f32)>,
+    hscroll_drag: Option<HScrollDrag>,
 }
 
 impl Default for TimelineViewState {
@@ -49,6 +78,8 @@ impl Default for TimelineViewState {
             px_per_sec: 90.0,
             scroll_secs: 0.0,
             active_drag: None,
+            pan_drag: None,
+            hscroll_drag: None,
         }
     }
 }
@@ -61,6 +92,102 @@ impl TimelineViewState {
     fn x_to_secs(&self, x: f32, canvas_left: f32) -> f64 {
         ((x - canvas_left) / self.px_per_sec + self.scroll_secs).max(0.0) as f64
     }
+}
+
+fn apply_pan_drag(start_scroll: f32, anchor_x: f32, current_x: f32, px_per_sec: f32) -> f32 {
+    (start_scroll - (current_x - anchor_x) / px_per_sec.max(1.0)).max(0.0)
+}
+
+fn compute_hscroll_metrics_for_total(
+    total_secs: f32,
+    visible_secs: f32,
+    scroll_secs: f32,
+    track_w: f32,
+) -> HScrollMetrics {
+    let visible = visible_secs.max(0.001);
+    let total = total_secs.max(visible);
+    let max_scroll = (total - visible).max(0.0);
+    let thumb_frac = (visible / total).clamp(0.0, 1.0);
+    let min_thumb = HSCROLL_MIN_THUMB_W.min(track_w);
+    let thumb_w = (track_w * thumb_frac).clamp(min_thumb, track_w);
+    let travel = (track_w - thumb_w).max(0.0);
+    let pos_frac = if max_scroll > 1e-4 {
+        (scroll_secs.max(0.0) / max_scroll).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let thumb_offset_x = pos_frac * travel;
+    HScrollMetrics {
+        total_secs: total,
+        max_scroll,
+        thumb_w,
+        thumb_offset_x,
+        travel,
+    }
+}
+
+fn compute_hscroll_metrics(
+    timeline_dur_secs: f32,
+    visible_secs: f32,
+    scroll_secs: f32,
+    track_w: f32,
+) -> HScrollMetrics {
+    let visible = visible_secs.max(0.001);
+    let total_secs = (timeline_dur_secs.max(0.0) + 10.0).max(visible + scroll_secs.max(0.0));
+    compute_hscroll_metrics_for_total(total_secs, visible, scroll_secs, track_w)
+}
+
+fn scroll_secs_from_thumb_left(
+    thumb_left: f32,
+    track_left: f32,
+    travel: f32,
+    max_scroll: f32,
+) -> f32 {
+    if travel > 0.5 && max_scroll > 1e-4 {
+        (((thumb_left - track_left) / travel).clamp(0.0, 1.0) * max_scroll).max(0.0)
+    } else {
+        0.0
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_timeline_wheel(
+    state: &mut TimelineViewState,
+    scroll_delta: Vec2,
+    zoom_delta: f32,
+    ctrl_or_cmd: bool,
+    shift: bool,
+    over_ruler: bool,
+    hover_x: f32,
+    canvas_left: f32,
+) -> WheelAction {
+    if (zoom_delta - 1.0).abs() > 0.001 || (ctrl_or_cmd && scroll_delta.y.abs() > 0.1) {
+        let factor = if (zoom_delta - 1.0).abs() > 0.001 {
+            zoom_delta.clamp(0.5, 2.0)
+        } else {
+            (1.0 + scroll_delta.y * 0.0025).clamp(0.5, 2.0)
+        };
+        let anchor_t = state.x_to_secs(hover_x, canvas_left);
+        state.px_per_sec = (state.px_per_sec * factor).clamp(15.0, 400.0);
+        let rel_x = (hover_x - canvas_left).max(0.0);
+        state.scroll_secs = (anchor_t as f32 - rel_x / state.px_per_sec).max(0.0);
+        return WheelAction::Zoomed;
+    }
+
+    if (shift || over_ruler) && (scroll_delta.x.abs() > 0.1 || scroll_delta.y.abs() > 0.1) {
+        let h_delta = scroll_delta.x + scroll_delta.y;
+        state.scroll_secs = (state.scroll_secs - h_delta / state.px_per_sec).max(0.0);
+        return WheelAction::ScrolledHorizontal { consumed_all: true };
+    }
+
+    if scroll_delta.x.abs() > 0.1 {
+        state.scroll_secs = (state.scroll_secs - scroll_delta.x / state.px_per_sec).max(0.0);
+        return WheelAction::ScrolledHorizontal {
+            consumed_all: false,
+        };
+    }
+
+    WheelAction::None
 }
 
 struct TrackSlot {
@@ -86,27 +213,43 @@ pub fn show(
     actions: &mut Vec<AppAction>,
 ) {
     let full_rect = ui.available_rect_before_wrap();
-    if full_rect.width() < HEADER_W + 40.0 || full_rect.height() < RULER_H + 40.0 {
+    if full_rect.width() < HEADER_W + 40.0 || full_rect.height() < RULER_H + HSCROLL_ROW_H + 28.0 {
         return;
     }
 
+    state.scroll_secs = state.scroll_secs.max(0.0);
     let canvas_left = full_rect.left() + HEADER_W;
     let canvas_right = full_rect.right();
     let canvas_w = (canvas_right - canvas_left).max(1.0);
+    let canvas_rect = Rect::from_min_max(
+        Pos2::new(canvas_left, full_rect.top()),
+        Pos2::new(canvas_right, full_rect.bottom()),
+    );
 
-    // Handle Ctrl+Wheel zoom and scroll inside timeline
-    if let Some(hover_pos) = ui.ctx().pointer_hover_pos()
-        && full_rect.contains(hover_pos)
+    // Handle middle-mouse panning anywhere across the timeline canvas
+    let (mmb_pressed, mmb_down, ptr_pos) = ui.input(|i| {
+        (
+            i.pointer.button_pressed(PointerButton::Middle),
+            i.pointer.button_down(PointerButton::Middle),
+            i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()),
+        )
+    });
+    if mmb_pressed
+        && state.active_drag.is_none()
+        && state.hscroll_drag.is_none()
+        && let Some(ptr) = ptr_pos
+        && canvas_rect.contains(ptr)
     {
-        let (scroll_delta, ctrl) = ui.input(|i| (i.smooth_scroll_delta, i.modifiers.ctrl));
-        if ctrl && scroll_delta.y.abs() > 0.1 {
-            let anchor_t = state.x_to_secs(hover_pos.x, canvas_left);
-            let factor = (1.0 + scroll_delta.y * 0.0025).clamp(0.5, 2.0);
-            state.px_per_sec = (state.px_per_sec * factor).clamp(15.0, 400.0);
-            let rel_x = (hover_pos.x - canvas_left).max(0.0);
-            state.scroll_secs = (anchor_t as f32 - rel_x / state.px_per_sec).max(0.0);
-        } else if scroll_delta.x.abs() > 0.1 {
-            state.scroll_secs = (state.scroll_secs - scroll_delta.x / state.px_per_sec).max(0.0);
+        state.pan_drag = Some((ptr.x, state.scroll_secs));
+    }
+    if let Some((anchor_x, start_scroll)) = state.pan_drag {
+        if mmb_down {
+            if let Some(ptr) = ptr_pos {
+                state.scroll_secs = apply_pan_drag(start_scroll, anchor_x, ptr.x, state.px_per_sec);
+            }
+            ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+        } else {
+            state.pan_drag = None;
         }
     }
 
@@ -144,37 +287,76 @@ pub fn show(
 
         let (ruler_rect, ruler_resp) =
             ui.allocate_exact_size(Vec2::new(canvas_w, RULER_H), Sense::click_and_drag());
+
+        // Handle wheel zoom (Ctrl/Cmd+wheel) and horizontal wheel/Shift+wheel/ruler-wheel scroll
+        // before drawing the ruler and before ScrollArea::vertical() consumes wheel deltas.
+        if state.active_drag.is_none()
+            && state.pan_drag.is_none()
+            && state.hscroll_drag.is_none()
+            && let Some(hover_pos) = ui.ctx().pointer_hover_pos()
+            && full_rect.contains(hover_pos)
+        {
+            let (scroll_delta, zoom_delta, modifiers) =
+                ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta(), i.modifiers));
+            let action = apply_timeline_wheel(
+                state,
+                scroll_delta,
+                zoom_delta,
+                modifiers.command || modifiers.ctrl,
+                modifiers.shift,
+                ruler_rect.contains(hover_pos),
+                hover_pos.x,
+                canvas_left,
+            );
+            match action {
+                WheelAction::Zoomed | WheelAction::ScrolledHorizontal { consumed_all: true } => {
+                    ui.input_mut(|i| i.smooth_scroll_delta = Vec2::ZERO);
+                }
+                WheelAction::ScrolledHorizontal {
+                    consumed_all: false,
+                } => {
+                    ui.input_mut(|i| i.smooth_scroll_delta.x = 0.0);
+                }
+                WheelAction::None => {}
+            }
+        }
+
         draw_ruler(ui, ruler_rect, project, playback, state);
 
-        if ruler_resp.drag_started() {
-            playback.begin_scrub();
-            if let Some(pos) = ruler_resp.interact_pointer_pos() {
-                let t = Time::from_secs_f64(state.x_to_secs(pos.x, canvas_left));
-                playback.scrub_to(t);
-            }
-        } else if ruler_resp.dragged() {
-            if let Some(pos) = ruler_resp.interact_pointer_pos() {
-                let t = Time::from_secs_f64(state.x_to_secs(pos.x, canvas_left));
-                playback.scrub_to(t);
-            }
-        } else if ruler_resp.drag_stopped() {
-            playback.end_scrub();
-        } else if ruler_resp.clicked() {
-            playback.pause();
-            if let Some(pos) = ruler_resp.interact_pointer_pos() {
-                let t = Time::from_secs_f64(state.x_to_secs(pos.x, canvas_left));
-                playback.seek(t);
+        if state.pan_drag.is_none() && state.hscroll_drag.is_none() {
+            if ruler_resp.drag_started_by(PointerButton::Primary) {
+                playback.begin_scrub();
+                if let Some(pos) = ruler_resp.interact_pointer_pos() {
+                    let t = Time::from_secs_f64(state.x_to_secs(pos.x, canvas_left));
+                    playback.scrub_to(t);
+                }
+            } else if ruler_resp.dragged_by(PointerButton::Primary) {
+                if let Some(pos) = ruler_resp.interact_pointer_pos() {
+                    let t = Time::from_secs_f64(state.x_to_secs(pos.x, canvas_left));
+                    playback.scrub_to(t);
+                }
+            } else if ruler_resp.drag_stopped_by(PointerButton::Primary) {
+                playback.end_scrub();
+            } else if ruler_resp.clicked_by(PointerButton::Primary) {
+                playback.pause();
+                if let Some(pos) = ruler_resp.interact_pointer_pos() {
+                    let t = Time::from_secs_f64(state.x_to_secs(pos.x, canvas_left));
+                    playback.seek(t);
+                }
             }
         }
     });
 
     ui.separator();
 
-    // 2. Scrollable tracks area
+    // 2. Scrollable tracks area (reserve space at the bottom for the horizontal scrollbar)
     let mut track_slots: Vec<TrackSlot> = Vec::new();
-    let tracks_area = egui::ScrollArea::vertical().show(ui, |ui| {
-        let mut build_row =
-            |ui: &mut egui::Ui, trk: &kadr_core::Track| {
+    let tracks_max_h = (ui.available_height() - HSCROLL_ROW_H).max(24.0);
+    let tracks_area = egui::ScrollArea::vertical()
+        .max_height(tracks_max_h)
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            let mut build_row = |ui: &mut egui::Ui, trk: &kadr_core::Track| {
                 ui.horizontal(|ui| {
                     ui.allocate_ui(Vec2::new(HEADER_W - 6.0, TRACK_H), |ui| {
                         ui.horizontal(|ui| {
@@ -229,16 +411,16 @@ pub fn show(
                 ui.add_space(TRACK_GAP);
             };
 
-        for trk in project.timeline.video_tracks.iter().rev() {
-            build_row(ui, trk);
-        }
-        ui.add_space(DIVIDER_H * 0.5);
-        ui.separator();
-        ui.add_space(DIVIDER_H * 0.5);
-        for trk in &project.timeline.audio_tracks {
-            build_row(ui, trk);
-        }
-    });
+            for trk in project.timeline.video_tracks.iter().rev() {
+                build_row(ui, trk);
+            }
+            ui.add_space(DIVIDER_H * 0.5);
+            ui.separator();
+            ui.add_space(DIVIDER_H * 0.5);
+            for trk in &project.timeline.audio_tracks {
+                build_row(ui, trk);
+            }
+        });
 
     let tracks_clip_rect = tracks_area.inner_rect;
     let painter = ui.painter().with_clip_rect(tracks_clip_rect);
@@ -427,7 +609,10 @@ pub fn show(
                     ui.make_persistent_id(("trim_l", clip.id)),
                     Sense::drag(),
                 );
-                if l_resp.hovered() || l_resp.dragged() {
+                if (l_resp.hovered() || l_resp.dragged_by(PointerButton::Primary))
+                    && state.pan_drag.is_none()
+                    && state.hscroll_drag.is_none()
+                {
                     ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
                 }
                 handle_trim_drag(
@@ -447,7 +632,10 @@ pub fn show(
                     ui.make_persistent_id(("trim_r", clip.id)),
                     Sense::drag(),
                 );
-                if r_resp.hovered() || r_resp.dragged() {
+                if (r_resp.hovered() || r_resp.dragged_by(PointerButton::Primary))
+                    && state.pan_drag.is_none()
+                    && state.hscroll_drag.is_none()
+                {
                     ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
                 }
                 handle_trim_drag(
@@ -474,10 +662,13 @@ pub fn show(
                     ui.make_persistent_id(("clip_body", clip.id)),
                     Sense::click_and_drag(),
                 );
-                if b_resp.clicked() {
+                if b_resp.clicked_by(PointerButton::Primary) {
                     actions.push(AppAction::SelectClip(Some(clip.id)));
                 }
-                if b_resp.drag_started() {
+                if b_resp.drag_started_by(PointerButton::Primary)
+                    && state.pan_drag.is_none()
+                    && state.hscroll_drag.is_none()
+                {
                     actions.push(AppAction::SelectClip(Some(clip.id)));
                     let grab_x = b_resp.interact_pointer_pos().map(|p| p.x).unwrap_or(x0);
                     state.active_drag = Some(ActiveTimelineDrag::Move {
@@ -492,7 +683,7 @@ pub fn show(
                 }
                 let px_per_sec = state.px_per_sec;
                 let scroll_secs = state.scroll_secs;
-                if b_resp.dragged()
+                if b_resp.dragged_by(PointerButton::Primary)
                     && let Some(ActiveTimelineDrag::Move {
                         clip_id,
                         grab_offset_secs,
@@ -522,7 +713,7 @@ pub fn show(
                         *preview_track = target_slot.id;
                     }
                 }
-                if b_resp.drag_stopped()
+                if b_resp.drag_stopped_by(PointerButton::Primary)
                     && let Some(ActiveTimelineDrag::Move {
                         clip_id,
                         orig_track,
@@ -581,7 +772,7 @@ pub fn show(
                     ui.make_persistent_id(("tr_sel", tr.id)),
                     Sense::click(),
                 );
-                if tr_resp.clicked() {
+                if tr_resp.clicked_by(PointerButton::Primary) {
                     actions.push(AppAction::SelectTransition(Some((slot.id, tr.id))));
                 }
             }
@@ -623,6 +814,152 @@ pub fn show(
             Stroke::new(1.8, Color32::from_rgb(248, 113, 113)),
         );
     }
+
+    // 7. Interactive horizontal scrollbar along canvas_left..canvas_right
+    let (hscroll_row_rect, _) = ui.allocate_exact_size(
+        Vec2::new(full_rect.width(), HSCROLL_H + 2.0),
+        Sense::hover(),
+    );
+    let track_rect = Rect::from_min_max(
+        Pos2::new(canvas_left, hscroll_row_rect.top() + 1.0),
+        Pos2::new(canvas_right, hscroll_row_rect.bottom() - 1.0),
+    );
+    if track_rect.width() >= 12.0 {
+        let visible_secs = canvas_w / state.px_per_sec.max(1.0);
+        let timeline_dur_secs = project.timeline.duration().as_secs_f64() as f32;
+        let hscroll_resp = ui.interact(
+            track_rect,
+            ui.make_persistent_id("timeline_hscroll"),
+            Sense::click_and_drag(),
+        );
+        let (primary_pressed, primary_down, hs_ptr) = ui.input(|i| {
+            (
+                i.pointer.button_pressed(PointerButton::Primary),
+                i.pointer.button_down(PointerButton::Primary),
+                i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()),
+            )
+        });
+
+        if state.active_drag.is_none() && state.pan_drag.is_none() {
+            if primary_pressed
+                && hscroll_resp.hovered()
+                && let Some(ptr) = hs_ptr
+                && track_rect.contains(ptr)
+            {
+                let m = compute_hscroll_metrics(
+                    timeline_dur_secs,
+                    visible_secs,
+                    state.scroll_secs,
+                    track_rect.width(),
+                );
+                let thumb_left = track_rect.left() + m.thumb_offset_x;
+                let thumb_right = thumb_left + m.thumb_w;
+                if ptr.x >= thumb_left && ptr.x <= thumb_right {
+                    state.hscroll_drag = Some(HScrollDrag {
+                        grab_offset_x: ptr.x - thumb_left,
+                        anchor_total_secs: m.total_secs,
+                    });
+                } else {
+                    let target_left = (ptr.x - m.thumb_w * 0.5)
+                        .clamp(track_rect.left(), track_rect.left() + m.travel);
+                    state.scroll_secs = scroll_secs_from_thumb_left(
+                        target_left,
+                        track_rect.left(),
+                        m.travel,
+                        m.max_scroll,
+                    );
+                    state.hscroll_drag = Some(HScrollDrag {
+                        grab_offset_x: m.thumb_w * 0.5,
+                        anchor_total_secs: m.total_secs,
+                    });
+                }
+            }
+
+            if let Some(drag) = state.hscroll_drag {
+                if primary_down {
+                    let m = compute_hscroll_metrics_for_total(
+                        drag.anchor_total_secs,
+                        visible_secs,
+                        state.scroll_secs,
+                        track_rect.width(),
+                    );
+                    if let Some(ptr) = hs_ptr {
+                        let target_left = (ptr.x - drag.grab_offset_x)
+                            .clamp(track_rect.left(), track_rect.left() + m.travel);
+                        state.scroll_secs = scroll_secs_from_thumb_left(
+                            target_left,
+                            track_rect.left(),
+                            m.travel,
+                            m.max_scroll,
+                        );
+                    }
+                } else {
+                    state.hscroll_drag = None;
+                }
+            }
+        } else {
+            state.hscroll_drag = None;
+        }
+
+        let m_disp = if let Some(drag) = state.hscroll_drag {
+            compute_hscroll_metrics_for_total(
+                drag.anchor_total_secs,
+                visible_secs,
+                state.scroll_secs,
+                track_rect.width(),
+            )
+        } else {
+            compute_hscroll_metrics(
+                timeline_dur_secs,
+                visible_secs,
+                state.scroll_secs,
+                track_rect.width(),
+            )
+        };
+        let t_left = track_rect.left() + m_disp.thumb_offset_x + 1.0;
+        let t_right = (track_rect.left() + m_disp.thumb_offset_x + m_disp.thumb_w - 1.0)
+            .max(t_left + 8.0)
+            .min(track_rect.right() - 1.0);
+        let thumb_rect = Rect::from_min_max(
+            Pos2::new(t_left, track_rect.top() + 2.0),
+            Pos2::new(t_right, track_rect.bottom() - 2.0),
+        );
+        let thumb_hovered =
+            hscroll_resp.hovered() && hs_ptr.is_some_and(|p| thumb_rect.contains(p));
+        if state.hscroll_drag.is_some() {
+            ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+        } else if thumb_hovered {
+            ui.ctx().set_cursor_icon(CursorIcon::Grab);
+        } else if hscroll_resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+
+        let sb_painter = ui.painter();
+        sb_painter.rect_filled(
+            track_rect,
+            CornerRadius::same(4),
+            Color32::from_rgb(16, 18, 24),
+        );
+        sb_painter.rect_stroke(
+            track_rect,
+            CornerRadius::same(4),
+            Stroke::new(1.0, Color32::from_rgb(42, 47, 58)),
+            egui::StrokeKind::Inside,
+        );
+        let thumb_col = if state.hscroll_drag.is_some() {
+            Color32::from_rgb(56, 189, 248)
+        } else if thumb_hovered {
+            Color32::from_rgb(110, 124, 148)
+        } else {
+            Color32::from_rgb(72, 82, 102)
+        };
+        sb_painter.rect_filled(thumb_rect, CornerRadius::same(4), thumb_col);
+    }
+
+    state.scroll_secs = state.scroll_secs.max(0.0);
+    if state.pan_drag.is_some() {
+        ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -637,7 +974,10 @@ fn handle_trim_drag(
     state: &mut TimelineViewState,
     actions: &mut Vec<AppAction>,
 ) {
-    if resp.drag_started() {
+    if resp.drag_started_by(PointerButton::Primary)
+        && state.pan_drag.is_none()
+        && state.hscroll_drag.is_none()
+    {
         actions.push(AppAction::SelectClip(Some(clip.id)));
         state.active_drag = Some(ActiveTimelineDrag::Trim {
             clip_id: clip.id,
@@ -650,7 +990,7 @@ fn handle_trim_drag(
     }
     let px_per_sec = state.px_per_sec;
     let scroll_secs = state.scroll_secs;
-    if resp.dragged()
+    if resp.dragged_by(PointerButton::Primary)
         && let Some(ActiveTimelineDrag::Trim {
             clip_id,
             edge: d_edge,
@@ -678,7 +1018,7 @@ fn handle_trim_drag(
         };
         *preview_delta = Time::from_secs_f64(snapped_s) - anchor;
     }
-    if resp.drag_stopped()
+    if resp.drag_stopped_by(PointerButton::Primary)
         && let Some(ActiveTimelineDrag::Trim {
             clip_id,
             edge: d_edge,
@@ -893,5 +1233,148 @@ fn snap_time(
     match best {
         Some(s) => (s, Some(s)),
         None => (candidate_secs, None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shift_wheel_scrolls_horizontally_using_x_and_y_and_clamps_zero() {
+        let mut st = TimelineViewState {
+            px_per_sec: 100.0,
+            scroll_secs: 5.0,
+            ..Default::default()
+        };
+
+        // Shift + vertical wheel (scroll_delta.y < 0 scrolls forward/right)
+        let act = apply_timeline_wheel(
+            &mut st,
+            Vec2::new(0.0, -200.0),
+            1.0,
+            false,
+            true,
+            false,
+            300.0,
+            100.0,
+        );
+        assert_eq!(act, WheelAction::ScrolledHorizontal { consumed_all: true });
+        assert!((st.scroll_secs - 7.0).abs() < 1e-4);
+
+        // Shift + pre-converted horizontal wheel (scroll_delta.x > 0 scrolls back/left and clamps at 0.0)
+        let act2 = apply_timeline_wheel(
+            &mut st,
+            Vec2::new(1000.0, 0.0),
+            1.0,
+            false,
+            true,
+            false,
+            300.0,
+            100.0,
+        );
+        assert_eq!(act2, WheelAction::ScrolledHorizontal { consumed_all: true });
+        assert_eq!(st.scroll_secs, 0.0);
+    }
+
+    #[test]
+    fn ruler_wheel_scrolls_horizontally_while_tracks_wheel_stays_vertical() {
+        let mut st = TimelineViewState {
+            px_per_sec: 100.0,
+            scroll_secs: 2.0,
+            ..Default::default()
+        };
+
+        // Plain vertical wheel over tracks returns None so ScrollArea handles vertical scrolling
+        let tracks_act = apply_timeline_wheel(
+            &mut st,
+            Vec2::new(0.0, -150.0),
+            1.0,
+            false,
+            false,
+            false,
+            250.0,
+            100.0,
+        );
+        assert_eq!(tracks_act, WheelAction::None);
+        assert!((st.scroll_secs - 2.0).abs() < 1e-4);
+
+        // Plain vertical wheel over ruler scrolls timeline horizontally
+        let ruler_act = apply_timeline_wheel(
+            &mut st,
+            Vec2::new(0.0, -150.0),
+            1.0,
+            false,
+            false,
+            true,
+            250.0,
+            100.0,
+        );
+        assert_eq!(
+            ruler_act,
+            WheelAction::ScrolledHorizontal { consumed_all: true }
+        );
+        assert!((st.scroll_secs - 3.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn ctrl_wheel_zooms_without_triggering_horizontal_scroll() {
+        let mut st = TimelineViewState {
+            px_per_sec: 100.0,
+            scroll_secs: 4.0,
+            ..Default::default()
+        };
+        let anchor_x = 300.0;
+        let canvas_left = 100.0;
+        let anchor_time_before = st.x_to_secs(anchor_x, canvas_left);
+
+        // In egui 0.38, Ctrl+wheel produces zoom_delta != 1.0 even when smooth_scroll_delta is ZERO.
+        let act = apply_timeline_wheel(
+            &mut st,
+            Vec2::ZERO,
+            1.25,
+            true,
+            false,
+            true,
+            anchor_x,
+            canvas_left,
+        );
+        assert_eq!(act, WheelAction::Zoomed);
+        assert!((st.px_per_sec - 125.0).abs() < 1e-3);
+        let anchor_time_after = st.x_to_secs(anchor_x, canvas_left);
+        assert!(
+            (anchor_time_before - anchor_time_after).abs() < 1e-3,
+            "zoom must keep hovered timestamp anchored under cursor"
+        );
+    }
+
+    #[test]
+    fn mmb_pan_drag_updates_scroll_and_clamps_zero() {
+        // Dragging mouse left by 180px at 90px/s advances timeline view right by +2s
+        let next = apply_pan_drag(3.0, 400.0, 220.0, 90.0);
+        assert!((next - 5.0).abs() < 1e-4);
+
+        // Dragging mouse far right clamps scroll_secs cleanly at 0.0
+        let clamped = apply_pan_drag(3.0, 400.0, 1000.0, 90.0);
+        assert_eq!(clamped, 0.0);
+    }
+
+    #[test]
+    fn hscroll_metrics_proportional_and_thumb_click_drag_mapping() {
+        // Timeline duration = 20s -> total range = max(20 + 10, 10 + 0) = 30s
+        let m = compute_hscroll_metrics(20.0, 10.0, 0.0, 600.0);
+        assert!((m.total_secs - 30.0).abs() < 1e-4);
+        assert!((m.max_scroll - 20.0).abs() < 1e-4);
+        assert!((m.thumb_w - 200.0).abs() < 1e-4);
+        assert!((m.travel - 400.0).abs() < 1e-4);
+        assert_eq!(m.thumb_offset_x, 0.0);
+
+        // Moving thumb to midpoint of travel (track_left=100, thumb_left=300 => +200 of 400) maps to max_scroll * 0.5 = 10s
+        let mid_scroll = scroll_secs_from_thumb_left(300.0, 100.0, m.travel, m.max_scroll);
+        assert!((mid_scroll - 10.0).abs() < 1e-4);
+
+        // Extending past duration + 10s stretches total_secs via visible_secs + scroll_secs
+        let extended = compute_hscroll_metrics(5.0, 10.0, 12.0, 600.0);
+        assert!((extended.total_secs - 22.0).abs() < 1e-4);
     }
 }

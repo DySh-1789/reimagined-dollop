@@ -1750,7 +1750,7 @@ dependencies = [
 
 [[package]]
 name = "kadr-app"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "crossbeam-channel",
@@ -1771,7 +1771,7 @@ dependencies = [
 
 [[package]]
 name = "kadr-audio"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "cpal",
  "kadr-core",
@@ -1783,7 +1783,7 @@ dependencies = [
 
 [[package]]
 name = "kadr-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "proptest",
  "ron",
@@ -1794,7 +1794,7 @@ dependencies = [
 
 [[package]]
 name = "kadr-export"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "crossbeam-channel",
  "kadr-audio",
@@ -1808,7 +1808,7 @@ dependencies = [
 
 [[package]]
 name = "kadr-media"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "ffmpeg-next",
  "image",
@@ -1824,7 +1824,7 @@ dependencies = [
 
 [[package]]
 name = "kadr-playback"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "kadr-audio",
  "kadr-core",
@@ -1837,7 +1837,7 @@ dependencies = [
 
 [[package]]
 name = "kadr-render"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "bytemuck",
  "egui-wgpu",
@@ -4501,7 +4501,7 @@ checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 
 [[package]]
 name = "xtask"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
 ]

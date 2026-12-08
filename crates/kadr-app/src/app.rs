@@ -420,6 +420,7 @@ impl KadrApp {
         self.history.clear();
         self.selected_clip = None;
         self.selected_transition = None;
+        self.timeline_state = TimelineViewState::default();
         self.thumbnails.clear();
         self.waveforms.entries.clear();
         self.playback.pause();
@@ -698,10 +699,14 @@ impl eframe::App for KadrApp {
             });
 
         // Bottom timeline
-        egui::Panel::bottom("timeline_panel")
+        let timeline_min_h = 140.0;
+        let timeline_max_h = (ui.available_rect_before_wrap().height() * 0.75).max(timeline_min_h);
+        let timeline_resp = egui::Panel::bottom("timeline_panel")
             .resizable(true)
             .default_size(300.0)
-            .min_size(180.0)
+            .min_size(timeline_min_h)
+            .max_size(timeline_max_h)
+            .show_separator_line(true)
             .frame(
                 egui::Frame::side_top_panel(&ctx.global_style())
                     .fill(Color32::from_rgb(18, 20, 25)),
@@ -719,6 +724,19 @@ impl eframe::App for KadrApp {
                     &mut actions,
                 );
             });
+        let tl_resize_cursor = ctx.output(|o| {
+            matches!(
+                o.cursor_icon,
+                egui::CursorIcon::ResizeVertical
+                    | egui::CursorIcon::ResizeNorth
+                    | egui::CursorIcon::ResizeSouth
+            )
+        });
+        let tl_resize_active = tl_resize_cursor
+            && ctx.input(|i| i.pointer.primary_down())
+            && self.export_dialog.is_none();
+        let tl_resize_hovered =
+            tl_resize_cursor && !tl_resize_active && self.export_dialog.is_none();
 
         // Left Media Pool / Transitions
         egui::Panel::left("media_pool_panel")
@@ -766,6 +784,38 @@ impl eframe::App for KadrApp {
             .show(ui, |ui| {
                 panels::preview::show(ui, &self.project, &mut self.playback, self.preview_tex_id);
             });
+
+        // Highlight the top resize handle of timeline_panel so it stands out cleanly on hover/drag
+        {
+            let tl_rect = timeline_resp.response.rect;
+            let divider_y = tl_rect.top();
+            if tl_resize_active {
+                ui.painter().hline(
+                    tl_rect.x_range(),
+                    divider_y,
+                    egui::Stroke::new(3.0, Color32::from_rgb(56, 189, 248)),
+                );
+            } else if tl_resize_hovered {
+                ui.painter().hline(
+                    tl_rect.x_range(),
+                    divider_y,
+                    egui::Stroke::new(2.5, Color32::from_rgb(96, 165, 250)),
+                );
+            }
+            let pill_col = if tl_resize_active {
+                Color32::from_rgb(56, 189, 248)
+            } else if tl_resize_hovered {
+                Color32::from_rgb(147, 197, 253)
+            } else {
+                Color32::from_rgb(76, 84, 102)
+            };
+            let pill_rect = egui::Rect::from_center_size(
+                egui::pos2(tl_rect.center().x, divider_y),
+                egui::vec2(44.0, 3.0),
+            );
+            ui.painter()
+                .rect_filled(pill_rect, egui::CornerRadius::same(2), pill_col);
+        }
 
         // Process panel actions
         for action in actions {
@@ -845,13 +895,18 @@ fn save_color_image_png(img: &ColorImage, path: &Path) {
 }
 
 fn configure_dark_theme(ctx: &egui::Context) {
-    let mut visuals = egui::Visuals::dark();
-    visuals.panel_fill = Color32::from_rgb(20, 22, 27);
-    visuals.window_fill = Color32::from_rgb(24, 26, 32);
-    visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(28, 31, 38);
-    visuals.widgets.inactive.bg_fill = Color32::from_rgb(38, 42, 52);
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(50, 56, 70);
-    visuals.widgets.active.bg_fill = Color32::from_rgb(56, 189, 248);
-    visuals.selection.bg_fill = Color32::from_rgb(37, 99, 235);
-    ctx.set_visuals(visuals);
+    ctx.global_style_mut(|style| {
+        let visuals = &mut style.visuals;
+        *visuals = egui::Visuals::dark();
+        visuals.panel_fill = Color32::from_rgb(20, 22, 27);
+        visuals.window_fill = Color32::from_rgb(24, 26, 32);
+        visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(28, 31, 38);
+        visuals.widgets.noninteractive.bg_stroke =
+            egui::Stroke::new(1.0, Color32::from_rgb(52, 58, 72));
+        visuals.widgets.inactive.bg_fill = Color32::from_rgb(38, 42, 52);
+        visuals.widgets.hovered.bg_fill = Color32::from_rgb(50, 56, 70);
+        visuals.widgets.active.bg_fill = Color32::from_rgb(56, 189, 248);
+        visuals.selection.bg_fill = Color32::from_rgb(37, 99, 235);
+        style.interaction.resize_grab_radius_side = 6.0;
+    });
 }
