@@ -213,3 +213,99 @@ fn avg_yuv_to_rgb(vf: &VideoFrame) -> (f64, f64, f64) {
     let n = (w * h) as f64;
     (sr / n, sg / n, sb / n)
 }
+
+#[test]
+fn e2e_export_same_file_transition_unused_media_and_cancel_cleanup() {
+    let bars = probe(&fixture("clip_bars_60fps.mp4")).unwrap();
+    let bars_id = bars.id;
+
+    let mut proj = Project::new("same_file_e2e");
+    proj.settings.width = 320;
+    proj.settings.height = 180;
+    proj.settings.fps = Rational::fps(30, 1);
+
+    let mut hist = History::new();
+    hist.execute(&mut proj, Box::new(ImportMedia::new(bars)))
+        .unwrap();
+
+    // Add an unused missing file into the media pool — export must ignore it completely.
+    let unused_missing = MediaAsset {
+        id: MediaId::new(),
+        name: "missing_unused.mp4".into(),
+        path: PathBuf::from("/tmp/definitely_missing_kadr_unused_asset.mp4"),
+        duration: Time::from_secs_f64(5.0),
+        video: Some(VideoStreamInfo {
+            stream_index: StreamIndex(0),
+            width: 320,
+            height: 180,
+            fps: Rational::fps(30, 1),
+            rotation_deg: 0,
+            is_vfr: false,
+            color: ColorInfo::default(),
+        }),
+        audio: Some(AudioStreamInfo {
+            stream_index: StreamIndex(1),
+            sample_rate: 48_000,
+            channels: 2,
+        }),
+        is_image: false,
+    };
+    hist.execute(&mut proj, Box::new(ImportMedia::new(unused_missing)))
+        .unwrap();
+
+    let v1 = proj.timeline.video_tracks[0].id;
+    let c1 = Clip::new(
+        bars_id,
+        StreamIndex(0),
+        Time::ZERO,
+        Time::from_secs_f64(0.2),
+        Time::from_secs_f64(0.7),
+    );
+    let c2 = Clip::new(
+        bars_id,
+        StreamIndex(0),
+        Time::from_secs_f64(0.7),
+        Time::from_secs_f64(1.1),
+        Time::from_secs_f64(0.7),
+    );
+    let c1_id = c1.id;
+    let c2_id = c2.id;
+    hist.execute(&mut proj, Box::new(AddClips::new(vec![(v1, c1), (v1, c2)])))
+        .unwrap();
+    hist.execute(
+        &mut proj,
+        Box::new(AddTransition::new(
+            v1,
+            c1_id,
+            c2_id,
+            TransitionKind::CrossDissolve,
+            Time::from_secs_f64(0.4),
+        )),
+    )
+    .unwrap();
+
+    let out_mp4 = std::env::temp_dir().join(format!("kadr_same_e2e_{}.mp4", uuid::Uuid::new_v4()));
+    let mut settings = ExportSettings::from_project(&proj, out_mp4.clone());
+    assert_eq!(settings.preset, ExportPreset::Custom);
+    assert_eq!((settings.width, settings.height), (320, 180));
+    settings.video_preset = "ultrafast".into();
+
+    let cancel = AtomicBool::new(false);
+    export_project_sync(&proj, &settings, &cancel, None).unwrap();
+    let probed = probe(&out_mp4).unwrap();
+    assert!((probed.duration.as_secs_f64() - 1.4).abs() < 0.15);
+    let _ = std::fs::remove_file(&out_mp4);
+
+    // Cancelled export must remove any partially created MP4 file.
+    let cancel_mp4 =
+        std::env::temp_dir().join(format!("kadr_cancel_e2e_{}.mp4", uuid::Uuid::new_v4()));
+    let mut cancel_settings = ExportSettings::from_project(&proj, cancel_mp4.clone());
+    cancel_settings.video_preset = "ultrafast".into();
+    let pre_cancelled = AtomicBool::new(true);
+    let err = export_project_sync(&proj, &cancel_settings, &pre_cancelled, None).unwrap_err();
+    assert!(matches!(err, kadr_export::ExportError::Cancelled));
+    assert!(
+        !cancel_mp4.exists(),
+        "partial MP4 should have been deleted upon cancellation"
+    );
+}

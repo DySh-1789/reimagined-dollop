@@ -424,10 +424,18 @@ impl Timeline {
         out
     }
 
-    /// Returns audible tracks respecting mute and solo.
+    /// Returns audible audio tracks respecting mute and solo.
     pub fn audible_audio_tracks(&self) -> impl Iterator<Item = &Track> {
         let any_solo = self.audio_tracks.iter().any(|trk| trk.solo);
         self.audio_tracks
+            .iter()
+            .filter(move |trk| !trk.muted && (!any_solo || trk.solo))
+    }
+
+    /// Returns visible video tracks respecting mute and solo.
+    pub fn visible_video_tracks(&self) -> impl Iterator<Item = &Track> {
+        let any_solo = self.video_tracks.iter().any(|trk| trk.solo);
+        self.video_tracks
             .iter()
             .filter(move |trk| !trk.muted && (!any_solo || trk.solo))
     }

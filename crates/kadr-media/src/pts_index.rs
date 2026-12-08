@@ -3,8 +3,6 @@ use crate::ts::ff_ts_to_time;
 use ffmpeg_next::format;
 use kadr_core::Time;
 use serde::{Deserialize, Serialize};
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -127,18 +125,29 @@ pub fn cache_dir() -> PathBuf {
     std::env::temp_dir().join("kadr_cache")
 }
 
+#[inline]
+fn fnv1a_update(hash: &mut u64, bytes: &[u8]) {
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01B3;
+    for &b in bytes {
+        *hash ^= u64::from(b);
+        *hash = hash.wrapping_mul(FNV_PRIME);
+    }
+}
+
 pub fn media_cache_key(path: &Path) -> Option<String> {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
     let meta = std::fs::metadata(path).ok()?;
     let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let mut h = DefaultHasher::new();
-    abs.hash(&mut h);
-    meta.len().hash(&mut h);
+    let mut h = FNV_OFFSET;
+    fnv1a_update(&mut h, abs.to_string_lossy().as_bytes());
+    fnv1a_update(&mut h, &[0xff]);
+    fnv1a_update(&mut h, &meta.len().to_le_bytes());
     if let Ok(modified) = meta.modified()
         && let Ok(dur) = modified.duration_since(std::time::UNIX_EPOCH)
     {
-        dur.as_nanos().hash(&mut h);
+        fnv1a_update(&mut h, &dur.as_nanos().to_le_bytes());
     }
-    Some(format!("{:016x}", h.finish()))
+    Some(format!("{h:016x}"))
 }
 
 pub fn cache_file_for(path: &Path, filename: &str) -> Option<PathBuf> {

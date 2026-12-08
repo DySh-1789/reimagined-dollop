@@ -3,6 +3,7 @@ use crate::effects::{DissolveUniform, LayerUniform, YuvUniform};
 use crate::upload::{FrameUploader, UploadedFrame};
 use crate::wgpu;
 use kadr_core::{ColorRange, ColorSpace, PixelFormat, Transform, TransitionKind, VideoFrame};
+use std::collections::HashMap;
 
 #[derive(Clone, Debug)]
 pub struct LayerClipInput<'a> {
@@ -97,11 +98,23 @@ pub struct Compositor {
 
     present_bgl: wgpu::BindGroupLayout,
     present_pipe: wgpu::RenderPipeline,
+    present_bg: wgpu::BindGroup,
 
     canvas: RenderTarget,
     preview: RenderTarget,
     tr_a: RenderTarget,
     tr_b: RenderTarget,
+
+    decoded_pool: HashMap<(u32, u32), Vec<RenderTarget>>,
+    decoded_cursors: HashMap<(u32, u32), usize>,
+    decoded_count: usize,
+
+    yuv_ubufs: Vec<wgpu::Buffer>,
+    yuv_u_cursor: usize,
+    comp_ubufs: Vec<wgpu::Buffer>,
+    comp_u_cursor: usize,
+    dissolve_ubufs: Vec<wgpu::Buffer>,
+    dissolve_u_cursor: usize,
 }
 
 impl Compositor {
@@ -262,6 +275,7 @@ impl Compositor {
             wgpu::TextureFormat::Rgba16Float,
             linear_usage,
         );
+        let present_bg = create_present_bg(device, &present_bgl, &canvas.view, &sampler);
 
         Self {
             ctx,
@@ -275,10 +289,20 @@ impl Compositor {
             dissolve_pipe,
             present_bgl,
             present_pipe,
+            present_bg,
             canvas,
             preview,
             tr_a,
             tr_b,
+            decoded_pool: HashMap::new(),
+            decoded_cursors: HashMap::new(),
+            decoded_count: 0,
+            yuv_ubufs: Vec::new(),
+            yuv_u_cursor: 0,
+            comp_ubufs: Vec::new(),
+            comp_u_cursor: 0,
+            dissolve_ubufs: Vec::new(),
+            dissolve_u_cursor: 0,
         }
     }
 
@@ -307,7 +331,7 @@ impl Compositor {
             | wgpu::TextureUsages::TEXTURE_BINDING
             | wgpu::TextureUsages::COPY_SRC;
         let device = &self.ctx.device;
-        self.canvas.ensure_size(
+        let canvas_resized = self.canvas.ensure_size(
             device,
             "kadr_canvas",
             w,
@@ -315,6 +339,10 @@ impl Compositor {
             wgpu::TextureFormat::Rgba16Float,
             linear_usage,
         );
+        if canvas_resized {
+            self.present_bg =
+                create_present_bg(device, &self.present_bgl, &self.canvas.view, &self.sampler);
+        }
         self.tr_a.ensure_size(
             device,
             "kadr_tr_a",
@@ -338,7 +366,65 @@ impl Compositor {
             h,
             wgpu::TextureFormat::Rgba8Unorm,
             preview_usage,
-        )
+        ) || canvas_resized
+    }
+
+    fn begin_frame(&mut self) {
+        self.uploader.begin_frame();
+        for cursor in self.decoded_cursors.values_mut() {
+            *cursor = 0;
+        }
+        if self.decoded_count > 32 {
+            self.decoded_pool.clear();
+            self.decoded_cursors.clear();
+            self.decoded_count = 0;
+        }
+        self.yuv_u_cursor = 0;
+        self.comp_u_cursor = 0;
+        self.dissolve_u_cursor = 0;
+    }
+
+    fn encode_linear(
+        &mut self,
+        enc: &mut wgpu::CommandEncoder,
+        w: u32,
+        h: u32,
+        layers: &[RenderLayer<'_>],
+    ) {
+        self.begin_frame();
+
+        // Clear main canvas to opaque black
+        clear_target(enc, &self.canvas.view, wgpu::Color::BLACK);
+
+        for layer in layers {
+            match layer {
+                RenderLayer::Single(clip) => {
+                    let linear_src_view = self.decode_to_linear(enc, clip.frame);
+                    let canvas_view = self.canvas.view.clone();
+                    self.draw_transformed(enc, &linear_src_view, &canvas_view, w, h, clip);
+                }
+                RenderLayer::Transition {
+                    left,
+                    right,
+                    progress,
+                    kind: TransitionKind::CrossDissolve,
+                } => {
+                    // Clear scratch targets to transparent black
+                    clear_target(enc, &self.tr_a.view, wgpu::Color::TRANSPARENT);
+                    clear_target(enc, &self.tr_b.view, wgpu::Color::TRANSPARENT);
+
+                    let lin_a_view = self.decode_to_linear(enc, left.frame);
+                    let tr_a_view = self.tr_a.view.clone();
+                    self.draw_transformed(enc, &lin_a_view, &tr_a_view, w, h, left);
+
+                    let lin_b_view = self.decode_to_linear(enc, right.frame);
+                    let tr_b_view = self.tr_b.view.clone();
+                    self.draw_transformed(enc, &lin_b_view, &tr_b_view, w, h, right);
+
+                    self.draw_dissolve(enc, *progress);
+                }
+            }
+        }
     }
 
     /// Renders `layers` into the linear `Rgba16Float` canvas texture and returns its view.
@@ -358,96 +444,29 @@ impl Compositor {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("kadr_compositor_enc"),
             });
-
-        // Clear main canvas to opaque black
-        {
-            let _pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("clear_canvas"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.canvas.view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                occlusion_query_set: None,
-                timestamp_writes: None,
-                multiview_mask: None,
-            });
-        }
-
-        for layer in layers {
-            match layer {
-                RenderLayer::Single(clip) => {
-                    let linear_src = self.decode_to_linear(&mut enc, clip.frame);
-                    self.draw_transformed(
-                        &mut enc,
-                        &linear_src.view,
-                        &self.canvas.view,
-                        w,
-                        h,
-                        clip,
-                    );
-                }
-                RenderLayer::Transition {
-                    left,
-                    right,
-                    progress,
-                    kind: TransitionKind::CrossDissolve,
-                } => {
-                    // Clear scratch targets to transparent black
-                    clear_target(&mut enc, &self.tr_a.view, wgpu::Color::TRANSPARENT);
-                    clear_target(&mut enc, &self.tr_b.view, wgpu::Color::TRANSPARENT);
-
-                    let lin_a = self.decode_to_linear(&mut enc, left.frame);
-                    self.draw_transformed(&mut enc, &lin_a.view, &self.tr_a.view, w, h, left);
-
-                    let lin_b = self.decode_to_linear(&mut enc, right.frame);
-                    self.draw_transformed(&mut enc, &lin_b.view, &self.tr_b.view, w, h, right);
-
-                    self.draw_dissolve(&mut enc, *progress);
-                }
-            }
-        }
-
+        self.encode_linear(&mut enc, w, h, layers);
         self.ctx.queue.submit([enc.finish()]);
         &self.canvas.view
     }
 
-    /// Renders `layers` into both linear canvas and gamma-encoded `Rgba8Unorm` preview texture.
+    /// Renders `layers` into both linear canvas and gamma-encoded `Rgba8Unorm` preview texture in a single submit.
     pub fn render_to_preview(
         &mut self,
         width: u32,
         height: u32,
         layers: &[RenderLayer<'_>],
     ) -> (&wgpu::Texture, &wgpu::TextureView) {
-        self.render_linear(width, height, layers);
+        self.resize_targets(width, height);
+        let w = width.max(1);
+        let h = height.max(1);
+
         let mut enc = self
             .ctx
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("kadr_present_enc"),
+                label: Some("kadr_preview_enc"),
             });
-        let bg = self
-            .ctx
-            .device
-            .create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("present_bg"),
-                layout: &self.present_bgl,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&self.canvas.view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(&self.sampler),
-                    },
-                ],
-            });
+        self.encode_linear(&mut enc, w, h, layers);
         {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("present_pass"),
@@ -466,25 +485,42 @@ impl Compositor {
                 multiview_mask: None,
             });
             pass.set_pipeline(&self.present_pipe);
-            pass.set_bind_group(0, &bg, &[]);
+            pass.set_bind_group(0, &self.present_bg, &[]);
             pass.draw(0..3, 0..1);
         }
         self.ctx.queue.submit([enc.finish()]);
         (&self.preview.texture, &self.preview.view)
     }
 
-    fn decode_to_linear(&self, enc: &mut wgpu::CommandEncoder, frame: &VideoFrame) -> RenderTarget {
+    fn acquire_decoded_view(&mut self, w: u32, h: u32) -> wgpu::TextureView {
+        let key = (w, h);
+        let cursor = self.decoded_cursors.entry(key).or_insert(0);
+        let list = self.decoded_pool.entry(key).or_default();
+        if *cursor == list.len() {
+            list.push(RenderTarget::new(
+                &self.ctx.device,
+                "decoded_linear",
+                w,
+                h,
+                wgpu::TextureFormat::Rgba16Float,
+                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            ));
+            self.decoded_count += 1;
+        }
+        let view = list[*cursor].view.clone();
+        *cursor += 1;
+        view
+    }
+
+    fn decode_to_linear(
+        &mut self,
+        enc: &mut wgpu::CommandEncoder,
+        frame: &VideoFrame,
+    ) -> wgpu::TextureView {
         let uploaded: UploadedFrame =
             self.uploader
                 .upload(&self.ctx.device, &self.ctx.queue, frame);
-        let out = RenderTarget::new(
-            &self.ctx.device,
-            "decoded_linear",
-            uploaded.width,
-            uploaded.height,
-            wgpu::TextureFormat::Rgba16Float,
-            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-        );
+        let out_view = self.acquire_decoded_view(uploaded.width, uploaded.height);
 
         let u = YuvUniform {
             format_kind: match uploaded.format {
@@ -502,7 +538,14 @@ impl Compositor {
             },
             _pad: 0,
         };
-        let ubuf = create_uniform_buf(&self.ctx.device, "yuv_u", bytemuck::bytes_of(&u));
+        let ubuf = acquire_uniform_buf(
+            &mut self.yuv_ubufs,
+            &mut self.yuv_u_cursor,
+            &self.ctx.device,
+            &self.ctx.queue,
+            "yuv_u",
+            bytemuck::bytes_of(&u),
+        );
         let bg = self
             .ctx
             .device
@@ -536,7 +579,7 @@ impl Compositor {
         let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("yuv_to_rgb_pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &out.view,
+                view: &out_view,
                 depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
@@ -553,11 +596,11 @@ impl Compositor {
         pass.set_bind_group(0, &bg, &[]);
         pass.draw(0..3, 0..1);
         drop(pass);
-        out
+        out_view
     }
 
     fn draw_transformed(
-        &self,
+        &mut self,
         enc: &mut wgpu::CommandEncoder,
         src_view: &wgpu::TextureView,
         dst_view: &wgpu::TextureView,
@@ -565,7 +608,6 @@ impl Compositor {
         canvas_h: u32,
         clip: &LayerClipInput<'_>,
     ) {
-        let total_deg = clip.transform.rotation_deg + clip.base_rotation_deg as f32;
         let (brightness, contrast, saturation) = clip.color_adjust;
         let u = LayerUniform {
             canvas_size: [canvas_w as f32, canvas_h as f32],
@@ -575,16 +617,23 @@ impl Compositor {
             ],
             offset: [clip.transform.x, clip.transform.y],
             scale: [clip.transform.scale_x, clip.transform.scale_y],
-            rotation_rad: total_deg.to_radians(),
+            rotation_rad: clip.transform.rotation_deg.to_radians(),
             opacity: clip.opacity.clamp(0.0, 1.0),
             brightness,
             contrast,
             saturation,
-            _pad0: 0.0,
+            base_rotation_rad: (clip.base_rotation_deg as f32).to_radians(),
             _pad1: 0.0,
             _pad2: 0.0,
         };
-        let ubuf = create_uniform_buf(&self.ctx.device, "comp_u", bytemuck::bytes_of(&u));
+        let ubuf = acquire_uniform_buf(
+            &mut self.comp_ubufs,
+            &mut self.comp_u_cursor,
+            &self.ctx.device,
+            &self.ctx.queue,
+            "comp_u",
+            bytemuck::bytes_of(&u),
+        );
         let bg = self
             .ctx
             .device
@@ -628,14 +677,21 @@ impl Compositor {
         pass.draw(0..6, 0..1);
     }
 
-    fn draw_dissolve(&self, enc: &mut wgpu::CommandEncoder, progress: f32) {
+    fn draw_dissolve(&mut self, enc: &mut wgpu::CommandEncoder, progress: f32) {
         let u = DissolveUniform {
             progress: progress.clamp(0.0, 1.0),
             _pad0: 0.0,
             _pad1: 0.0,
             _pad2: 0.0,
         };
-        let ubuf = create_uniform_buf(&self.ctx.device, "dissolve_u", bytemuck::bytes_of(&u));
+        let ubuf = acquire_uniform_buf(
+            &mut self.dissolve_ubufs,
+            &mut self.dissolve_u_cursor,
+            &self.ctx.device,
+            &self.ctx.queue,
+            "dissolve_u",
+            bytemuck::bytes_of(&u),
+        );
         let bg = self
             .ctx
             .device
@@ -684,6 +740,50 @@ impl Compositor {
     }
 }
 
+fn create_present_bg(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    canvas_view: &wgpu::TextureView,
+    sampler: &wgpu::Sampler,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("present_bg"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(canvas_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    })
+}
+
+fn acquire_uniform_buf(
+    pool: &mut Vec<wgpu::Buffer>,
+    cursor: &mut usize,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &str,
+    data: &[u8],
+) -> wgpu::Buffer {
+    if *cursor == pool.len() {
+        pool.push(device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: data.len() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        }));
+    }
+    let buf = pool[*cursor].clone();
+    *cursor += 1;
+    queue.write_buffer(&buf, 0, data);
+    buf
+}
+
 fn clear_target(enc: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, color: wgpu::Color) {
     let _pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some("clear_target"),
@@ -701,15 +801,6 @@ fn clear_target(enc: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, color:
         timestamp_writes: None,
         multiview_mask: None,
     });
-}
-
-fn create_uniform_buf(device: &wgpu::Device, label: &str, data: &[u8]) -> wgpu::Buffer {
-    use wgpu::util::DeviceExt;
-    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some(label),
-        contents: data,
-        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-    })
 }
 
 fn uniform_bgl_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {

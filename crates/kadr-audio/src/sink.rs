@@ -36,66 +36,79 @@ pub struct CpalSink {
 }
 
 impl CpalSink {
-    pub fn new(sample_rate: u32) -> Result<Self, AudioError> {
+    pub fn new(_preferred_sample_rate: u32) -> Result<Self, AudioError> {
         let host = cpal::default_host();
         let device = host
             .default_output_device()
             .ok_or(AudioError::NoOutputDevice)?;
-        let _default_cfg = device.default_output_config()?;
+        let default_cfg = device.default_output_config()?;
+        let sample_rate = default_cfg.sample_rate();
+        let channels = (default_cfg.channels() as usize).max(1);
+        let sample_format = default_cfg.sample_format();
+        let config = default_cfg.config();
 
-        let config = cpal::StreamConfig {
-            channels: 2,
-            sample_rate,
-            buffer_size: cpal::BufferSize::Default,
-        };
-
-        let (producer, mut consumer): (Producer<f32>, Consumer<f32>) =
-            RingBuffer::new(RING_SAMPLES);
+        let ring_samples = ((sample_rate as usize).max(44_100)) & !1;
+        let (producer, consumer): (Producer<f32>, Consumer<f32>) = RingBuffer::new(ring_samples);
         let played_samples = Arc::new(AtomicU64::new(0));
         let playing = Arc::new(AtomicBool::new(false));
         let flush_requested = Arc::new(AtomicBool::new(false));
 
-        let played_cb = Arc::clone(&played_samples);
-        let playing_cb = Arc::clone(&playing);
-        let flush_cb = Arc::clone(&flush_requested);
-
-        let stream = device.build_output_stream(
-            config,
-            move |data: &mut [f32], _| {
-                if flush_cb.swap(false, Ordering::AcqRel) {
-                    let avail = consumer.slots();
-                    if avail > 0
-                        && let Ok(chunk) = consumer.read_chunk(avail)
-                    {
-                        chunk.commit_all();
-                    }
-                }
-                if !playing_cb.load(Ordering::Acquire) {
-                    data.fill(0.0);
-                    return;
-                }
-                let frames = data.len() / 2;
-                let mut filled_samples = 0;
-                while filled_samples < data.len() {
-                    match consumer.pop() {
-                        Ok(s) => {
-                            data[filled_samples] = s;
-                            filled_samples += 1;
-                        }
-                        Err(_) => {
-                            data[filled_samples..].fill(0.0);
-                            break;
-                        }
-                    }
-                }
-                let _ = filled_samples;
-                played_cb.fetch_add(frames as u64, Ordering::Relaxed);
-            },
-            |err| {
-                tracing::warn!("cpal output stream error: {err}");
-            },
-            None,
-        )?;
+        let stream = match sample_format {
+            cpal::SampleFormat::F32 => build_stream_for_format::<f32>(
+                &device,
+                &config,
+                channels,
+                consumer,
+                Arc::clone(&played_samples),
+                Arc::clone(&playing),
+                Arc::clone(&flush_requested),
+            )?,
+            cpal::SampleFormat::I16 => build_stream_for_format::<i16>(
+                &device,
+                &config,
+                channels,
+                consumer,
+                Arc::clone(&played_samples),
+                Arc::clone(&playing),
+                Arc::clone(&flush_requested),
+            )?,
+            cpal::SampleFormat::U16 => build_stream_for_format::<u16>(
+                &device,
+                &config,
+                channels,
+                consumer,
+                Arc::clone(&played_samples),
+                Arc::clone(&playing),
+                Arc::clone(&flush_requested),
+            )?,
+            cpal::SampleFormat::I32 => build_stream_for_format::<i32>(
+                &device,
+                &config,
+                channels,
+                consumer,
+                Arc::clone(&played_samples),
+                Arc::clone(&playing),
+                Arc::clone(&flush_requested),
+            )?,
+            cpal::SampleFormat::F64 => build_stream_for_format::<f64>(
+                &device,
+                &config,
+                channels,
+                consumer,
+                Arc::clone(&played_samples),
+                Arc::clone(&playing),
+                Arc::clone(&flush_requested),
+            )?,
+            _ => build_stream_for_format::<f32>(
+                &device,
+                &config,
+                channels,
+                consumer,
+                Arc::clone(&played_samples),
+                Arc::clone(&playing),
+                Arc::clone(&flush_requested),
+            )?,
+        };
         stream.play()?;
 
         Ok(Self {
@@ -107,6 +120,82 @@ impl CpalSink {
             producer: Some(producer),
         })
     }
+}
+
+#[inline]
+fn next_ring_sample(s1: &[f32], s2: &[f32], cursor: &mut usize) -> f32 {
+    let i = *cursor;
+    *cursor += 1;
+    if i < s1.len() {
+        s1[i]
+    } else {
+        s2[i - s1.len()]
+    }
+}
+
+fn build_stream_for_format<T>(
+    device: &cpal::Device,
+    config: &cpal::StreamConfig,
+    channels: usize,
+    mut consumer: Consumer<f32>,
+    played_cb: Arc<AtomicU64>,
+    playing_cb: Arc<AtomicBool>,
+    flush_cb: Arc<AtomicBool>,
+) -> Result<cpal::Stream, AudioError>
+where
+    T: cpal::SizedSample + cpal::FromSample<f32>,
+{
+    let stream = device.build_output_stream(
+        *config,
+        move |data: &mut [T], _| {
+            if flush_cb.swap(false, Ordering::AcqRel) {
+                let avail = consumer.slots();
+                if avail > 0
+                    && let Ok(chunk) = consumer.read_chunk(avail)
+                {
+                    chunk.commit_all();
+                }
+            }
+            if !playing_cb.load(Ordering::Acquire) {
+                data.fill(T::EQUILIBRIUM);
+                return;
+            }
+            let out_frames = data.len() / channels;
+            let avail_frames = (consumer.slots() / 2).min(out_frames);
+            if avail_frames > 0
+                && let Ok(chunk) = consumer.read_chunk(avail_frames * 2)
+            {
+                {
+                    let (s1, s2) = chunk.as_slices();
+                    let mut cursor = 0usize;
+                    for f in 0..avail_frames {
+                        let l = next_ring_sample(s1, s2, &mut cursor);
+                        let r = next_ring_sample(s1, s2, &mut cursor);
+                        let base = f * channels;
+                        if channels == 1 {
+                            data[base] = T::from_sample((l + r) * 0.5);
+                        } else {
+                            data[base] = T::from_sample(l);
+                            data[base + 1] = T::from_sample(r);
+                            for c in 2..channels {
+                                data[base + c] = T::EQUILIBRIUM;
+                            }
+                        }
+                    }
+                }
+                chunk.commit_all();
+            }
+            data[avail_frames * channels..].fill(T::EQUILIBRIUM);
+            if avail_frames > 0 {
+                played_cb.fetch_add(avail_frames as u64, Ordering::Release);
+            }
+        },
+        |err| {
+            tracing::warn!("cpal output stream error: {err}");
+        },
+        None,
+    )?;
+    Ok(stream)
 }
 
 impl AudioSink for CpalSink {

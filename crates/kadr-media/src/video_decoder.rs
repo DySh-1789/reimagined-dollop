@@ -6,10 +6,11 @@ use ffmpeg_next::{Packet, codec, color, format, frame, software};
 use kadr_core::{ColorInfo, ColorRange, ColorSpace, MediaId, PixelFormat, Plane, Time, VideoFrame};
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 
 const MAX_GOP_FRAMES: usize = 256;
+const MAX_GOP_BYTES: usize = 192 * 1024 * 1024;
 pub type RepaintCallback = Arc<dyn Fn() + Send + Sync>;
 
 pub struct VideoDecoder {
@@ -19,15 +20,25 @@ pub struct VideoDecoder {
     decoder: codec::decoder::Video,
     pts_index: PtsIndex,
     gop_buffer: BTreeMap<i64, Arc<VideoFrame>>,
+    gop_bytes: usize,
     gop_range: Option<(Time, Time)>,
     last_decoded_pts: Option<Time>,
     default_color: ColorInfo,
-    scaler: Option<software::scaling::Context>,
+    scaler: Option<(format::Pixel, u32, u32, software::scaling::Context)>,
     packets_decoded: u64,
 }
 
 impl VideoDecoder {
     pub fn open(path: &Path, stream_index: usize) -> Result<Self, MediaError> {
+        let pts_index = PtsIndex::build_or_load(path, stream_index)?;
+        Self::open_with_index(path, stream_index, pts_index)
+    }
+
+    pub fn open_with_index(
+        path: &Path,
+        stream_index: usize,
+        pts_index: PtsIndex,
+    ) -> Result<Self, MediaError> {
         crate::init();
         let ictx = format::input(path)?;
         let stream = ictx
@@ -48,7 +59,6 @@ impl VideoDecoder {
             color::Range::JPEG => ColorRange::Full,
             _ => ColorRange::Limited,
         };
-        let pts_index = PtsIndex::build_or_load(path, stream_index)?;
 
         Ok(Self {
             ictx,
@@ -57,6 +67,7 @@ impl VideoDecoder {
             decoder,
             pts_index,
             gop_buffer: BTreeMap::new(),
+            gop_bytes: 0,
             gop_range: None,
             last_decoded_pts: None,
             default_color: ColorInfo { space, range },
@@ -113,6 +124,7 @@ impl VideoDecoder {
             let _ = self.ictx.seek(seek_us, ..seek_us.saturating_add(50_000));
             self.decoder.flush();
             self.gop_buffer.clear();
+            self.gop_bytes = 0;
             self.gop_range = Some((kf_target, kf_target));
             self.last_decoded_pts = None;
         }
@@ -163,11 +175,22 @@ impl VideoDecoder {
             let raw_pts = ff_frame.timestamp().or_else(|| ff_frame.pts()).unwrap_or(0);
             let pts = ff_ts_to_time(raw_pts, self.time_base);
             if let Ok(vf) = self.convert_ff_frame(ff_frame, pts) {
+                let bytes = vf.byte_len();
                 let arc = Arc::new(vf);
-                self.gop_buffer.insert(pts.0, arc);
-                while self.gop_buffer.len() > MAX_GOP_FRAMES {
-                    if let Some((&oldest_key, _)) = self.gop_buffer.iter().next() {
-                        self.gop_buffer.remove(&oldest_key);
+                if let Some(old) = self.gop_buffer.insert(pts.0, arc) {
+                    self.gop_bytes = self.gop_bytes.saturating_sub(old.byte_len());
+                }
+                self.gop_bytes += bytes;
+
+                while self.gop_buffer.len() > MAX_GOP_FRAMES
+                    || (self.gop_bytes > MAX_GOP_BYTES && self.gop_buffer.len() > 1)
+                {
+                    if let Some((&oldest_key, _)) = self.gop_buffer.iter().next()
+                        && let Some(removed) = self.gop_buffer.remove(&oldest_key)
+                    {
+                        self.gop_bytes = self.gop_bytes.saturating_sub(removed.byte_len());
+                    } else {
+                        break;
                     }
                 }
                 if let Some((&lo, _)) = self.gop_buffer.iter().next()
@@ -241,21 +264,23 @@ impl VideoDecoder {
                 })
             }
             other_fmt => {
-                let scaler = match &mut self.scaler {
-                    Some(s) => s,
-                    None => {
-                        let s = software::scaling::Context::get(
-                            other_fmt,
-                            w,
-                            h,
-                            format::Pixel::YUV420P,
-                            w,
-                            h,
-                            software::scaling::Flags::BILINEAR,
-                        )?;
-                        self.scaler.insert(s)
-                    }
+                let needs_rebuild = match &self.scaler {
+                    Some((fmt, sw, sh, _)) => *fmt != other_fmt || *sw != w || *sh != h,
+                    None => true,
                 };
+                if needs_rebuild {
+                    let s = software::scaling::Context::get(
+                        other_fmt,
+                        w,
+                        h,
+                        format::Pixel::YUV420P,
+                        w,
+                        h,
+                        software::scaling::Flags::BILINEAR,
+                    )?;
+                    self.scaler = Some((other_fmt, w, h, s));
+                }
+                let (_, _, _, scaler) = self.scaler.as_mut().expect("scaler initialized");
                 let mut yuv = frame::Video::empty();
                 scaler.run(src, &mut yuv)?;
                 let cw = w.div_ceil(2);
@@ -304,14 +329,14 @@ fn copy_plane_tight(data: &[u8], stride: usize, row_bytes: u32, rows: u32) -> Pl
 
 #[derive(Default)]
 struct WorkerState {
-    urgent: Option<Time>,
+    urgent: VecDeque<Time>,
     prefetch: VecDeque<Time>,
     quit: bool,
 }
 
 pub struct VideoDecoderWorker {
     state: Arc<(Mutex<WorkerState>, Condvar)>,
-    pts_index: Option<PtsIndex>,
+    pts_index: Arc<RwLock<Option<Arc<PtsIndex>>>>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -323,7 +348,8 @@ impl VideoDecoderWorker {
         cache: Arc<Mutex<FrameCache>>,
         repaint: RepaintCallback,
     ) -> Self {
-        let pts_index = PtsIndex::build_or_load(&path, stream_index).ok();
+        let pts_index = Arc::new(RwLock::new(None));
+        let pts_bg = Arc::clone(&pts_index);
         let state = Arc::new((Mutex::new(WorkerState::default()), Condvar::new()));
         let state_bg = Arc::clone(&state);
 
@@ -337,6 +363,9 @@ impl VideoDecoderWorker {
                         return;
                     }
                 };
+                *pts_bg.write().unwrap() = Some(Arc::new(decoder.pts_index().clone()));
+                (repaint)();
+
                 let (lock, cv) = &*state_bg;
                 loop {
                     let (target, is_urgent) = {
@@ -345,7 +374,7 @@ impl VideoDecoderWorker {
                             if guard.quit {
                                 return;
                             }
-                            if let Some(u) = guard.urgent.take() {
+                            if let Some(u) = guard.urgent.pop_front() {
                                 break (u, true);
                             }
                             if let Some(p) = guard.prefetch.pop_front() {
@@ -362,7 +391,7 @@ impl VideoDecoderWorker {
                         .map(|e| e.pts)
                         .unwrap_or(target);
                     let already = {
-                        let c = cache.lock().unwrap();
+                        let mut c = cache.lock().unwrap();
                         c.get_matching(media_id, target_pts, Time::from_ticks(2_000))
                             .is_some()
                     };
@@ -398,15 +427,27 @@ impl VideoDecoderWorker {
         }
     }
 
-    pub fn pts_index(&self) -> Option<&PtsIndex> {
-        self.pts_index.as_ref()
+    pub fn pts_index(&self) -> Option<Arc<PtsIndex>> {
+        self.pts_index.read().unwrap().as_ref().map(Arc::clone)
     }
 
     pub fn request_frame(&self, t: Time) {
+        self.request_frames(&[t]);
+    }
+
+    pub fn request_frames(&self, times: &[Time]) {
         let (lock, cv) = &*self.state;
         let mut guard = lock.lock().unwrap();
-        guard.urgent = Some(t);
+        guard.urgent.clear();
         guard.prefetch.clear();
+        for &t in times {
+            if guard.urgent.len() >= 8 {
+                break;
+            }
+            if !guard.urgent.contains(&t) {
+                guard.urgent.push_back(t);
+            }
+        }
         cv.notify_one();
     }
 

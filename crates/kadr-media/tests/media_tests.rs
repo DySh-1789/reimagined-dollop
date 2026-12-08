@@ -132,3 +132,72 @@ fn encoder_round_trip_writes_playable_mp4() {
     assert!((probed.duration.as_secs_f64() - 1.0).abs() < 0.15);
     let _ = std::fs::remove_file(&out);
 }
+
+#[test]
+fn frame_cache_generation_lru_and_retain_media() {
+    use kadr_core::{ColorInfo, MediaId, PixelFormat, Plane, VideoFrame};
+    use std::collections::HashSet;
+    use std::sync::Arc;
+
+    let make_1mb = |pts_s: f64| -> Arc<VideoFrame> {
+        Arc::new(VideoFrame {
+            width: 512,
+            height: 512,
+            pts: Time::from_secs_f64(pts_s),
+            format: PixelFormat::Rgba8,
+            color: ColorInfo::default(),
+            planes: vec![Plane {
+                data: vec![7u8; 512 * 512 * 4], // 1 MiB
+                stride: 512 * 4,
+            }],
+        })
+    };
+
+    // Budget = 2 MiB (fits 2 frames of 1 MiB each)
+    let mut cache = FrameCache::new(2 * 1024 * 1024);
+    let m1 = MediaId::new();
+    let m2 = MediaId::new();
+
+    cache.insert(m1, make_1mb(0.0));
+    cache.insert(m1, make_1mb(1.0));
+    // Re-insert pts=0.0 and touch it with get_at so pts=1.0 is the oldest entry.
+    cache.insert(m1, make_1mb(0.0));
+    assert!(cache.get_at(m1, Time::from_secs_f64(0.0)).is_some());
+
+    // Inserting pts=2.0 must evict pts=1.0 (LRU), NOT pts=0.0!
+    cache.insert(m1, make_1mb(2.0));
+    assert!(
+        cache
+            .get_matching(m1, Time::from_secs_f64(0.0), Time::from_ticks(1))
+            .is_some(),
+        "stale LRU generation falsely evicted fresh pts=0.0 frame"
+    );
+    assert!(
+        cache
+            .get_matching(m1, Time::from_secs_f64(1.0), Time::from_ticks(1))
+            .is_none(),
+        "expected LRU pts=1.0 frame to be evicted"
+    );
+    assert!(
+        cache
+            .get_matching(m1, Time::from_secs_f64(2.0), Time::from_ticks(1))
+            .is_some()
+    );
+
+    cache.insert(m2, make_1mb(0.0));
+    let mut active = HashSet::new();
+    active.insert(m2);
+    cache.retain_media(&active);
+    assert!(cache.get_at(m1, Time::from_secs_f64(2.0)).is_none());
+    assert!(cache.get_at(m2, Time::from_secs_f64(0.0)).is_some());
+    assert_eq!(cache.total_bytes(), 1024 * 1024);
+}
+
+#[test]
+fn pts_index_cache_key_is_deterministic() {
+    let p = fixture("clip_red_30fps.mp4");
+    let k1 = kadr_media::pts_index::media_cache_key(&p).unwrap();
+    let k2 = kadr_media::pts_index::media_cache_key(&p).unwrap();
+    assert_eq!(k1.len(), 16);
+    assert_eq!(k1, k2);
+}

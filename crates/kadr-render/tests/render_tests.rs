@@ -285,3 +285,121 @@ fn odd_width_rgba8_and_yuv_readback_have_zero_stride_skew() {
     let y_br = planes.y[(w * h - 1) as usize];
     assert!(y_tl < 60 && y_br > 195, "y_tl={y_tl}, y_br={y_br}");
 }
+
+#[test]
+fn user_rotation_keeps_scale_and_base_rotation_uses_visual_axes() {
+    let Some(ctx) = require_gpu() else {
+        return;
+    };
+    let mut comp = Compositor::new(ctx.clone(), 100, 100);
+    let green_rect = VideoFrame {
+        width: 100,
+        height: 50,
+        pts: Time::ZERO,
+        format: PixelFormat::Rgba8,
+        color: ColorInfo::default(),
+        planes: vec![Plane {
+            data: [0u8, 255, 0, 255].repeat(100 * 50),
+            stride: 100 * 4,
+        }],
+    };
+
+    // 1. Portrait clip (100x50 raw + base_rotation=90 -> 50x100 visual) with scale_x=0.4:
+    //    must narrow visual X (width 20), keeping full visual Y height (100).
+    comp.render_to_preview(
+        100,
+        100,
+        &[RenderLayer::Single(LayerClipInput {
+            frame: &green_rect,
+            transform: Transform {
+                scale_x: 0.4,
+                scale_y: 1.0,
+                ..Default::default()
+            },
+            base_rotation_deg: 90,
+            opacity: 1.0,
+            color_adjust: (0.0, 1.0, 1.0),
+        })],
+    );
+    let px = readback_rgba8(&ctx, comp.preview_texture(), 100, 100).unwrap();
+    let sample = |x: u32, y: u32| -> u8 { px[((y * 100 + x) * 4 + 1) as usize] };
+    assert!(sample(50, 5) > 200, "expected full visual height at y=5");
+    assert!(
+        sample(65, 50) < 10,
+        "expected narrowed visual width (black at x=65)"
+    );
+
+    // 2. Landscape rect 100x50 rotated 45 deg by user must NOT shrink its unrotated half-length (50px).
+    //    At distance 48px from center (50, 50) along the +45 deg diagonal: (50+34, 50-34) or (50+34, 50+34).
+    comp.render_to_preview(
+        100,
+        100,
+        &[RenderLayer::Single(LayerClipInput {
+            frame: &green_rect,
+            transform: Transform {
+                rotation_deg: 45.0,
+                ..Default::default()
+            },
+            base_rotation_deg: 0,
+            opacity: 1.0,
+            color_adjust: (0.0, 1.0, 1.0),
+        })],
+    );
+    let px_rot = readback_rgba8(&ctx, comp.preview_texture(), 100, 100).unwrap();
+    let g_pos = px_rot[((84 * 100 + 84) * 4 + 1) as usize];
+    let g_neg = px_rot[((16 * 100 + 84) * 4 + 1) as usize];
+    assert!(
+        g_pos > 200 || g_neg > 200,
+        "expected 45deg rotated rect not to shrink at 48px diagonal (g_pos={g_pos}, g_neg={g_neg})"
+    );
+}
+
+#[test]
+fn pipelined_yuv_readback_matches_sync_readback() {
+    let Some(ctx) = require_gpu() else {
+        return;
+    };
+    let (w, h) = (130u32, 74u32);
+    let mut comp = Compositor::new(ctx.clone(), w, h);
+    let mut yuv_sync = YuvReadback::new(&ctx.device);
+    let mut yuv_pipe = YuvReadback::new(&ctx.device);
+
+    let frame = make_gradient_rgba8(w, h);
+    comp.render_linear(
+        w,
+        h,
+        &[RenderLayer::Single(LayerClipInput {
+            frame: &frame,
+            transform: Transform::default(),
+            base_rotation_deg: 0,
+            opacity: 1.0,
+            color_adjust: (0.0, 1.0, 1.0),
+        })],
+    );
+    let expected = yuv_sync
+        .convert_and_readback(&ctx, comp.linear_view(), w, h)
+        .unwrap();
+
+    let mut collected = Vec::new();
+    for idx in 0..5_i64 {
+        if yuv_pipe.pending_len() >= yuv_pipe.capacity()
+            && let Some(item) = yuv_pipe.collect_oldest(&ctx).unwrap()
+        {
+            collected.push(item);
+        }
+        yuv_pipe
+            .enqueue_convert(&ctx, comp.linear_view(), w, h, idx)
+            .unwrap();
+    }
+    while let Some(item) = yuv_pipe.collect_oldest(&ctx).unwrap() {
+        collected.push(item);
+    }
+
+    assert_eq!(collected.len(), 5);
+    for (i, (done_idx, planes)) in collected.into_iter().enumerate() {
+        assert_eq!(done_idx, i as i64);
+        assert_eq!(planes.y, expected.y);
+        assert_eq!(planes.u, expected.u);
+        assert_eq!(planes.v, expected.v);
+    }
+}

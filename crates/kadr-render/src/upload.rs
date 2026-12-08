@@ -1,5 +1,6 @@
 use crate::wgpu;
 use kadr_core::{ColorInfo, PixelFormat, VideoFrame};
+use std::collections::HashMap;
 
 pub struct UploadedFrame {
     pub width: u32,
@@ -9,12 +10,14 @@ pub struct UploadedFrame {
     pub p0: wgpu::TextureView,
     pub p1: wgpu::TextureView,
     pub p2: wgpu::TextureView,
-    _textures: Vec<wgpu::Texture>,
 }
 
 pub struct FrameUploader {
     dummy_view: wgpu::TextureView,
     _dummy_tex: wgpu::Texture,
+    pool: HashMap<(u32, u32, wgpu::TextureFormat), Vec<(wgpu::Texture, wgpu::TextureView)>>,
+    cursors: HashMap<(u32, u32, wgpu::TextureFormat), usize>,
+    total_pooled: usize,
 }
 
 impl FrameUploader {
@@ -56,11 +59,25 @@ impl FrameUploader {
         Self {
             dummy_view,
             _dummy_tex: dummy_tex,
+            pool: HashMap::new(),
+            cursors: HashMap::new(),
+            total_pooled: 0,
+        }
+    }
+
+    pub fn begin_frame(&mut self) {
+        for cursor in self.cursors.values_mut() {
+            *cursor = 0;
+        }
+        if self.total_pooled > 64 {
+            self.pool.clear();
+            self.cursors.clear();
+            self.total_pooled = 0;
         }
     }
 
     pub fn upload(
-        &self,
+        &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         frame: &VideoFrame,
@@ -71,7 +88,7 @@ impl FrameUploader {
             PixelFormat::Yuv420p => {
                 let cw = w.div_ceil(2);
                 let ch = h.div_ceil(2);
-                let t0 = upload_plane(
+                let v0 = self.upload_plane(
                     device,
                     queue,
                     "y_plane",
@@ -82,7 +99,7 @@ impl FrameUploader {
                     frame.planes[0].stride,
                     1,
                 );
-                let t1 = upload_plane(
+                let v1 = self.upload_plane(
                     device,
                     queue,
                     "u_plane",
@@ -93,7 +110,7 @@ impl FrameUploader {
                     frame.planes[1].stride,
                     1,
                 );
-                let t2 = upload_plane(
+                let v2 = self.upload_plane(
                     device,
                     queue,
                     "v_plane",
@@ -104,9 +121,6 @@ impl FrameUploader {
                     frame.planes[2].stride,
                     1,
                 );
-                let v0 = t0.create_view(&wgpu::TextureViewDescriptor::default());
-                let v1 = t1.create_view(&wgpu::TextureViewDescriptor::default());
-                let v2 = t2.create_view(&wgpu::TextureViewDescriptor::default());
                 UploadedFrame {
                     width: w,
                     height: h,
@@ -115,13 +129,12 @@ impl FrameUploader {
                     p0: v0,
                     p1: v1,
                     p2: v2,
-                    _textures: vec![t0, t1, t2],
                 }
             }
             PixelFormat::Nv12 => {
                 let cw = w.div_ceil(2);
                 let ch = h.div_ceil(2);
-                let t0 = upload_plane(
+                let v0 = self.upload_plane(
                     device,
                     queue,
                     "nv12_y",
@@ -132,7 +145,7 @@ impl FrameUploader {
                     frame.planes[0].stride,
                     1,
                 );
-                let t1 = upload_plane(
+                let v1 = self.upload_plane(
                     device,
                     queue,
                     "nv12_uv",
@@ -143,8 +156,6 @@ impl FrameUploader {
                     frame.planes[1].stride,
                     2,
                 );
-                let v0 = t0.create_view(&wgpu::TextureViewDescriptor::default());
-                let v1 = t1.create_view(&wgpu::TextureViewDescriptor::default());
                 UploadedFrame {
                     width: w,
                     height: h,
@@ -153,11 +164,10 @@ impl FrameUploader {
                     p0: v0,
                     p1: v1,
                     p2: self.dummy_view.clone(),
-                    _textures: vec![t0, t1],
                 }
             }
             PixelFormat::Rgba8 => {
-                let t0 = upload_plane(
+                let v0 = self.upload_plane(
                     device,
                     queue,
                     "rgba8",
@@ -168,7 +178,6 @@ impl FrameUploader {
                     frame.planes[0].stride,
                     4,
                 );
-                let v0 = t0.create_view(&wgpu::TextureViewDescriptor::default());
                 UploadedFrame {
                     width: w,
                     height: h,
@@ -177,59 +186,70 @@ impl FrameUploader {
                     p0: v0,
                     p1: self.dummy_view.clone(),
                     p2: self.dummy_view.clone(),
-                    _textures: vec![t0],
                 }
             }
         }
     }
-}
 
-#[allow(clippy::too_many_arguments)]
-fn upload_plane(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    label: &str,
-    width: u32,
-    height: u32,
-    format: wgpu::TextureFormat,
-    data: &[u8],
-    stride: u32,
-    bpp: u32,
-) -> wgpu::Texture {
-    let tex = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some(label),
-        size: wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-    });
-    let min_row = width * bpp;
-    let bpr = stride.max(min_row);
-    queue.write_texture(
-        wgpu::TexelCopyTextureInfo {
-            texture: &tex,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        data,
-        wgpu::TexelCopyBufferLayout {
-            offset: 0,
-            bytes_per_row: Some(bpr),
-            rows_per_image: Some(height),
-        },
-        wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        },
-    );
-    tex
+    #[allow(clippy::too_many_arguments)]
+    fn upload_plane(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        label: &str,
+        width: u32,
+        height: u32,
+        format: wgpu::TextureFormat,
+        data: &[u8],
+        stride: u32,
+        bpp: u32,
+    ) -> wgpu::TextureView {
+        let key = (width, height, format);
+        let cursor = self.cursors.entry(key).or_insert(0);
+        let list = self.pool.entry(key).or_default();
+        if *cursor == list.len() {
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            list.push((tex, view));
+            self.total_pooled += 1;
+        }
+        let (tex, view) = &list[*cursor];
+        *cursor += 1;
+
+        let min_row = width * bpp;
+        let bpr = stride.max(min_row);
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            data,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(bpr),
+                rows_per_image: Some(height),
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        view.clone()
+    }
 }

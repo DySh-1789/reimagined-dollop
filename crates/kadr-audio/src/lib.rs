@@ -86,4 +86,86 @@ mod tests {
         assert_eq!(cols.len(), 10);
         assert!(cols.iter().any(|&(mn, mx)| mn < -0.2 && mx > 0.2));
     }
+
+    #[test]
+    fn render_timeline_audio_with_speed_and_crossfade() {
+        use kadr_core::{
+            Clip, MediaId, Rational, StreamIndex, Time, Timeline, Track, TrackKind, Transition,
+        };
+
+        let m_left = MediaId::new();
+        let m_right = MediaId::new();
+        // Speed 2x over 1.2s effective span reaches source_t = 0.25 + 2.4 = 2.65s; allocate 3s.
+        let pcm_left = vec![0.4_f32; 48_000 * 3 * 2];
+        let pcm_right = vec![-0.4_f32; 48_000 * 2 * 2];
+
+        let mut c1 = Clip::new(
+            m_left,
+            StreamIndex(0),
+            Time::ZERO,
+            Time::from_secs_f64(0.25),
+            Time::from_secs_f64(1.0),
+        );
+        c1.speed = Rational::new(2, 1);
+        let c1_id = c1.id;
+
+        let c2 = Clip::new(
+            m_right,
+            StreamIndex(0),
+            Time::from_secs_f64(1.0),
+            Time::from_secs_f64(0.5),
+            Time::from_secs_f64(1.0),
+        );
+        let c2_id = c2.id;
+
+        let mut a1 = Track::new("A1", TrackKind::Audio);
+        a1.clips.push(c1);
+        a1.clips.push(c2);
+        a1.transitions
+            .push(Transition::new(c1_id, c2_id, Time::from_secs_f64(0.4)));
+
+        let timeline = Timeline {
+            video_tracks: vec![],
+            audio_tracks: vec![a1],
+        };
+
+        let mut out = vec![0.0_f32; 512 * 2];
+        // Left-only region at 0.2s -> +0.4
+        render_timeline_audio_block(
+            &timeline,
+            48_000,
+            (0.2_f64 * 48_000.0) as u64,
+            512,
+            |id| {
+                if id == m_left {
+                    Some(&pcm_left)
+                } else if id == m_right {
+                    Some(&pcm_right)
+                } else {
+                    None
+                }
+            },
+            &mut out,
+        );
+        assert!((out[0] - 0.4).abs() < 1e-4, "left sample={}", out[0]);
+
+        // Mid-crossfade at t = 1.0s -> equal-power sqrt(0.5)*(+0.4 - 0.4) ~= 0.0
+        render_timeline_audio_block(
+            &timeline,
+            48_000,
+            48_000,
+            512,
+            |id| {
+                if id == m_left {
+                    Some(&pcm_left)
+                } else if id == m_right {
+                    Some(&pcm_right)
+                } else {
+                    None
+                }
+            },
+            &mut out,
+        );
+        assert!(out[0].abs() < 0.05, "crossfade midpoint={}", out[0]);
+    }
 }

@@ -8,7 +8,7 @@ struct LayerParams {
     brightness: f32,
     contrast: f32,
     saturation: f32,
-    _pad0: f32,
+    base_rotation_rad: f32,
     _pad1: f32,
     _pad2: f32,
 }
@@ -44,19 +44,30 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
     let c = corners[vid];
     let uv = uvs[vid];
 
-    let cos_r = cos(params.rotation_rad);
-    let sin_r = sin(params.rotation_rad);
-    let rot_w = params.source_size.x * abs(cos_r) + params.source_size.y * abs(sin_r);
-    let rot_h = params.source_size.x * abs(sin_r) + params.source_size.y * abs(cos_r);
-    let fit = min(params.canvas_size.x / max(rot_w, 1.0), params.canvas_size.y / max(rot_h, 1.0));
+    // 1. Fit using base orientation only (portrait/landscape display matrix)
+    let cos_b = cos(params.base_rotation_rad);
+    let sin_b = sin(params.base_rotation_rad);
+    let base_w = params.source_size.x * abs(cos_b) + params.source_size.y * abs(sin_b);
+    let base_h = params.source_size.x * abs(sin_b) + params.source_size.y * abs(cos_b);
+    let fit = min(params.canvas_size.x / max(base_w, 1.0), params.canvas_size.y / max(base_h, 1.0));
 
-    let local_px = vec2<f32>(
-        c.x * params.source_size.x * fit * params.scale.x,
-        c.y * params.source_size.y * fit * params.scale.y,
+    // 2. Rotate raw source dimensions to display orientation, then apply fit and user scale
+    let raw_px = c * params.source_size;
+    let oriented_px = vec2<f32>(
+        raw_px.x * cos_b - raw_px.y * sin_b,
+        raw_px.x * sin_b + raw_px.y * cos_b,
     );
+    let scaled_px = vec2<f32>(
+        oriented_px.x * fit * params.scale.x,
+        oriented_px.y * fit * params.scale.y,
+    );
+
+    // 3. Apply user rotation without shrinking scale
+    let cos_u = cos(params.rotation_rad);
+    let sin_u = sin(params.rotation_rad);
     let rotated = vec2<f32>(
-        local_px.x * cos_r - local_px.y * sin_r,
-        local_px.x * sin_r + local_px.y * cos_r,
+        scaled_px.x * cos_u - scaled_px.y * sin_u,
+        scaled_px.x * sin_u + scaled_px.y * cos_u,
     );
 
     let ndc = vec2<f32>(

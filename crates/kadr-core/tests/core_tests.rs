@@ -534,3 +534,19 @@ fn command_merge_coalesces_slider_updates() {
     hist.undo(&mut proj);
     assert!((proj.timeline.find_clip(vid).unwrap().1.opacity - 1.0).abs() < 1e-6);
 }
+
+#[test]
+fn history_caps_undo_stack_at_max_history() {
+    let mut proj = Project::new("cap");
+    let mut hist = History::new();
+    for i in 0..(MAX_HISTORY + 25) {
+        let asset = sample_video_audio_asset(&format!("m_{i}"), 2.0);
+        hist.execute(&mut proj, Box::new(ImportMedia::new(asset)))
+            .unwrap();
+    }
+    let mut undone = 0usize;
+    while hist.undo(&mut proj) {
+        undone += 1;
+    }
+    assert_eq!(undone, MAX_HISTORY);
+}

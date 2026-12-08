@@ -1,12 +1,14 @@
 use kadr_core::{MediaId, Time, VideoFrame};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 pub const DEFAULT_CACHE_MAX_BYTES: usize = 1024 * 1024 * 1024; // 1 GiB
 
 pub struct FrameCache {
-    by_media: HashMap<MediaId, BTreeMap<i64, Arc<VideoFrame>>>,
-    lru: VecDeque<(MediaId, i64, usize)>,
+    by_media: HashMap<MediaId, BTreeMap<i64, (Arc<VideoFrame>, u64)>>,
+    lru: VecDeque<(MediaId, i64, u64)>,
+    next_gen: u64,
+    entry_count: usize,
     total_bytes: usize,
     max_bytes: usize,
 }
@@ -22,6 +24,8 @@ impl FrameCache {
         Self {
             by_media: HashMap::new(),
             lru: VecDeque::new(),
+            next_gen: 0,
+            entry_count: 0,
             total_bytes: 0,
             max_bytes: max_bytes.max(1024 * 1024),
         }
@@ -34,49 +38,102 @@ impl FrameCache {
     pub fn insert(&mut self, media_id: MediaId, frame: Arc<VideoFrame>) {
         let pts_ticks = frame.pts.0;
         let bytes = frame.byte_len();
+        self.next_gen = self.next_gen.wrapping_add(1);
+        let entry_gen = self.next_gen;
+
         let map = self.by_media.entry(media_id).or_default();
-        if let Some(old) = map.insert(pts_ticks, Arc::clone(&frame)) {
+        if let Some((old, _)) = map.insert(pts_ticks, (Arc::clone(&frame), entry_gen)) {
             self.total_bytes = self.total_bytes.saturating_sub(old.byte_len());
+        } else {
+            self.entry_count += 1;
         }
         self.total_bytes += bytes;
-        self.lru.push_back((media_id, pts_ticks, bytes));
+        self.lru.push_back((media_id, pts_ticks, entry_gen));
 
         while self.total_bytes > self.max_bytes {
-            let Some((ev_id, ev_pts, _)) = self.lru.pop_front() else {
+            let Some((ev_id, ev_pts, ev_gen)) = self.lru.pop_front() else {
                 break;
             };
+            let mut empty = false;
             if let Some(m) = self.by_media.get_mut(&ev_id)
-                && let Some(removed) = m.remove(&ev_pts)
+                && m.get(&ev_pts).is_some_and(|(_, g)| *g == ev_gen)
+                && let Some((removed, _)) = m.remove(&ev_pts)
             {
                 self.total_bytes = self.total_bytes.saturating_sub(removed.byte_len());
+                self.entry_count = self.entry_count.saturating_sub(1);
+                empty = m.is_empty();
+            }
+            if empty {
+                self.by_media.remove(&ev_id);
             }
         }
+        self.compact_lru_if_needed();
     }
 
-    /// Returns the cached frame with the largest `pts <= t` for `media_id`.
-    pub fn get_at(&self, media_id: MediaId, t: Time) -> Option<Arc<VideoFrame>> {
-        let map = self.by_media.get(&media_id)?;
-        map.range(..=t.0).next_back().map(|(_, f)| Arc::clone(f))
+    /// Returns the cached frame with the largest `pts <= t` for `media_id` and refreshes LRU order.
+    pub fn get_at(&mut self, media_id: MediaId, t: Time) -> Option<Arc<VideoFrame>> {
+        let (pts_key, frame) = {
+            let map = self.by_media.get_mut(&media_id)?;
+            let (&pts_key, entry) = map.range_mut(..=t.0).next_back()?;
+            self.next_gen = self.next_gen.wrapping_add(1);
+            entry.1 = self.next_gen;
+            (pts_key, Arc::clone(&entry.0))
+        };
+        self.lru.push_back((media_id, pts_key, self.next_gen));
+        self.compact_lru_if_needed();
+        Some(frame)
     }
 
     /// Returns an exact or near-exact cached frame matching `target_pts` within `tol`.
     pub fn get_matching(
-        &self,
+        &mut self,
         media_id: MediaId,
         target_pts: Time,
         tol: Time,
     ) -> Option<Arc<VideoFrame>> {
-        let f = self.get_at(media_id, target_pts)?;
-        if (target_pts.0 - f.pts.0).abs() <= tol.0 {
-            Some(f)
-        } else {
-            None
-        }
+        let match_pts = {
+            let map = self.by_media.get(&media_id)?;
+            let (&pts_key, _) = map.range(..=target_pts.0).next_back()?;
+            if (target_pts.0 - pts_key).abs() <= tol.0 {
+                pts_key
+            } else {
+                return None;
+            }
+        };
+        self.get_at(media_id, Time(match_pts))
+    }
+
+    pub fn retain_media(&mut self, active: &HashSet<MediaId>) {
+        self.by_media.retain(|id, map| {
+            if active.contains(id) {
+                true
+            } else {
+                for (frame, _) in map.values() {
+                    self.total_bytes = self.total_bytes.saturating_sub(frame.byte_len());
+                }
+                self.entry_count = self.entry_count.saturating_sub(map.len());
+                false
+            }
+        });
+        self.lru.retain(|(id, _, _)| active.contains(id));
     }
 
     pub fn clear(&mut self) {
         self.by_media.clear();
         self.lru.clear();
+        self.entry_count = 0;
         self.total_bytes = 0;
+        self.next_gen = 0;
+    }
+
+    fn compact_lru_if_needed(&mut self) {
+        if self.lru.len() > self.entry_count.saturating_mul(4) + 64 {
+            self.lru.retain(|(id, pts, g)| {
+                self.by_media
+                    .get(id)
+                    .and_then(|m| m.get(pts))
+                    .is_some_and(|(_, cur_g)| *cur_g == *g)
+            });
+        }
     }
 }

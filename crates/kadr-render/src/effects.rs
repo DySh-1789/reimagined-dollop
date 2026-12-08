@@ -21,7 +21,7 @@ pub struct LayerUniform {
     pub brightness: f32,
     pub contrast: f32,
     pub saturation: f32,
-    pub _pad0: f32,
+    pub base_rotation_rad: f32,
     pub _pad1: f32,
     pub _pad2: f32,
 }

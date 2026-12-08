@@ -16,13 +16,12 @@ impl ExportDialogState {
         let default_out = std::env::current_dir()
             .unwrap_or_else(|_| PathBuf::from("."))
             .join(format!("{}.mp4", project.name.replace(' ', "_")));
-        let mut settings = ExportSettings::from_project(project, default_out);
+        let settings = ExportSettings::from_project(project, default_out);
         let encoders = available_h264_encoders(&settings.encoder_preference);
         let selected_encoder = encoders
             .first()
             .cloned()
             .unwrap_or_else(|| "libx264".into());
-        settings.apply_preset(ExportPreset::P1080_30);
         Self {
             settings,
             available_encoders: encoders,
@@ -42,10 +41,12 @@ pub fn show(ctx: &egui::Context, project: &Project, state: &mut Option<ExportDia
         while let Ok(p) = handle.progress_rx.try_recv() {
             dlg.last_progress = Some(p);
         }
-        ctx.request_repaint();
     }
 
     let is_running = dlg.active_export.as_ref().is_some_and(|h| !h.is_finished());
+    if is_running {
+        ctx.request_repaint_after(std::time::Duration::from_millis(50));
+    }
 
     let mut close_requested = false;
     egui::Window::new("Export Video (MP4)")

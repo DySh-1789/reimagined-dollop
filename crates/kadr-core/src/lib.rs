@@ -11,8 +11,8 @@ pub mod transition;
 pub use clip::{Clip, ClipAudio, ClipId, EffectId, EffectInstance, EffectKind, LinkId, Transform};
 pub use command::{
     AddClips, AddTrack, AddTransition, ClipMove, ClipPropsSnapshot, Command, EditError, History,
-    ImportMedia, LinkClips, MoveClips, RemoveClips, RemoveTrack, RemoveTransition, SetClipProps,
-    SetTrackFlags, SetTransitionDuration, SplitAt, TrimClip, TrimEdge, UnlinkClips,
+    ImportMedia, LinkClips, MAX_HISTORY, MoveClips, RemoveClips, RemoveTrack, RemoveTransition,
+    SetClipProps, SetTrackFlags, SetTransitionDuration, SplitAt, TrimClip, TrimEdge, UnlinkClips,
 };
 pub use frame::{PixelFormat, Plane, VideoFrame};
 pub use io::{IoError, autosave_path, load_project, migrate_ron, save_project, write_autosave};

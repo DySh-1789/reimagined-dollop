@@ -53,12 +53,15 @@ pub struct Mp4Encoder {
     v_encoder: encoder::Video,
     v_enc_tb: ffmpeg_next::Rational,
     v_ost_tb: ffmpeg_next::Rational,
+    v_frame: frame::Video,
     a_stream_idx: usize,
     a_encoder: encoder::Audio,
     a_enc_tb: ffmpeg_next::Rational,
     a_ost_tb: ffmpeg_next::Rational,
+    a_frame: frame::Audio,
     a_frame_size: usize,
     a_pending_interleaved: Vec<f32>,
+    a_pending_offset: usize,
     a_samples_written: i64,
     width: u32,
     height: u32,
@@ -107,6 +110,13 @@ impl Mp4Encoder {
 
         let v_ost_tb = octx.stream(v_stream_idx).unwrap().time_base();
         let a_ost_tb = octx.stream(a_stream_idx).unwrap().time_base();
+        let v_frame = frame::Video::new(format::Pixel::YUV420P, cfg.width, cfg.height);
+        let mut a_frame = frame::Audio::new(
+            format::Sample::F32(format::sample::Type::Planar),
+            a_frame_size,
+            ChannelLayout::STEREO,
+        );
+        a_frame.set_rate(cfg.sample_rate);
 
         Ok(Self {
             octx,
@@ -114,12 +124,15 @@ impl Mp4Encoder {
             v_encoder: v_opened,
             v_enc_tb,
             v_ost_tb,
+            v_frame,
             a_stream_idx,
             a_encoder: a_opened,
             a_enc_tb,
             a_ost_tb,
+            a_frame,
             a_frame_size,
             a_pending_interleaved: Vec::new(),
+            a_pending_offset: 0,
             a_samples_written: 0,
             width: cfg.width,
             height: cfg.height,
@@ -138,21 +151,26 @@ impl Mp4Encoder {
         v: &[u8],
         frame_index: i64,
     ) -> Result<(), MediaError> {
-        let mut ff_frame = frame::Video::new(format::Pixel::YUV420P, self.width, self.height);
+        unsafe {
+            let rc = ffmpeg_next::ffi::av_frame_make_writable(self.v_frame.as_mut_ptr());
+            if rc < 0 {
+                return Err(MediaError::Ffmpeg(ffmpeg_next::Error::from(rc)));
+            }
+        }
         copy_into_ff_plane(
             y,
             self.width as usize,
             self.height as usize,
-            ff_frame.stride(0),
-            ff_frame.data_mut(0),
+            self.v_frame.stride(0),
+            self.v_frame.data_mut(0),
         );
         let cw = self.width.div_ceil(2) as usize;
         let ch = self.height.div_ceil(2) as usize;
-        copy_into_ff_plane(u, cw, ch, ff_frame.stride(1), ff_frame.data_mut(1));
-        copy_into_ff_plane(v, cw, ch, ff_frame.stride(2), ff_frame.data_mut(2));
-        ff_frame.set_pts(Some(frame_index));
+        copy_into_ff_plane(u, cw, ch, self.v_frame.stride(1), self.v_frame.data_mut(1));
+        copy_into_ff_plane(v, cw, ch, self.v_frame.stride(2), self.v_frame.data_mut(2));
+        self.v_frame.set_pts(Some(frame_index));
 
-        self.v_encoder.send_frame(&ff_frame)?;
+        self.v_encoder.send_frame(&self.v_frame)?;
         self.drain_video_packets()?;
         Ok(())
     }
@@ -160,42 +178,31 @@ impl Mp4Encoder {
     pub fn write_audio_interleaved(&mut self, samples_f32: &[f32]) -> Result<(), MediaError> {
         self.a_pending_interleaved.extend_from_slice(samples_f32);
         let chunk_len = self.a_frame_size * 2;
-        while self.a_pending_interleaved.len() >= chunk_len {
-            let chunk: Vec<f32> = self.a_pending_interleaved.drain(..chunk_len).collect();
-            self.encode_audio_chunk(&chunk, self.a_frame_size)?;
+        while self.a_pending_interleaved.len() - self.a_pending_offset >= chunk_len {
+            let off = self.a_pending_offset;
+            encode_audio_slice(
+                &self.a_pending_interleaved[off..off + chunk_len],
+                self.a_frame_size,
+                &mut self.a_frame,
+                &mut self.a_encoder,
+                &mut self.a_samples_written,
+                self.a_stream_idx,
+                self.a_enc_tb,
+                self.a_ost_tb,
+                &mut self.octx,
+            )?;
+            self.a_pending_offset += chunk_len;
         }
-        Ok(())
-    }
-
-    fn encode_audio_chunk(
-        &mut self,
-        interleaved: &[f32],
-        samples: usize,
-    ) -> Result<(), MediaError> {
-        let mut ff_frame = frame::Audio::new(
-            format::Sample::F32(format::sample::Type::Planar),
-            samples,
-            ChannelLayout::STEREO,
-        );
-        ff_frame.set_rate(self.a_enc_tb.denominator() as u32);
-        ff_frame.set_pts(Some(self.a_samples_written));
-        self.a_samples_written += samples as i64;
-
-        {
-            let left = ff_frame.plane_mut::<f32>(0);
-            for i in 0..samples {
-                left[i] = interleaved[i * 2];
-            }
+        if self.a_pending_offset >= self.a_pending_interleaved.len() {
+            self.a_pending_interleaved.clear();
+            self.a_pending_offset = 0;
+        } else if self.a_pending_offset >= 16_384 {
+            self.a_pending_interleaved
+                .copy_within(self.a_pending_offset.., 0);
+            let remaining = self.a_pending_interleaved.len() - self.a_pending_offset;
+            self.a_pending_interleaved.truncate(remaining);
+            self.a_pending_offset = 0;
         }
-        {
-            let right = ff_frame.plane_mut::<f32>(1);
-            for i in 0..samples {
-                right[i] = interleaved[i * 2 + 1];
-            }
-        }
-
-        self.a_encoder.send_frame(&ff_frame)?;
-        self.drain_audio_packets()?;
         Ok(())
     }
 
@@ -210,23 +217,33 @@ impl Mp4Encoder {
     }
 
     fn drain_audio_packets(&mut self) -> Result<(), MediaError> {
-        let mut pkt = Packet::empty();
-        while self.a_encoder.receive_packet(&mut pkt).is_ok() {
-            pkt.set_stream(self.a_stream_idx);
-            pkt.rescale_ts(self.a_enc_tb, self.a_ost_tb);
-            pkt.write_interleaved(&mut self.octx)?;
-        }
-        Ok(())
+        drain_audio_packets_inner(
+            &mut self.a_encoder,
+            self.a_stream_idx,
+            self.a_enc_tb,
+            self.a_ost_tb,
+            &mut self.octx,
+        )
     }
 
     pub fn finish(mut self) -> Result<(), MediaError> {
-        if !self.a_pending_interleaved.is_empty() {
-            let rem_frames = self.a_pending_interleaved.len() / 2;
-            let mut padded = std::mem::take(&mut self.a_pending_interleaved);
+        let rem = &self.a_pending_interleaved[self.a_pending_offset..];
+        let rem_frames = rem.len() / 2;
+        if rem_frames > 0 {
+            let mut padded = Vec::with_capacity(self.a_frame_size * 2);
+            padded.extend_from_slice(rem);
             padded.resize(self.a_frame_size * 2, 0.0);
-            if rem_frames > 0 {
-                self.encode_audio_chunk(&padded, self.a_frame_size)?;
-            }
+            encode_audio_slice(
+                &padded,
+                self.a_frame_size,
+                &mut self.a_frame,
+                &mut self.a_encoder,
+                &mut self.a_samples_written,
+                self.a_stream_idx,
+                self.a_enc_tb,
+                self.a_ost_tb,
+                &mut self.octx,
+            )?;
         }
         self.v_encoder.send_eof()?;
         self.drain_video_packets()?;
@@ -235,6 +252,61 @@ impl Mp4Encoder {
         self.octx.write_trailer()?;
         Ok(())
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_audio_slice(
+    interleaved: &[f32],
+    samples: usize,
+    a_frame: &mut frame::Audio,
+    a_encoder: &mut encoder::Audio,
+    a_samples_written: &mut i64,
+    a_stream_idx: usize,
+    a_enc_tb: ffmpeg_next::Rational,
+    a_ost_tb: ffmpeg_next::Rational,
+    octx: &mut format::context::Output,
+) -> Result<(), MediaError> {
+    unsafe {
+        let rc = ffmpeg_next::ffi::av_frame_make_writable(a_frame.as_mut_ptr());
+        if rc < 0 {
+            return Err(MediaError::Ffmpeg(ffmpeg_next::Error::from(rc)));
+        }
+    }
+    a_frame.set_rate(a_enc_tb.denominator() as u32);
+    a_frame.set_pts(Some(*a_samples_written));
+    *a_samples_written += samples as i64;
+
+    {
+        let left = a_frame.plane_mut::<f32>(0);
+        for i in 0..samples {
+            left[i] = interleaved[i * 2];
+        }
+    }
+    {
+        let right = a_frame.plane_mut::<f32>(1);
+        for i in 0..samples {
+            right[i] = interleaved[i * 2 + 1];
+        }
+    }
+
+    a_encoder.send_frame(a_frame)?;
+    drain_audio_packets_inner(a_encoder, a_stream_idx, a_enc_tb, a_ost_tb, octx)
+}
+
+fn drain_audio_packets_inner(
+    a_encoder: &mut encoder::Audio,
+    a_stream_idx: usize,
+    a_enc_tb: ffmpeg_next::Rational,
+    a_ost_tb: ffmpeg_next::Rational,
+    octx: &mut format::context::Output,
+) -> Result<(), MediaError> {
+    let mut pkt = Packet::empty();
+    while a_encoder.receive_packet(&mut pkt).is_ok() {
+        pkt.set_stream(a_stream_idx);
+        pkt.rescale_ts(a_enc_tb, a_ost_tb);
+        pkt.write_interleaved(octx)?;
+    }
+    Ok(())
 }
 
 fn copy_into_ff_plane(

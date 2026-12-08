@@ -110,3 +110,78 @@ fn playback_state_machine_repaint_and_transition_snapshot() {
     engine.end_scrub();
     assert_eq!(engine.state(), PlaybackState::Paused);
 }
+
+#[test]
+fn same_file_transition_and_media_removal_purges_frame_cache() {
+    let bars = probe(&fixture("clip_bars_60fps.mp4")).unwrap();
+    let mut proj = Project::new("same_file");
+    let v1 = proj.timeline.video_tracks[0].id;
+    let bars_id = bars.id;
+    proj.media.insert(bars);
+
+    let mut hist = History::new();
+    let c1 = Clip::new(
+        bars_id,
+        StreamIndex(0),
+        Time::ZERO,
+        Time::from_secs_f64(0.0),
+        Time::from_secs_f64(0.8),
+    );
+    let c2 = Clip::new(
+        bars_id,
+        StreamIndex(0),
+        Time::from_secs_f64(0.8),
+        Time::from_secs_f64(1.0),
+        Time::from_secs_f64(0.8),
+    );
+    let c1_id = c1.id;
+    let c2_id = c2.id;
+    hist.execute(&mut proj, Box::new(AddClips::new(vec![(v1, c1), (v1, c2)])))
+        .unwrap();
+    hist.execute(
+        &mut proj,
+        Box::new(AddTransition::new(
+            v1,
+            c1_id,
+            c2_id,
+            TransitionKind::CrossDissolve,
+            Time::from_secs_f64(0.4),
+        )),
+    )
+    .unwrap();
+
+    let sink = Box::new(NullSink::new(48_000));
+    let mut engine = PlaybackEngine::new(proj.clone(), sink, Arc::new(|| {}));
+    engine.seek(Time::from_secs_f64(0.8));
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(4);
+    let hash_a = loop {
+        engine.tick();
+        let snap = engine.snapshot_layers();
+        if let Some(ResolvedLayer::Transition { left, right, .. }) = snap.layers.first() {
+            assert_ne!(
+                left.frame.pts, right.frame.pts,
+                "same-file transition must resolve distinct source frames"
+            );
+            break snap.content_hash;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for same-file transition frames"
+        );
+        thread::sleep(Duration::from_millis(10));
+    };
+
+    engine.seek(Time::from_secs_f64(0.85));
+    let snap_b = engine.snapshot_layers();
+    assert_ne!(
+        hash_a, snap_b.content_hash,
+        "transition progress change must change content_hash"
+    );
+
+    // Removing the asset from project must purge its decoded frames from FrameCache
+    assert!(engine.frame_cache().lock().unwrap().total_bytes() > 0);
+    let empty_proj = Project::new("empty");
+    engine.sync_project(&empty_proj);
+    assert_eq!(engine.frame_cache().lock().unwrap().total_bytes(), 0);
+}

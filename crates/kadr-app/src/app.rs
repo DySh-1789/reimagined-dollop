@@ -6,9 +6,9 @@ use eframe::egui_wgpu;
 use egui::{Color32, ColorImage, TextureHandle, TextureOptions};
 use kadr_audio::{WaveformCache, WaveformPeaks};
 use kadr_core::{
-    AddClips, Clip, ClipId, Command, History, LinkId, MediaId, Project, Rational, RemoveClips,
-    RemoveTransition, SplitAt, Time, TrackId, TrackKind, TransitionId, autosave_path, load_project,
-    save_project, write_autosave,
+    AddClips, Clip, ClipId, Command, History, LinkId, MediaAsset, MediaId, Project, Rational,
+    RemoveClips, RemoveTransition, SplitAt, Time, Track, TrackId, TrackKind, TransitionId,
+    autosave_path, load_project, save_project, write_autosave,
 };
 use kadr_media::{Thumbnail, load_or_generate_thumbnail, load_or_generate_waveform, probe};
 use kadr_playback::{PlaybackEngine, PlaybackState};
@@ -17,7 +17,6 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread;
 use std::time::{Duration, Instant};
 
 pub struct CliOptions {
@@ -50,6 +49,8 @@ pub struct KadrApp {
     waveforms: WaveformCache,
     wave_tx: Sender<(MediaId, WaveformPeaks)>,
     wave_rx: Receiver<(MediaId, WaveformPeaks)>,
+    import_tx: Sender<Result<MediaAsset, (PathBuf, String)>>,
+    import_rx: Receiver<Result<MediaAsset, (PathBuf, String)>>,
 
     pool_tab: PoolTab,
     selected_clip: Option<ClipId>,
@@ -112,6 +113,7 @@ impl KadrApp {
 
         let (thumb_tx, thumb_rx) = unbounded();
         let (wave_tx, wave_rx) = unbounded();
+        let (import_tx, import_rx) = unbounded();
 
         let initial_clip = if cli.open_project.is_some() {
             project
@@ -139,6 +141,8 @@ impl KadrApp {
             waveforms: WaveformCache::default(),
             wave_tx,
             wave_rx,
+            import_tx,
+            import_rx,
             pool_tab: PoolTab::Media,
             selected_clip: initial_clip,
             selected_transition: None,
@@ -186,11 +190,11 @@ impl KadrApp {
         }
     }
 
-    fn spawn_asset_analysis(&self, ctx: egui::Context, asset: kadr_core::MediaAsset) {
+    fn spawn_asset_analysis(&self, ctx: egui::Context, asset: MediaAsset) {
         let t_tx = self.thumb_tx.clone();
         let t_asset = asset.clone();
         let t_ctx = ctx.clone();
-        thread::spawn(move || {
+        rayon::spawn(move || {
             if let Ok(thumb) = load_or_generate_thumbnail(&t_asset) {
                 let _ = t_tx.send((t_asset.id, thumb));
                 t_ctx.request_repaint();
@@ -200,7 +204,7 @@ impl KadrApp {
         if asset.audio.is_some() {
             let w_tx = self.wave_tx.clone();
             let sr = self.project.settings.sample_rate;
-            thread::spawn(move || {
+            rayon::spawn(move || {
                 if let Ok(peaks) = load_or_generate_waveform(&asset, sr) {
                     let _ = w_tx.send((asset.id, peaks));
                     ctx.request_repaint();
@@ -210,22 +214,18 @@ impl KadrApp {
     }
 
     fn import_paths(&mut self, ctx: &egui::Context, paths: &[PathBuf]) {
-        let mut imported = 0usize;
-        for path in paths {
-            match probe(path) {
-                Ok(asset) => {
-                    let asset_copy = asset.clone();
-                    self.execute_command(Box::new(kadr_core::ImportMedia::new(asset)));
-                    self.spawn_asset_analysis(ctx.clone(), asset_copy);
-                    imported += 1;
-                }
-                Err(e) => {
-                    self.set_status(format!("Failed to import {}: {e}", path.display()));
-                }
-            }
+        if paths.is_empty() {
+            return;
         }
-        if imported > 0 {
-            self.set_status(format!("Imported {imported} asset(s)"));
+        self.set_status(format!("Importing {} file(s)...", paths.len()));
+        for path in paths.iter().cloned() {
+            let tx = self.import_tx.clone();
+            let cb_ctx = ctx.clone();
+            rayon::spawn(move || {
+                let res = probe(&path).map_err(|e| (path, e.to_string()));
+                let _ = tx.send(res);
+                cb_ctx.request_repaint();
+            });
         }
     }
 
@@ -262,64 +262,90 @@ impl KadrApp {
             })
             .or_else(|| self.project.timeline.audio_tracks.first().map(|t| t.id));
 
-        let mut placements = Vec::new();
-        let has_v = asset.video.is_some();
-        let has_a = asset.audio.is_some();
-        let link = (has_v && has_a).then(LinkId::new);
+        let track_free_at = |trk: &Track, start: Time| -> bool {
+            !trk.locked
+                && !trk
+                    .clips
+                    .iter()
+                    .any(|c| !(start + dur <= c.timeline_start || start >= c.timeline_end()))
+        };
 
         let compute_start = |trk_id: TrackId, desired: Option<Time>| -> Time {
             let Some(trk) = self.project.timeline.find_track(trk_id) else {
                 return Time::ZERO;
             };
-            if let Some(d) = desired {
-                let overlaps = trk
-                    .clips
-                    .iter()
-                    .any(|c| !(d + dur <= c.timeline_start || d >= c.timeline_end()));
-                if !overlaps {
-                    return d;
-                }
+            if let Some(d) = desired
+                && track_free_at(trk, d)
+            {
+                return d;
             }
             trk.duration()
         };
 
-        let start_t = if has_v {
-            v_track_id
-                .map(|id| compute_start(id, at_time))
-                .unwrap_or(Time::ZERO)
-        } else {
-            a_track_id
-                .map(|id| compute_start(id, at_time))
-                .unwrap_or(Time::ZERO)
-        };
+        let mut placements = Vec::new();
+        let has_v = asset.video.is_some();
+        let has_a = asset.audio.is_some();
+        let link = (has_v && has_a).then(LinkId::new);
 
-        if let (Some(v), Some(v_trk)) = (&asset.video, v_track_id) {
-            let mut vc = Clip::new(asset.id, v.stream_index, start_t, Time::ZERO, dur);
-            vc.link = link;
-            self.selected_clip = Some(vc.id);
-            placements.push((v_trk, vc));
-        }
-        if let (Some(a), Some(a_trk)) = (&asset.audio, a_track_id) {
-            let a_start = if has_v {
-                self.project
+        match (&asset.video, v_track_id, &asset.audio, a_track_id) {
+            (Some(v), Some(v_trk), Some(a), Some(pref_a_trk)) => {
+                let candidate_t = compute_start(v_trk, at_time);
+                let free_a = self
+                    .project
                     .timeline
-                    .find_track(a_trk)
-                    .map(|t| {
-                        let overlaps = t.clips.iter().any(|c| {
-                            !(start_t + dur <= c.timeline_start || start_t >= c.timeline_end())
-                        });
-                        if overlaps { t.duration() } else { start_t }
-                    })
-                    .unwrap_or(start_t)
-            } else {
-                start_t
-            };
-            let mut ac = Clip::new(asset.id, a.stream_index, a_start, Time::ZERO, dur);
-            ac.link = link;
-            if !has_v {
-                self.selected_clip = Some(ac.id);
+                    .find_track(pref_a_trk)
+                    .filter(|t| track_free_at(t, candidate_t))
+                    .map(|t| t.id)
+                    .or_else(|| {
+                        self.project
+                            .timeline
+                            .audio_tracks
+                            .iter()
+                            .find(|t| track_free_at(t, candidate_t))
+                            .map(|t| t.id)
+                    });
+
+                let (chosen_a_trk, chosen_start) = if let Some(a_id) = free_a {
+                    (a_id, candidate_t)
+                } else {
+                    let v_end = self
+                        .project
+                        .timeline
+                        .find_track(v_trk)
+                        .map(|t| t.duration())
+                        .unwrap_or(Time::ZERO);
+                    let a_end = self
+                        .project
+                        .timeline
+                        .find_track(pref_a_trk)
+                        .map(|t| t.duration())
+                        .unwrap_or(Time::ZERO);
+                    (pref_a_trk, v_end.max(a_end))
+                };
+
+                let mut vc = Clip::new(asset.id, v.stream_index, chosen_start, Time::ZERO, dur);
+                vc.link = link;
+                let mut ac = Clip::new(asset.id, a.stream_index, chosen_start, Time::ZERO, dur);
+                ac.link = link;
+                self.selected_clip = Some(vc.id);
+                placements.push((v_trk, vc));
+                placements.push((chosen_a_trk, ac));
             }
-            placements.push((a_trk, ac));
+            (Some(v), Some(v_trk), _, _) => {
+                let start_t = compute_start(v_trk, at_time);
+                let mut vc = Clip::new(asset.id, v.stream_index, start_t, Time::ZERO, dur);
+                vc.link = link;
+                self.selected_clip = Some(vc.id);
+                placements.push((v_trk, vc));
+            }
+            (_, _, Some(a), Some(a_trk)) => {
+                let start_t = compute_start(a_trk, at_time);
+                let mut ac = Clip::new(asset.id, a.stream_index, start_t, Time::ZERO, dur);
+                ac.link = link;
+                self.selected_clip = Some(ac.id);
+                placements.push((a_trk, ac));
+            }
+            _ => {}
         }
 
         if !placements.is_empty() {
@@ -383,6 +409,34 @@ impl KadrApp {
         }
     }
 
+    fn reset_project_state(
+        &mut self,
+        ctx: &egui::Context,
+        project: Project,
+        path: Option<PathBuf>,
+    ) {
+        self.project = project;
+        self.project_path = path;
+        self.history.clear();
+        self.selected_clip = None;
+        self.selected_transition = None;
+        self.thumbnails.clear();
+        self.waveforms.entries.clear();
+        self.playback.pause();
+        self.playback.sync_project(&self.project);
+        self.playback.seek(Time::ZERO);
+        for asset in self
+            .project
+            .media
+            .assets
+            .values()
+            .cloned()
+            .collect::<Vec<_>>()
+        {
+            self.spawn_asset_analysis(ctx.clone(), asset);
+        }
+    }
+
     fn open_project_dialog(&mut self, ctx: &egui::Context) {
         if let Some(path) = rfd::FileDialog::new()
             .add_filter("Kadr Project", &["kadr"])
@@ -390,26 +444,7 @@ impl KadrApp {
         {
             match load_project(&path) {
                 Ok(proj) => {
-                    self.project = proj;
-                    self.project_path = Some(path.clone());
-                    self.history.clear();
-                    self.selected_clip = None;
-                    self.selected_transition = None;
-                    self.thumbnails.clear();
-                    self.waveforms.entries.clear();
-                    self.playback.pause();
-                    self.playback.sync_project(&self.project);
-                    self.playback.seek(Time::ZERO);
-                    for asset in self
-                        .project
-                        .media
-                        .assets
-                        .values()
-                        .cloned()
-                        .collect::<Vec<_>>()
-                    {
-                        self.spawn_asset_analysis(ctx.clone(), asset);
-                    }
+                    self.reset_project_state(ctx, proj, Some(path.clone()));
                     self.set_status(format!("Loaded {}", path.display()));
                 }
                 Err(e) => self.set_status(format!("Open failed: {e}")),
@@ -515,6 +550,20 @@ impl eframe::App for KadrApp {
         while let Ok((id, peaks)) = self.wave_rx.try_recv() {
             self.waveforms.entries.insert(id, peaks);
         }
+        while let Ok(res) = self.import_rx.try_recv() {
+            match res {
+                Ok(asset) => {
+                    let name = asset.name.clone();
+                    let asset_copy = asset.clone();
+                    self.execute_command(Box::new(kadr_core::ImportMedia::new(asset)));
+                    self.spawn_asset_analysis(ctx.clone(), asset_copy);
+                    self.set_status(format!("Imported {name}"));
+                }
+                Err((path, err)) => {
+                    self.set_status(format!("Failed to import {}: {err}", path.display()));
+                }
+            }
+        }
 
         // OS drag-and-drop file import
         let dropped: Vec<PathBuf> = ctx.input(|i| {
@@ -563,14 +612,8 @@ impl eframe::App for KadrApp {
                     ui.strong(egui::RichText::new("KADR").color(Color32::from_rgb(56, 189, 248)));
                     ui.separator();
                     if ui.button("New").clicked() {
-                        self.project = Project::new("Untitled");
-                        self.project_path = None;
-                        self.history.clear();
-                        self.selected_clip = None;
-                        self.selected_transition = None;
-                        self.playback.pause();
-                        self.playback.sync_project(&self.project);
-                        self.playback.seek(Time::ZERO);
+                        self.reset_project_state(&ctx, Project::new("Untitled"), None);
+                        self.set_status("New project created");
                     }
                     if ui.button("Open").clicked() {
                         self.open_project_dialog(&ctx);

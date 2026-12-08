@@ -1,6 +1,7 @@
 use crate::context::{GpuContext, RenderError};
 use crate::effects::RgbToYuvUniform;
 use crate::wgpu;
+use std::collections::VecDeque;
 use std::sync::mpsc;
 
 pub fn align_bytes_per_row(unaligned: u32) -> u32 {
@@ -65,12 +66,28 @@ impl StagingPool {
         Self { slots, cursor: 0 }
     }
 
-    fn next_slot(&mut self, device: &wgpu::Device, y_size: u64, uv_size: u64) -> &StagingSlot {
+    fn acquire_slot_idx(&mut self, device: &wgpu::Device, y_size: u64, uv_size: u64) -> usize {
         let idx = self.cursor;
         self.cursor = (self.cursor + 1) % self.slots.len();
         self.slots[idx].ensure_size(device, y_size, uv_size);
-        &self.slots[idx]
+        idx
     }
+}
+
+struct PendingReadback {
+    slot_idx: usize,
+    frame_idx: i64,
+    width: u32,
+    height: u32,
+    uv_w: u32,
+    uv_h: u32,
+    y_stride: u32,
+    uv_stride: u32,
+    y_size: u64,
+    uv_size: u64,
+    rx_y: mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
+    rx_u: mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
+    rx_v: mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
 }
 
 pub struct YuvReadback {
@@ -84,6 +101,7 @@ pub struct YuvReadback {
     gpu_y_size: u64,
     gpu_uv_size: u64,
     staging: StagingPool,
+    pending: VecDeque<PendingReadback>,
 }
 
 impl YuvReadback {
@@ -193,19 +211,33 @@ impl YuvReadback {
             gpu_y_size: 256,
             gpu_uv_size: 256,
             staging: StagingPool::new(device, 3),
+            pending: VecDeque::with_capacity(3),
         }
     }
 
-    pub fn convert_and_readback(
+    pub fn capacity(&self) -> usize {
+        self.staging.slots.len()
+    }
+
+    pub fn pending_len(&self) -> usize {
+        self.pending.len()
+    }
+
+    pub fn enqueue_convert(
         &mut self,
         ctx: &GpuContext,
         linear_view: &wgpu::TextureView,
         width: u32,
         height: u32,
-    ) -> Result<Yuv420pPlanes, RenderError> {
+        frame_idx: i64,
+    ) -> Result<(), RenderError> {
         if width == 0 || height == 0 {
             return Err(RenderError::InvalidDimensions(width, height));
         }
+        assert!(
+            self.pending.len() < self.staging.slots.len(),
+            "YUV readback staging pool is full; collect_oldest before enqueue_convert"
+        );
         let uv_w = width.div_ceil(2);
         let uv_h = height.div_ceil(2);
         let y_stride = align_bytes_per_row(width);
@@ -258,7 +290,8 @@ impl YuvReadback {
             ],
         });
 
-        let slot = self.staging.next_slot(&ctx.device, y_size, uv_size);
+        let slot_idx = self.staging.acquire_slot_idx(&ctx.device, y_size, uv_size);
+        let slot = &self.staging.slots[slot_idx];
         let mut enc = ctx
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -286,17 +319,92 @@ impl YuvReadback {
         enc.copy_buffer_to_buffer(&self.gpu_v, 0, &slot.v_buf, 0, uv_size);
         ctx.queue.submit([enc.finish()]);
 
-        let y = map_and_unpad(ctx, &slot.y_buf, y_size, width, height, y_stride)?;
-        let u = map_and_unpad(ctx, &slot.u_buf, uv_size, uv_w, uv_h, uv_stride)?;
-        let v = map_and_unpad(ctx, &slot.v_buf, uv_size, uv_w, uv_h, uv_stride)?;
+        let rx_y = start_map_async(&slot.y_buf, y_size);
+        let rx_u = start_map_async(&slot.u_buf, uv_size);
+        let rx_v = start_map_async(&slot.v_buf, uv_size);
 
-        Ok(Yuv420pPlanes {
+        self.pending.push_back(PendingReadback {
+            slot_idx,
+            frame_idx,
             width,
             height,
-            y,
-            u,
-            v,
-        })
+            uv_w,
+            uv_h,
+            y_stride,
+            uv_stride,
+            y_size,
+            uv_size,
+            rx_y,
+            rx_u,
+            rx_v,
+        });
+        Ok(())
+    }
+
+    pub fn collect_oldest(
+        &mut self,
+        ctx: &GpuContext,
+    ) -> Result<Option<(i64, Yuv420pPlanes)>, RenderError> {
+        let Some(req) = self.pending.pop_front() else {
+            return Ok(None);
+        };
+        let slot = &self.staging.slots[req.slot_idx];
+        let res_y = await_map_rx(ctx, &req.rx_y);
+        let res_u = await_map_rx(ctx, &req.rx_u);
+        let res_v = await_map_rx(ctx, &req.rx_v);
+
+        if let Err(e) = res_y.and(res_u).and(res_v) {
+            slot.y_buf.unmap();
+            slot.u_buf.unmap();
+            slot.v_buf.unmap();
+            return Err(e);
+        }
+
+        let y = unpad_mapped_slice(&slot.y_buf, req.y_size, req.width, req.height, req.y_stride);
+        let u = unpad_mapped_slice(&slot.u_buf, req.uv_size, req.uv_w, req.uv_h, req.uv_stride);
+        let v = unpad_mapped_slice(&slot.v_buf, req.uv_size, req.uv_w, req.uv_h, req.uv_stride);
+
+        slot.y_buf.unmap();
+        slot.u_buf.unmap();
+        slot.v_buf.unmap();
+
+        Ok(Some((
+            req.frame_idx,
+            Yuv420pPlanes {
+                width: req.width,
+                height: req.height,
+                y: y?,
+                u: u?,
+                v: v?,
+            },
+        )))
+    }
+
+    pub fn discard_pending(&mut self, ctx: &GpuContext) {
+        while let Some(req) = self.pending.pop_front() {
+            let slot = &self.staging.slots[req.slot_idx];
+            let _ = await_map_rx(ctx, &req.rx_y);
+            let _ = await_map_rx(ctx, &req.rx_u);
+            let _ = await_map_rx(ctx, &req.rx_v);
+            slot.y_buf.unmap();
+            slot.u_buf.unmap();
+            slot.v_buf.unmap();
+        }
+    }
+
+    pub fn convert_and_readback(
+        &mut self,
+        ctx: &GpuContext,
+        linear_view: &wgpu::TextureView,
+        width: u32,
+        height: u32,
+    ) -> Result<Yuv420pPlanes, RenderError> {
+        self.discard_pending(ctx);
+        self.enqueue_convert(ctx, linear_view, width, height, 0)?;
+        let (_, planes) = self
+            .collect_oldest(ctx)?
+            .ok_or(RenderError::BufferAsync(wgpu::BufferAsyncError))?;
+        Ok(planes)
     }
 }
 
@@ -348,7 +456,11 @@ pub fn readback_rgba8(
     );
     ctx.queue.submit([enc.finish()]);
 
-    map_and_unpad(ctx, &staging, total_size, row_bytes, height, padded_bpr)
+    let rx = start_map_async(&staging, total_size);
+    await_map_rx(ctx, &rx)?;
+    let tight = unpad_mapped_slice(&staging, total_size, row_bytes, height, padded_bpr);
+    staging.unmap();
+    tight
 }
 
 fn alloc_gpu_storage(
@@ -371,8 +483,36 @@ fn alloc_gpu_storage(
     )
 }
 
-fn map_and_unpad(
+fn start_map_async(
+    buf: &wgpu::Buffer,
+    size: u64,
+) -> mpsc::Receiver<Result<(), wgpu::BufferAsyncError>> {
+    let (tx, rx) = mpsc::channel();
+    buf.slice(0..size)
+        .map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+    rx
+}
+
+fn await_map_rx(
     ctx: &GpuContext,
+    rx: &mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
+) -> Result<(), RenderError> {
+    loop {
+        match rx.try_recv() {
+            Ok(res) => return Ok(res?),
+            Err(mpsc::TryRecvError::Disconnected) => {
+                return Err(RenderError::BufferAsync(wgpu::BufferAsyncError));
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                ctx.device.poll(wgpu::PollType::wait_indefinitely())?;
+            }
+        }
+    }
+}
+
+fn unpad_mapped_slice(
     buf: &wgpu::Buffer,
     size: u64,
     row_bytes: u32,
@@ -380,25 +520,15 @@ fn map_and_unpad(
     padded_stride: u32,
 ) -> Result<Vec<u8>, RenderError> {
     let slice = buf.slice(0..size);
-    let (tx, rx) = mpsc::channel();
-    slice.map_async(wgpu::MapMode::Read, move |res| {
-        let _ = tx.send(res);
-    });
-    ctx.device.poll(wgpu::PollType::wait_indefinitely())?;
-    rx.recv().map_err(|_| wgpu::BufferAsyncError)??;
-
+    let mapped = slice
+        .get_mapped_range()
+        .map_err(|_| wgpu::BufferAsyncError)?;
     let mut tight = Vec::with_capacity((row_bytes as usize) * (rows as usize));
-    {
-        let mapped = slice
-            .get_mapped_range()
-            .map_err(|_| wgpu::BufferAsyncError)?;
-        let stride = padded_stride as usize;
-        let rb = row_bytes as usize;
-        for r in 0..rows as usize {
-            let start = r * stride;
-            tight.extend_from_slice(&mapped[start..start + rb]);
-        }
+    let stride = padded_stride as usize;
+    let rb = row_bytes as usize;
+    for r in 0..rows as usize {
+        let start = r * stride;
+        tight.extend_from_slice(&mapped[start..start + rb]);
     }
-    buf.unmap();
     Ok(tight)
 }

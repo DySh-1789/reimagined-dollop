@@ -4,8 +4,10 @@ use crate::project::Project;
 use crate::time::Time;
 use crate::timeline::{Timeline, Track, TrackId, TrackKind, ValidationError};
 use crate::transition::{Transition, TransitionId, TransitionKind};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use thiserror::Error;
+
+pub const MAX_HISTORY: usize = 200;
 
 #[derive(Debug, Error)]
 pub enum EditError {
@@ -44,7 +46,7 @@ pub trait Command: Send + std::fmt::Debug {
 
 #[derive(Debug, Default)]
 pub struct History {
-    undo_stack: Vec<Box<dyn Command>>,
+    undo_stack: VecDeque<Box<dyn Command>>,
     redo_stack: Vec<Box<dyn Command>>,
     revision: u64,
 }
@@ -67,7 +69,7 @@ impl History {
     }
 
     pub fn undo_label(&self) -> Option<&str> {
-        self.undo_stack.last().map(|c| c.label())
+        self.undo_stack.back().map(|c| c.label())
     }
 
     pub fn redo_label(&self) -> Option<&str> {
@@ -82,17 +84,20 @@ impl History {
         cmd.apply(project)?;
         self.redo_stack.clear();
         self.revision += 1;
-        if let Some(prev) = self.undo_stack.last_mut()
+        if let Some(prev) = self.undo_stack.back_mut()
             && prev.try_merge(cmd.as_mut())
         {
             return Ok(());
         }
-        self.undo_stack.push(cmd);
+        self.undo_stack.push_back(cmd);
+        while self.undo_stack.len() > MAX_HISTORY {
+            self.undo_stack.pop_front();
+        }
         Ok(())
     }
 
     pub fn undo(&mut self, project: &mut Project) -> bool {
-        let Some(mut cmd) = self.undo_stack.pop() else {
+        let Some(mut cmd) = self.undo_stack.pop_back() else {
             return false;
         };
         cmd.revert(project);
@@ -106,7 +111,10 @@ impl History {
             return Ok(false);
         };
         cmd.apply(project)?;
-        self.undo_stack.push(cmd);
+        self.undo_stack.push_back(cmd);
+        while self.undo_stack.len() > MAX_HISTORY {
+            self.undo_stack.pop_front();
+        }
         self.revision += 1;
         Ok(true)
     }

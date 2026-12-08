@@ -146,7 +146,7 @@ pub fn show(
             ui.allocate_exact_size(Vec2::new(canvas_w, RULER_H), Sense::click_and_drag());
         draw_ruler(ui, ruler_rect, project, playback, state);
 
-        if ruler_resp.drag_started() || ruler_resp.clicked() {
+        if ruler_resp.drag_started() {
             playback.begin_scrub();
             if let Some(pos) = ruler_resp.interact_pointer_pos() {
                 let t = Time::from_secs_f64(state.x_to_secs(pos.x, canvas_left));
@@ -159,6 +159,12 @@ pub fn show(
             }
         } else if ruler_resp.drag_stopped() {
             playback.end_scrub();
+        } else if ruler_resp.clicked() {
+            playback.pause();
+            if let Some(pos) = ruler_resp.interact_pointer_pos() {
+                let t = Time::from_secs_f64(state.x_to_secs(pos.x, canvas_left));
+                playback.seek(t);
+            }
         }
     });
 
