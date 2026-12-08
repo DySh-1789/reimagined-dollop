@@ -1,0 +1,20 @@
+[package]
+name = "kadr-media"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+ffmpeg-next.workspace = true
+image.workspace = true
+kadr-audio.workspace = true
+kadr-core.workspace = true
+rayon.workspace = true
+ron.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+uuid.workspace = true

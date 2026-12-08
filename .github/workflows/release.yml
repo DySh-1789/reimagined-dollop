@@ -1,0 +1,87 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag'
+        required: true
+        default: 'v0.1.0'
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    runs-on: windows-latest
+    env:
+      FFMPEG_ARCHIVE_URL: https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n9.1-latest-win64-lgpl-shared-9.1.zip
+      FFMPEG_CACHE_DIR: ${{ runner.temp }}\ffmpeg-btbn
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Cache prebuilt BtbN FFmpeg
+        id: cache-ffmpeg
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.FFMPEG_CACHE_DIR }}
+          key: win64-btbn-ffmpeg-n9.1-lgpl-shared-v1
+      - name: Download prebuilt BtbN FFmpeg
+        if: steps.cache-ffmpeg.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path $env:FFMPEG_CACHE_DIR | Out-Null
+          $zip = "$env:RUNNER_TEMP\ffmpeg.zip"
+          Invoke-WebRequest -Uri $env:FFMPEG_ARCHIVE_URL -OutFile $zip
+          Expand-Archive -Path $zip -DestinationPath $env:FFMPEG_CACHE_DIR -Force
+      - name: Configure FFmpeg and libclang paths
+        shell: pwsh
+        run: |
+          $root = Get-ChildItem -Path $env:FFMPEG_CACHE_DIR -Directory | Select-Object -First 1 -ExpandProperty FullName
+          echo "FFMPEG_DIR=$root" >> $env:GITHUB_ENV
+          echo "$root\bin" >> $env:GITHUB_PATH
+          if (-not (Test-Path "C:\Program Files\LLVM\bin\libclang.dll")) {
+            choco install llvm -y --no-progress
+          }
+          echo "LIBCLANG_PATH=C:\Program Files\LLVM\bin" >> $env:GITHUB_ENV
+      - name: Build release kadr.exe
+        run: cargo build --release -p kadr-app
+      - name: Package Windows bundle
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist\kadr-windows-x64 | Out-Null
+          Copy-Item target\release\kadr.exe dist\kadr-windows-x64\
+          Copy-Item "$env:FFMPEG_DIR\bin\*.dll" dist\kadr-windows-x64\
+          Copy-Item LICENSE dist\kadr-windows-x64\LICENSE.txt
+          if (Test-Path "$env:FFMPEG_DIR\LICENSE.txt") {
+            Copy-Item "$env:FFMPEG_DIR\LICENSE.txt" dist\kadr-windows-x64\FFMPEG-LICENSE.txt
+          }
+          @(
+            "Kadr - Video Editor (Windows x64)"
+            ""
+            "Extract all files into one folder and launch kadr.exe."
+            "Keep all bundled FFmpeg *.dll files in the same directory as kadr.exe."
+          ) | Set-Content -Path dist\kadr-windows-x64\README.txt -Encoding utf8
+          Compress-Archive -Path dist\kadr-windows-x64\* -DestinationPath dist\kadr-windows-x64.zip -Force
+      - name: Upload Windows build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kadr-windows-x64
+          path: dist/kadr-windows-x64.zip
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
+          gh release view $tag 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag dist\kadr-windows-x64.zip --clobber
+          } else {
+            gh release create $tag dist\kadr-windows-x64.zip --title "Kadr $tag" --notes "Kadr $tag (Windows x64). Extract all files from kadr-windows-x64.zip into one folder and launch kadr.exe (keep bundled LGPL FFmpeg DLLs next to kadr.exe)."
+          }

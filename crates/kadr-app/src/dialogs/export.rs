@@ -1,0 +1,195 @@
+use kadr_core::Project;
+use kadr_export::{ExportHandle, ExportPreset, ExportProgress, ExportSettings, spawn_export};
+use kadr_media::available_h264_encoders;
+use std::path::PathBuf;
+
+pub struct ExportDialogState {
+    pub settings: ExportSettings,
+    pub available_encoders: Vec<String>,
+    pub selected_encoder: String,
+    pub active_export: Option<ExportHandle>,
+    pub last_progress: Option<ExportProgress>,
+}
+
+impl ExportDialogState {
+    pub fn new(project: &Project) -> Self {
+        let default_out = std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(format!("{}.mp4", project.name.replace(' ', "_")));
+        let mut settings = ExportSettings::from_project(project, default_out);
+        let encoders = available_h264_encoders(&settings.encoder_preference);
+        let selected_encoder = encoders
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "libx264".into());
+        settings.apply_preset(ExportPreset::P1080_30);
+        Self {
+            settings,
+            available_encoders: encoders,
+            selected_encoder,
+            active_export: None,
+            last_progress: None,
+        }
+    }
+}
+
+pub fn show(ctx: &egui::Context, project: &Project, state: &mut Option<ExportDialogState>) {
+    let Some(dlg) = state.as_mut() else {
+        return;
+    };
+
+    if let Some(handle) = &dlg.active_export {
+        while let Ok(p) = handle.progress_rx.try_recv() {
+            dlg.last_progress = Some(p);
+        }
+        ctx.request_repaint();
+    }
+
+    let is_running = dlg.active_export.as_ref().is_some_and(|h| !h.is_finished());
+
+    let mut close_requested = false;
+    egui::Window::new("Export Video (MP4)")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            ui.set_min_width(420.0);
+            ui.add_enabled_ui(!is_running, |ui| {
+                egui::Grid::new("export_grid")
+                    .num_columns(2)
+                    .spacing([12.0, 8.0])
+                    .show(ui, |ui| {
+                        ui.label("Preset:");
+                        egui::ComboBox::from_id_salt("export_preset")
+                            .selected_text(dlg.settings.preset.label())
+                            .show_ui(ui, |ui| {
+                                for p in [
+                                    ExportPreset::P1080_30,
+                                    ExportPreset::P1080_60,
+                                    ExportPreset::Uhd4k30,
+                                    ExportPreset::Vertical1080x1920,
+                                    ExportPreset::Custom,
+                                ] {
+                                    if ui
+                                        .selectable_label(dlg.settings.preset == p, p.label())
+                                        .clicked()
+                                    {
+                                        dlg.settings.apply_preset(p);
+                                    }
+                                }
+                            });
+                        ui.end_row();
+
+                        ui.label("Resolution:");
+                        ui.horizontal(|ui| {
+                            let mut w = dlg.settings.width as i32;
+                            let mut h = dlg.settings.height as i32;
+                            if ui
+                                .add(egui::DragValue::new(&mut w).range(64..=7680))
+                                .changed()
+                            {
+                                dlg.settings.width = (w as u32) & !1;
+                                dlg.settings.preset = ExportPreset::Custom;
+                            }
+                            ui.label("x");
+                            if ui
+                                .add(egui::DragValue::new(&mut h).range(64..=4320))
+                                .changed()
+                            {
+                                dlg.settings.height = (h as u32) & !1;
+                                dlg.settings.preset = ExportPreset::Custom;
+                            }
+                        });
+                        ui.end_row();
+
+                        ui.label("Encoder:");
+                        egui::ComboBox::from_id_salt("export_encoder")
+                            .selected_text(&dlg.selected_encoder)
+                            .show_ui(ui, |ui| {
+                                for enc in &dlg.available_encoders {
+                                    ui.selectable_value(
+                                        &mut dlg.selected_encoder,
+                                        enc.clone(),
+                                        enc,
+                                    );
+                                }
+                            });
+                        ui.end_row();
+
+                        ui.label("Quality (CRF):");
+                        let mut crf = dlg.settings.crf as i32;
+                        if ui.add(egui::Slider::new(&mut crf, 12..=32)).changed() {
+                            dlg.settings.crf = crf as u8;
+                        }
+                        ui.end_row();
+
+                        ui.label("Output File:");
+                        ui.horizontal(|ui| {
+                            let mut path_str =
+                                dlg.settings.output_path.to_string_lossy().into_owned();
+                            if ui.text_edit_singleline(&mut path_str).changed() {
+                                dlg.settings.output_path = PathBuf::from(path_str);
+                            }
+                            if ui.button("Browse...").clicked()
+                                && let Some(p) = rfd::FileDialog::new()
+                                    .add_filter("MP4 Video", &["mp4"])
+                                    .set_file_name("export.mp4")
+                                    .save_file()
+                            {
+                                dlg.settings.output_path = p;
+                            }
+                        });
+                        ui.end_row();
+                    });
+            });
+
+            ui.separator();
+            if let Some(prog) = &dlg.last_progress {
+                ui.add(
+                    egui::ProgressBar::new(prog.fraction)
+                        .show_percentage()
+                        .text(if let Some(err) = &prog.error {
+                            format!("Error: {err}")
+                        } else if prog.done {
+                            "Export Complete!".to_string()
+                        } else {
+                            format!(
+                                "Frame {}/{} (ETA {:.1}s)",
+                                prog.current_frame, prog.total_frames, prog.eta_secs
+                            )
+                        }),
+                );
+            }
+
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if is_running {
+                    if ui.button("Cancel Export").clicked()
+                        && let Some(h) = &dlg.active_export
+                    {
+                        h.request_cancel();
+                    }
+                } else {
+                    if ui.button("Start Export").clicked() {
+                        let mut cfg = dlg.settings.clone();
+                        let mut pref = vec![dlg.selected_encoder.clone()];
+                        for e in &dlg.settings.encoder_preference {
+                            if e != &dlg.selected_encoder {
+                                pref.push(e.clone());
+                            }
+                        }
+                        cfg.encoder_preference = pref;
+                        dlg.last_progress = None;
+                        dlg.active_export = Some(spawn_export(project.clone(), cfg));
+                    }
+                    if ui.button("Close").clicked() {
+                        close_requested = true;
+                    }
+                }
+            });
+        });
+
+    if close_requested {
+        *state = None;
+    }
+}

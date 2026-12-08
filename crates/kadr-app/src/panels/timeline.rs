@@ -1,0 +1,891 @@
+use super::{AppAction, DragAssetPayload, DragTransitionPayload};
+use egui::{Color32, CornerRadius, CursorIcon, FontId, Pos2, Rect, Sense, Stroke, Vec2};
+use kadr_audio::WaveformCache;
+use kadr_core::{
+    AddTrack, AddTransition, ClipId, ClipMove, MediaId, MoveClips, Project, SetTrackFlags, Time,
+    TrackId, TrackKind, TransitionId, TrimClip, TrimEdge,
+};
+use kadr_playback::PlaybackEngine;
+use std::collections::HashMap;
+
+const HEADER_W: f32 = 138.0;
+const RULER_H: f32 = 28.0;
+const TRACK_H: f32 = 54.0;
+const TRACK_GAP: f32 = 4.0;
+const DIVIDER_H: f32 = 6.0;
+const TRIM_HANDLE_PX: f32 = 7.0;
+
+#[derive(Clone, Debug)]
+enum ActiveTimelineDrag {
+    Move {
+        clip_id: ClipId,
+        orig_track: TrackId,
+        orig_start: Time,
+        grab_offset_secs: f32,
+        preview_track: TrackId,
+        preview_start: Time,
+        snap_secs: Option<f64>,
+    },
+    Trim {
+        clip_id: ClipId,
+        edge: TrimEdge,
+        orig_start: Time,
+        orig_dur: Time,
+        preview_delta: Time,
+        snap_secs: Option<f64>,
+    },
+}
+
+#[derive(Debug)]
+pub struct TimelineViewState {
+    pub px_per_sec: f32,
+    pub scroll_secs: f32,
+    active_drag: Option<ActiveTimelineDrag>,
+}
+
+impl Default for TimelineViewState {
+    fn default() -> Self {
+        Self {
+            px_per_sec: 90.0,
+            scroll_secs: 0.0,
+            active_drag: None,
+        }
+    }
+}
+
+impl TimelineViewState {
+    fn time_to_x(&self, t: Time, canvas_left: f32) -> f32 {
+        canvas_left + (t.as_secs_f64() as f32 - self.scroll_secs) * self.px_per_sec
+    }
+
+    fn x_to_secs(&self, x: f32, canvas_left: f32) -> f64 {
+        ((x - canvas_left) / self.px_per_sec + self.scroll_secs).max(0.0) as f64
+    }
+}
+
+struct TrackSlot {
+    id: TrackId,
+    name: String,
+    kind: TrackKind,
+    muted: bool,
+    locked: bool,
+    solo: bool,
+    rect: Rect,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn show(
+    ui: &mut egui::Ui,
+    project: &Project,
+    playback: &mut PlaybackEngine,
+    thumbnails: &HashMap<MediaId, egui::TextureHandle>,
+    waveforms: &WaveformCache,
+    selected_clip: Option<ClipId>,
+    selected_transition: Option<(TrackId, TransitionId)>,
+    state: &mut TimelineViewState,
+    actions: &mut Vec<AppAction>,
+) {
+    let full_rect = ui.available_rect_before_wrap();
+    if full_rect.width() < HEADER_W + 40.0 || full_rect.height() < RULER_H + 40.0 {
+        return;
+    }
+
+    let canvas_left = full_rect.left() + HEADER_W;
+    let canvas_right = full_rect.right();
+    let canvas_w = (canvas_right - canvas_left).max(1.0);
+
+    // Handle Ctrl+Wheel zoom and scroll inside timeline
+    if let Some(hover_pos) = ui.ctx().pointer_hover_pos()
+        && full_rect.contains(hover_pos)
+    {
+        let (scroll_delta, ctrl) = ui.input(|i| (i.smooth_scroll_delta, i.modifiers.ctrl));
+        if ctrl && scroll_delta.y.abs() > 0.1 {
+            let anchor_t = state.x_to_secs(hover_pos.x, canvas_left);
+            let factor = (1.0 + scroll_delta.y * 0.0025).clamp(0.5, 2.0);
+            state.px_per_sec = (state.px_per_sec * factor).clamp(15.0, 400.0);
+            let rel_x = (hover_pos.x - canvas_left).max(0.0);
+            state.scroll_secs = (anchor_t as f32 - rel_x / state.px_per_sec).max(0.0);
+        } else if scroll_delta.x.abs() > 0.1 {
+            state.scroll_secs = (state.scroll_secs - scroll_delta.x / state.px_per_sec).max(0.0);
+        }
+    }
+
+    // 1. Top row: Track toolbar corner + Ruler
+    ui.horizontal(|ui| {
+        ui.allocate_ui(Vec2::new(HEADER_W - 6.0, RULER_H), |ui| {
+            ui.horizontal(|ui| {
+                if ui
+                    .small_button("+V")
+                    .on_hover_text("Add Video Track")
+                    .clicked()
+                {
+                    let n = project.timeline.video_tracks.len() + 1;
+                    actions.push(AppAction::ExecuteCommand(Box::new(AddTrack::new(
+                        TrackKind::Video,
+                        format!("V{n}"),
+                    ))));
+                }
+                if ui
+                    .small_button("+A")
+                    .on_hover_text("Add Audio Track")
+                    .clicked()
+                {
+                    let n = project.timeline.audio_tracks.len() + 1;
+                    actions.push(AppAction::ExecuteCommand(Box::new(AddTrack::new(
+                        TrackKind::Audio,
+                        format!("A{n}"),
+                    ))));
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.small(format!("{:.0}px/s", state.px_per_sec));
+                });
+            });
+        });
+
+        let (ruler_rect, ruler_resp) =
+            ui.allocate_exact_size(Vec2::new(canvas_w, RULER_H), Sense::click_and_drag());
+        draw_ruler(ui, ruler_rect, project, playback, state);
+
+        if ruler_resp.drag_started() || ruler_resp.clicked() {
+            playback.begin_scrub();
+            if let Some(pos) = ruler_resp.interact_pointer_pos() {
+                let t = Time::from_secs_f64(state.x_to_secs(pos.x, canvas_left));
+                playback.scrub_to(t);
+            }
+        } else if ruler_resp.dragged() {
+            if let Some(pos) = ruler_resp.interact_pointer_pos() {
+                let t = Time::from_secs_f64(state.x_to_secs(pos.x, canvas_left));
+                playback.scrub_to(t);
+            }
+        } else if ruler_resp.drag_stopped() {
+            playback.end_scrub();
+        }
+    });
+
+    ui.separator();
+
+    // 2. Scrollable tracks area
+    let mut track_slots: Vec<TrackSlot> = Vec::new();
+    let tracks_area = egui::ScrollArea::vertical().show(ui, |ui| {
+        let mut build_row =
+            |ui: &mut egui::Ui, trk: &kadr_core::Track| {
+                ui.horizontal(|ui| {
+                    ui.allocate_ui(Vec2::new(HEADER_W - 6.0, TRACK_H), |ui| {
+                        ui.horizontal(|ui| {
+                            let col = if trk.kind == TrackKind::Video {
+                                Color32::from_rgb(96, 165, 250)
+                            } else {
+                                Color32::from_rgb(52, 211, 153)
+                            };
+                            ui.colored_label(col, &trk.name);
+                            if ui
+                                .selectable_label(trk.muted, "M")
+                                .on_hover_text("Mute")
+                                .clicked()
+                            {
+                                actions.push(AppAction::ExecuteCommand(Box::new(
+                                    SetTrackFlags::new(trk.id, Some(!trk.muted), None, None),
+                                )));
+                            }
+                            if ui
+                                .selectable_label(trk.solo, "S")
+                                .on_hover_text("Solo")
+                                .clicked()
+                            {
+                                actions.push(AppAction::ExecuteCommand(Box::new(
+                                    SetTrackFlags::new(trk.id, None, None, Some(!trk.solo)),
+                                )));
+                            }
+                            if ui
+                                .selectable_label(trk.locked, "L")
+                                .on_hover_text("Lock")
+                                .clicked()
+                            {
+                                actions.push(AppAction::ExecuteCommand(Box::new(
+                                    SetTrackFlags::new(trk.id, None, Some(!trk.locked), None),
+                                )));
+                            }
+                        });
+                    });
+
+                    let (lane_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(canvas_w, TRACK_H), Sense::hover());
+                    track_slots.push(TrackSlot {
+                        id: trk.id,
+                        name: trk.name.clone(),
+                        kind: trk.kind,
+                        muted: trk.muted,
+                        locked: trk.locked,
+                        solo: trk.solo,
+                        rect: lane_rect,
+                    });
+                });
+                ui.add_space(TRACK_GAP);
+            };
+
+        for trk in project.timeline.video_tracks.iter().rev() {
+            build_row(ui, trk);
+        }
+        ui.add_space(DIVIDER_H * 0.5);
+        ui.separator();
+        ui.add_space(DIVIDER_H * 0.5);
+        for trk in &project.timeline.audio_tracks {
+            build_row(ui, trk);
+        }
+    });
+
+    let tracks_clip_rect = tracks_area.inner_rect;
+    let painter = ui.painter().with_clip_rect(tracks_clip_rect);
+
+    // 3. Paint track backgrounds, clips, waveforms, thumbnails, and transitions
+    let mut active_snap_secs: Option<f64> = match &state.active_drag {
+        Some(ActiveTimelineDrag::Move { snap_secs, .. }) => *snap_secs,
+        Some(ActiveTimelineDrag::Trim { snap_secs, .. }) => *snap_secs,
+        None => None,
+    };
+
+    for slot in &track_slots {
+        let lane_bg = if slot.locked {
+            Color32::from_rgb(24, 24, 28)
+        } else if slot.muted {
+            Color32::from_rgb(20, 22, 26)
+        } else {
+            Color32::from_rgb(26, 29, 36)
+        };
+        painter.rect_filled(slot.rect, 3.0, lane_bg);
+        let _ = (&slot.name, slot.solo);
+
+        let Some(trk) = project.timeline.find_track(slot.id) else {
+            continue;
+        };
+
+        for clip in &trk.clips {
+            let (disp_start, disp_dur, disp_track) = match &state.active_drag {
+                Some(ActiveTimelineDrag::Move {
+                    clip_id,
+                    preview_track,
+                    preview_start,
+                    ..
+                }) if *clip_id == clip.id => (*preview_start, clip.duration, *preview_track),
+                Some(ActiveTimelineDrag::Trim {
+                    clip_id,
+                    edge,
+                    orig_start,
+                    orig_dur,
+                    preview_delta,
+                    ..
+                }) if *clip_id == clip.id => match edge {
+                    TrimEdge::Left => (
+                        *orig_start + *preview_delta,
+                        (*orig_dur - *preview_delta).max(Time::from_millis(40)),
+                        slot.id,
+                    ),
+                    TrimEdge::Right => (
+                        *orig_start,
+                        (*orig_dur + *preview_delta).max(Time::from_millis(40)),
+                        slot.id,
+                    ),
+                },
+                _ => (clip.timeline_start, clip.duration, slot.id),
+            };
+
+            let target_rect = track_slots
+                .iter()
+                .find(|s| s.id == disp_track)
+                .map(|s| s.rect)
+                .unwrap_or(slot.rect);
+
+            let x0 = state.time_to_x(disp_start, canvas_left);
+            let x1 = state.time_to_x(disp_start + disp_dur, canvas_left);
+            let clip_rect = Rect::from_min_max(
+                Pos2::new(x0, target_rect.top() + 3.0),
+                Pos2::new(x1.max(x0 + 6.0), target_rect.bottom() - 3.0),
+            );
+            if clip_rect.right() < canvas_left || clip_rect.left() > canvas_right {
+                continue;
+            }
+
+            let is_selected = selected_clip == Some(clip.id);
+            let fill = if trk.kind == TrackKind::Video {
+                Color32::from_rgb(38, 71, 117)
+            } else {
+                Color32::from_rgb(28, 92, 78)
+            };
+            painter.rect_filled(clip_rect, CornerRadius::same(4), fill);
+
+            // Paint thumbnail strip or waveform inside clip bounds
+            let clip_painter = painter.with_clip_rect(clip_rect.intersect(tracks_clip_rect));
+            if trk.kind == TrackKind::Video {
+                if let Some(tex) = thumbnails.get(&clip.source) {
+                    let thumb_w = (clip_rect.height() * 16.0 / 9.0).max(28.0);
+                    let mut tx = clip_rect.left();
+                    while tx < clip_rect.right() {
+                        let r = Rect::from_min_max(
+                            Pos2::new(tx, clip_rect.top() + 14.0),
+                            Pos2::new(
+                                (tx + thumb_w).min(clip_rect.right()),
+                                clip_rect.bottom() - 2.0,
+                            ),
+                        );
+                        clip_painter.image(
+                            tex.id(),
+                            r,
+                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 190),
+                        );
+                        tx += thumb_w + 1.0;
+                    }
+                }
+            } else if let Some(peaks) = waveforms.entries.get(&clip.source) {
+                let bins = (clip_rect.width() / 2.0).clamp(4.0, 300.0) as usize;
+                let s0 = clip.source_in.as_secs_f64();
+                let s1 = clip.source_end().as_secs_f64();
+                let cols = peaks.query_range(s0, s1, project.settings.sample_rate, bins);
+                let cy = clip_rect.center().y + 5.0;
+                let half_h = (clip_rect.height() - 18.0).max(6.0) * 0.45;
+                let dx = clip_rect.width() / bins.max(1) as f32;
+                for (bi, &(mn, mx)) in cols.iter().enumerate() {
+                    let bx = clip_rect.left() + (bi as f32 + 0.5) * dx;
+                    let y_top = cy - mx.abs().min(1.0) * half_h;
+                    let y_bot = cy + mn.abs().min(1.0) * half_h;
+                    clip_painter.line_segment(
+                        [Pos2::new(bx, y_top), Pos2::new(bx, y_bot.max(y_top + 1.0))],
+                        Stroke::new(1.5, Color32::from_rgb(134, 239, 172)),
+                    );
+                }
+            }
+
+            // Clip label header bar
+            let hdr_rect = Rect::from_min_max(
+                clip_rect.min,
+                Pos2::new(
+                    clip_rect.right(),
+                    (clip_rect.top() + 14.0).min(clip_rect.bottom()),
+                ),
+            );
+            clip_painter.rect_filled(
+                hdr_rect,
+                CornerRadius::ZERO,
+                Color32::from_rgba_unmultiplied(12, 16, 22, 175),
+            );
+            let asset_name = project
+                .media
+                .get(clip.source)
+                .map(|a| a.name.as_str())
+                .unwrap_or("clip");
+            let label = if clip.link.is_some() {
+                format!("<> {asset_name}")
+            } else {
+                asset_name.to_string()
+            };
+            clip_painter.text(
+                Pos2::new(clip_rect.left() + 5.0, clip_rect.top() + 1.0),
+                egui::Align2::LEFT_TOP,
+                label,
+                FontId::proportional(10.5),
+                Color32::from_rgb(235, 240, 248),
+            );
+
+            // Border
+            let stroke = if is_selected {
+                Stroke::new(2.0, Color32::from_rgb(56, 189, 248))
+            } else {
+                Stroke::new(1.0, Color32::from_rgb(70, 82, 102))
+            };
+            painter.rect_stroke(
+                clip_rect,
+                CornerRadius::same(4),
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+
+            // Clip interactions (select, trim left/right, move)
+            if clip_rect.width() >= 6.0 && !trk.locked {
+                let left_edge_r = Rect::from_min_max(
+                    clip_rect.min,
+                    Pos2::new(
+                        (clip_rect.left() + TRIM_HANDLE_PX).min(clip_rect.center().x),
+                        clip_rect.bottom(),
+                    ),
+                );
+                let right_edge_r = Rect::from_min_max(
+                    Pos2::new(
+                        (clip_rect.right() - TRIM_HANDLE_PX).max(clip_rect.center().x),
+                        clip_rect.top(),
+                    ),
+                    clip_rect.max,
+                );
+
+                let l_resp = ui.interact(
+                    left_edge_r,
+                    ui.make_persistent_id(("trim_l", clip.id)),
+                    Sense::drag(),
+                );
+                if l_resp.hovered() || l_resp.dragged() {
+                    ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+                }
+                handle_trim_drag(
+                    ui,
+                    &l_resp,
+                    clip,
+                    TrimEdge::Left,
+                    canvas_left,
+                    playback.playhead(),
+                    project,
+                    state,
+                    actions,
+                );
+
+                let r_resp = ui.interact(
+                    right_edge_r,
+                    ui.make_persistent_id(("trim_r", clip.id)),
+                    Sense::drag(),
+                );
+                if r_resp.hovered() || r_resp.dragged() {
+                    ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+                }
+                handle_trim_drag(
+                    ui,
+                    &r_resp,
+                    clip,
+                    TrimEdge::Right,
+                    canvas_left,
+                    playback.playhead(),
+                    project,
+                    state,
+                    actions,
+                );
+
+                let body_r = Rect::from_min_max(
+                    Pos2::new(left_edge_r.right(), clip_rect.top()),
+                    Pos2::new(
+                        right_edge_r.left().max(left_edge_r.right()),
+                        clip_rect.bottom(),
+                    ),
+                );
+                let b_resp = ui.interact(
+                    body_r,
+                    ui.make_persistent_id(("clip_body", clip.id)),
+                    Sense::click_and_drag(),
+                );
+                if b_resp.clicked() {
+                    actions.push(AppAction::SelectClip(Some(clip.id)));
+                }
+                if b_resp.drag_started() {
+                    actions.push(AppAction::SelectClip(Some(clip.id)));
+                    let grab_x = b_resp.interact_pointer_pos().map(|p| p.x).unwrap_or(x0);
+                    state.active_drag = Some(ActiveTimelineDrag::Move {
+                        clip_id: clip.id,
+                        orig_track: slot.id,
+                        orig_start: clip.timeline_start,
+                        grab_offset_secs: (grab_x - x0) / state.px_per_sec,
+                        preview_track: slot.id,
+                        preview_start: clip.timeline_start,
+                        snap_secs: None,
+                    });
+                }
+                let px_per_sec = state.px_per_sec;
+                let scroll_secs = state.scroll_secs;
+                if b_resp.dragged()
+                    && let Some(ActiveTimelineDrag::Move {
+                        clip_id,
+                        grab_offset_secs,
+                        preview_track,
+                        preview_start,
+                        snap_secs,
+                        ..
+                    }) = &mut state.active_drag
+                    && *clip_id == clip.id
+                    && let Some(ptr) = ui.ctx().pointer_interact_pos()
+                {
+                    let raw_x_secs =
+                        ((ptr.x - canvas_left) / px_per_sec + scroll_secs).max(0.0) as f64;
+                    let raw_s = (raw_x_secs - *grab_offset_secs as f64).max(0.0);
+                    let (snapped, snap_line) = snap_time(
+                        raw_s,
+                        playback.playhead().as_secs_f64(),
+                        project,
+                        Some(clip.id),
+                        px_per_sec,
+                    );
+                    *preview_start = Time::from_secs_f64(snapped);
+                    *snap_secs = snap_line;
+                    if let Some(target_slot) = track_slots.iter().find(|s| {
+                        s.kind == trk.kind && !s.locked && s.rect.y_range().contains(ptr.y)
+                    }) {
+                        *preview_track = target_slot.id;
+                    }
+                }
+                if b_resp.drag_stopped()
+                    && let Some(ActiveTimelineDrag::Move {
+                        clip_id,
+                        orig_track,
+                        orig_start,
+                        preview_track,
+                        preview_start,
+                        ..
+                    }) = state.active_drag.take()
+                    && (preview_track != orig_track || preview_start != orig_start)
+                {
+                    let unlinked = ui.input(|i| i.modifiers.alt);
+                    actions.push(AppAction::ExecuteCommand(Box::new(MoveClips::new(
+                        vec![ClipMove {
+                            clip_id,
+                            new_track: preview_track,
+                            new_start: preview_start,
+                        }],
+                        unlinked,
+                    ))));
+                }
+            }
+        }
+
+        // Paint transition overlays on this track
+        for tr in &trk.transitions {
+            if let Some(left) = trk.find_clip(tr.left) {
+                let (t0, t1) = tr.span_at_junction(left.timeline_end());
+                let x0 = state.time_to_x(t0, canvas_left);
+                let x1 = state.time_to_x(t1, canvas_left);
+                let tr_rect = Rect::from_min_max(
+                    Pos2::new(x0, slot.rect.top() + 6.0),
+                    Pos2::new(x1.max(x0 + 12.0), slot.rect.bottom() - 6.0),
+                );
+                let sel = selected_transition == Some((slot.id, tr.id));
+                let bg = if sel {
+                    Color32::from_rgba_unmultiplied(251, 191, 36, 175)
+                } else {
+                    Color32::from_rgba_unmultiplied(56, 189, 248, 120)
+                };
+                painter.rect_filled(tr_rect, CornerRadius::same(3), bg);
+                painter.rect_stroke(
+                    tr_rect,
+                    CornerRadius::same(3),
+                    Stroke::new(1.5, Color32::from_rgb(250, 204, 21)),
+                    egui::StrokeKind::Inside,
+                );
+                painter.text(
+                    tr_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "><",
+                    FontId::proportional(13.0),
+                    Color32::WHITE,
+                );
+                let tr_resp = ui.interact(
+                    tr_rect,
+                    ui.make_persistent_id(("tr_sel", tr.id)),
+                    Sense::click(),
+                );
+                if tr_resp.clicked() {
+                    actions.push(AppAction::SelectTransition(Some((slot.id, tr.id))));
+                }
+            }
+        }
+    }
+
+    // 4. Drag-and-drop from Media Pool or Transitions onto timeline
+    handle_external_drops(
+        ui,
+        project,
+        &track_slots,
+        &painter,
+        canvas_left,
+        state,
+        actions,
+        &mut active_snap_secs,
+    );
+
+    // 5. Snap guide line
+    if let Some(snap_s) = active_snap_secs {
+        let sx = state.time_to_x(Time::from_secs_f64(snap_s), canvas_left);
+        painter.line_segment(
+            [
+                Pos2::new(sx, tracks_clip_rect.top()),
+                Pos2::new(sx, tracks_clip_rect.bottom()),
+            ],
+            Stroke::new(1.5, Color32::from_rgb(250, 204, 21)),
+        );
+    }
+
+    // 6. Playhead vertical line across tracks
+    let ph_x = state.time_to_x(playback.playhead(), canvas_left);
+    if ph_x >= canvas_left && ph_x <= canvas_right {
+        painter.line_segment(
+            [
+                Pos2::new(ph_x, tracks_clip_rect.top()),
+                Pos2::new(ph_x, tracks_clip_rect.bottom()),
+            ],
+            Stroke::new(1.8, Color32::from_rgb(248, 113, 113)),
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_trim_drag(
+    ui: &egui::Ui,
+    resp: &egui::Response,
+    clip: &kadr_core::Clip,
+    edge: TrimEdge,
+    canvas_left: f32,
+    playhead: Time,
+    project: &Project,
+    state: &mut TimelineViewState,
+    actions: &mut Vec<AppAction>,
+) {
+    if resp.drag_started() {
+        actions.push(AppAction::SelectClip(Some(clip.id)));
+        state.active_drag = Some(ActiveTimelineDrag::Trim {
+            clip_id: clip.id,
+            edge,
+            orig_start: clip.timeline_start,
+            orig_dur: clip.duration,
+            preview_delta: Time::ZERO,
+            snap_secs: None,
+        });
+    }
+    let px_per_sec = state.px_per_sec;
+    let scroll_secs = state.scroll_secs;
+    if resp.dragged()
+        && let Some(ActiveTimelineDrag::Trim {
+            clip_id,
+            edge: d_edge,
+            orig_start,
+            orig_dur,
+            preview_delta,
+            snap_secs,
+        }) = &mut state.active_drag
+        && *clip_id == clip.id
+        && *d_edge == edge
+        && let Some(ptr) = ui.ctx().pointer_interact_pos()
+    {
+        let target_s = ((ptr.x - canvas_left) / px_per_sec + scroll_secs).max(0.0) as f64;
+        let (snapped_s, snap_line) = snap_time(
+            target_s,
+            playhead.as_secs_f64(),
+            project,
+            Some(clip.id),
+            px_per_sec,
+        );
+        *snap_secs = snap_line;
+        let anchor = match edge {
+            TrimEdge::Left => *orig_start,
+            TrimEdge::Right => *orig_start + *orig_dur,
+        };
+        *preview_delta = Time::from_secs_f64(snapped_s) - anchor;
+    }
+    if resp.drag_stopped()
+        && let Some(ActiveTimelineDrag::Trim {
+            clip_id,
+            edge: d_edge,
+            preview_delta,
+            ..
+        }) = state.active_drag.take()
+        && preview_delta != Time::ZERO
+    {
+        let unlinked = ui.input(|i| i.modifiers.alt);
+        actions.push(AppAction::ExecuteCommand(Box::new(TrimClip::new(
+            clip_id,
+            d_edge,
+            preview_delta,
+            unlinked,
+        ))));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_external_drops(
+    ui: &egui::Ui,
+    project: &Project,
+    track_slots: &[TrackSlot],
+    painter: &egui::Painter,
+    canvas_left: f32,
+    state: &TimelineViewState,
+    actions: &mut Vec<AppAction>,
+    active_snap_secs: &mut Option<f64>,
+) {
+    let Some(ptr) = ui
+        .ctx()
+        .pointer_interact_pos()
+        .or_else(|| ui.ctx().pointer_hover_pos())
+    else {
+        return;
+    };
+    let released = ui.input(|i| i.pointer.any_released());
+
+    if let Some(asset_payload) = egui::DragAndDrop::payload::<DragAssetPayload>(ui.ctx()) {
+        if let Some(slot) = track_slots.iter().find(|s| s.rect.contains(ptr)) {
+            let t_s = state.x_to_secs(ptr.x, canvas_left);
+            let x = state.time_to_x(Time::from_secs_f64(t_s), canvas_left);
+            painter.line_segment(
+                [
+                    Pos2::new(x, slot.rect.top()),
+                    Pos2::new(x, slot.rect.bottom()),
+                ],
+                Stroke::new(2.5, Color32::from_rgb(56, 189, 248)),
+            );
+            *active_snap_secs = Some(t_s);
+            if released
+                && let Some(payload) = egui::DragAndDrop::take_payload::<DragAssetPayload>(ui.ctx())
+            {
+                actions.push(AppAction::AddAssetToTimeline {
+                    asset_id: payload.0,
+                    target_track: Some(slot.id),
+                    at_time: Some(Time::from_secs_f64(t_s)),
+                });
+            }
+        }
+        let _ = asset_payload;
+    }
+
+    if let Some(tr_payload) = egui::DragAndDrop::payload::<DragTransitionPayload>(ui.ctx()) {
+        // Find nearest adjacent junction on hovered track
+        if let Some(slot) = track_slots.iter().find(|s| s.rect.contains(ptr))
+            && let Some(trk) = project.timeline.find_track(slot.id)
+        {
+            let mut best: Option<(f32, usize, f32)> = None;
+            for i in 0..trk.clips.len().saturating_sub(1) {
+                let left = &trk.clips[i];
+                let right = &trk.clips[i + 1];
+                if left.timeline_end() == right.timeline_start {
+                    let jx = state.time_to_x(left.timeline_end(), canvas_left);
+                    let dist = (ptr.x - jx).abs();
+                    if dist <= 26.0 && best.is_none_or(|(bd, _, _)| dist < bd) {
+                        best = Some((dist, i, jx));
+                    }
+                }
+            }
+            if let Some((_, idx, jx)) = best {
+                painter.rect_filled(
+                    Rect::from_center_size(
+                        Pos2::new(jx, slot.rect.center().y),
+                        Vec2::new(24.0, slot.rect.height() - 10.0),
+                    ),
+                    CornerRadius::same(4),
+                    Color32::from_rgba_unmultiplied(250, 204, 21, 140),
+                );
+                if released
+                    && let Some(payload) =
+                        egui::DragAndDrop::take_payload::<DragTransitionPayload>(ui.ctx())
+                {
+                    let left_id = trk.clips[idx].id;
+                    let right_id = trk.clips[idx + 1].id;
+                    if trk.max_transition_duration(idx, &project.media).is_some() {
+                        actions.push(AppAction::ExecuteCommand(Box::new(AddTransition::new(
+                            trk.id,
+                            left_id,
+                            right_id,
+                            payload.0,
+                            Time::from_secs_f64(0.5),
+                        ))));
+                    } else {
+                        actions.push(AppAction::SetStatus(
+                            "Insufficient clip handles for transition — trim edges inward first"
+                                .into(),
+                        ));
+                    }
+                }
+            }
+        }
+        let _ = tr_payload;
+    }
+}
+
+fn draw_ruler(
+    ui: &egui::Ui,
+    rect: Rect,
+    project: &Project,
+    playback: &PlaybackEngine,
+    state: &TimelineViewState,
+) {
+    let painter = ui.painter().with_clip_rect(rect);
+    painter.rect_filled(rect, 0.0, Color32::from_rgb(20, 22, 28));
+    painter.line_segment(
+        [rect.left_bottom(), rect.right_bottom()],
+        Stroke::new(1.0, Color32::from_rgb(55, 62, 76)),
+    );
+
+    let step_secs = choose_tick_step(state.px_per_sec);
+    let start_s = (state.scroll_secs as f64 / step_secs).floor().max(0.0) * step_secs;
+    let end_s = state.x_to_secs(rect.right(), rect.left()) + step_secs;
+
+    let mut t = start_s;
+    while t <= end_s {
+        let x = state.time_to_x(Time::from_secs_f64(t), rect.left());
+        painter.line_segment(
+            [
+                Pos2::new(x, rect.bottom() - 10.0),
+                Pos2::new(x, rect.bottom()),
+            ],
+            Stroke::new(1.0, Color32::from_rgb(130, 140, 158)),
+        );
+        let label = Time::from_secs_f64(t).format_timecode(project.settings.fps);
+        painter.text(
+            Pos2::new(x + 3.0, rect.top() + 3.0),
+            egui::Align2::LEFT_TOP,
+            label,
+            FontId::monospace(10.0),
+            Color32::from_rgb(165, 175, 192),
+        );
+        t += step_secs;
+    }
+
+    // Playhead cap on ruler
+    let ph_x = state.time_to_x(playback.playhead(), rect.left());
+    if ph_x >= rect.left() && ph_x <= rect.right() {
+        let head = [
+            Pos2::new(ph_x - 6.0, rect.top() + 2.0),
+            Pos2::new(ph_x + 6.0, rect.top() + 2.0),
+            Pos2::new(ph_x, rect.bottom()),
+        ];
+        painter.add(egui::Shape::convex_polygon(
+            head.to_vec(),
+            Color32::from_rgb(248, 113, 113),
+            Stroke::NONE,
+        ));
+    }
+}
+
+fn choose_tick_step(px_per_sec: f32) -> f64 {
+    for step in [0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0] {
+        if step as f32 * px_per_sec >= 72.0 {
+            return step;
+        }
+    }
+    60.0
+}
+
+fn snap_time(
+    candidate_secs: f64,
+    playhead_secs: f64,
+    project: &Project,
+    exclude_clip: Option<ClipId>,
+    px_per_sec: f32,
+) -> (f64, Option<f64>) {
+    let thresh = (8.0 / px_per_sec.max(1.0)) as f64;
+    let mut best_dist = thresh;
+    let mut best = None;
+
+    let mut check = |s: f64| {
+        let d = (candidate_secs - s).abs();
+        if d < best_dist {
+            best_dist = d;
+            best = Some(s);
+        }
+    };
+
+    check(0.0);
+    check(playhead_secs);
+    for trk in project.timeline.all_tracks() {
+        for c in &trk.clips {
+            if Some(c.id) == exclude_clip {
+                continue;
+            }
+            check(c.timeline_start.as_secs_f64());
+            check(c.timeline_end().as_secs_f64());
+        }
+    }
+
+    match best {
+        Some(s) => (s, Some(s)),
+        None => (candidate_secs, None),
+    }
+}

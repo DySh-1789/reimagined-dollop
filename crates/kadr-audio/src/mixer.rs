@@ -1,0 +1,196 @@
+use std::f32::consts::{FRAC_PI_4, SQRT_2};
+
+pub const MIN_DB: f32 = -96.0;
+
+#[inline]
+pub fn db_to_linear(db: f32) -> f32 {
+    if db <= MIN_DB {
+        0.0
+    } else {
+        10.0_f32.powf(db / 20.0)
+    }
+}
+
+/// Constant-power stereo balance gains `(left, right)` for `pan` in `-1.0..=1.0`.
+/// At `pan = 0.0`, returns `(1.0, 1.0)`.
+#[inline]
+pub fn pan_gains(pan: f32) -> (f32, f32) {
+    let p = pan.clamp(-1.0, 1.0);
+    let theta = (p + 1.0) * FRAC_PI_4;
+    (theta.cos() * SQRT_2, theta.sin() * SQRT_2)
+}
+
+#[derive(Copy, Clone, Debug)]
+pub struct MixInput<'a> {
+    /// Interleaved stereo `f32` samples (`[L0, R0, L1, R1, ...]`).
+    pub samples: &'a [f32],
+    pub gain_db: f32,
+    pub pan: f32,
+    pub fade_start_gain: f32,
+    pub fade_end_gain: f32,
+}
+
+#[inline]
+fn soft_limit(x: f32) -> f32 {
+    const THRESH: f32 = 0.95;
+    let ax = x.abs();
+    if ax <= THRESH {
+        x
+    } else {
+        let excess = (ax - THRESH) / (1.0 - THRESH);
+        let limited = THRESH + (1.0 - THRESH) * excess.tanh();
+        x.signum() * limited.clamp(0.0, 1.0)
+    }
+}
+
+/// Real-time safe stereo mixer with zero heap allocations.
+/// `out` must have even length (interleaved `[L, R, ...]`).
+pub fn mix_stereo_block(inputs: &[MixInput<'_>], out: &mut [f32]) {
+    out.fill(0.0);
+    let frames = out.len() / 2;
+    if frames == 0 {
+        return;
+    }
+    let inv_frames = if frames > 1 {
+        1.0 / (frames - 1) as f32
+    } else {
+        0.0
+    };
+
+    for input in inputs {
+        let base_gain = db_to_linear(input.gain_db);
+        if base_gain <= 0.0 {
+            continue;
+        }
+        let (pan_l, pan_r) = pan_gains(input.pan);
+        let input_frames = (input.samples.len() / 2).min(frames);
+        let fade_delta = input.fade_end_gain - input.fade_start_gain;
+
+        for i in 0..input_frames {
+            let t = i as f32 * inv_frames;
+            let fade = input.fade_start_gain + fade_delta * t;
+            let g_l = base_gain * fade * pan_l;
+            let g_r = base_gain * fade * pan_r;
+            let idx = i * 2;
+            out[idx] += input.samples[idx] * g_l;
+            out[idx + 1] += input.samples[idx + 1] * g_r;
+        }
+    }
+
+    for s in out.iter_mut() {
+        *s = soft_limit(*s);
+    }
+}
+
+/// Mixes `[start_frame .. start_frame + frame_count)` of `timeline` into `out_interleaved`
+/// (`len == frame_count * 2`) with sample-accurate clip bounds, gain/pan, and transition crossfades.
+pub fn render_timeline_audio_block<'a, F>(
+    timeline: &kadr_core::Timeline,
+    sample_rate: u32,
+    start_frame: u64,
+    frame_count: usize,
+    mut pcm_lookup: F,
+    out_interleaved: &mut [f32],
+) where
+    F: FnMut(kadr_core::MediaId) -> Option<&'a [f32]>,
+{
+    out_interleaved.fill(0.0);
+    if frame_count == 0 || sample_rate == 0 || out_interleaved.len() < frame_count * 2 {
+        return;
+    }
+
+    let sr = sample_rate as f64;
+    let block_t0 = kadr_core::Time::from_secs_f64(start_frame as f64 / sr);
+    let block_t1 = kadr_core::Time::from_secs_f64((start_frame + frame_count as u64) as f64 / sr);
+
+    for trk in timeline.audible_audio_tracks() {
+        for (idx, clip) in trk.clips.iter().enumerate() {
+            let Some(pcm) = pcm_lookup(clip.source) else {
+                continue;
+            };
+            let pcm_frames = pcm.len() / 2;
+            if pcm_frames == 0 {
+                continue;
+            }
+
+            // Check if adjacent transitions extend clip's effective span via handles
+            let left_tr = if idx > 0 {
+                let prev = &trk.clips[idx - 1];
+                trk.transitions
+                    .iter()
+                    .find(|tr| tr.left == prev.id && tr.right == clip.id)
+                    .map(|tr| tr.span_at_junction(prev.timeline_end()))
+            } else {
+                None
+            };
+            let right_tr = trk.clips.get(idx + 1).and_then(|next| {
+                trk.transitions
+                    .iter()
+                    .find(|tr| tr.left == clip.id && tr.right == next.id)
+                    .map(|tr| tr.span_at_junction(clip.timeline_end()))
+            });
+
+            let eff_start = left_tr.map(|(s, _)| s).unwrap_or(clip.timeline_start);
+            let eff_end = right_tr.map(|(_, e)| e).unwrap_or(clip.timeline_end());
+
+            if eff_end <= block_t0 || eff_start >= block_t1 {
+                continue;
+            }
+
+            let base_gain = db_to_linear(clip.audio.gain_db);
+            if base_gain <= 0.0 {
+                continue;
+            }
+            let (pan_l, pan_r) = pan_gains(clip.audio.pan);
+
+            for i in 0..frame_count {
+                let sample_idx = start_frame + i as u64;
+                let t = kadr_core::Time::from_secs_f64(sample_idx as f64 / sr);
+                if t < eff_start || t >= eff_end {
+                    continue;
+                }
+
+                let mut xfade = 1.0_f32;
+                if let Some((ls, le)) = left_tr
+                    && t >= ls
+                    && t < le
+                {
+                    let d = (le - ls).0.max(1) as f32;
+                    let p = ((t - ls).0 as f32 / d).clamp(0.0, 1.0);
+                    xfade *= p.sqrt();
+                }
+                if let Some((rs, re)) = right_tr
+                    && t >= rs
+                    && t < re
+                {
+                    let d = (re - rs).0.max(1) as f32;
+                    let p = ((t - rs).0 as f32 / d).clamp(0.0, 1.0);
+                    xfade *= (1.0 - p).sqrt();
+                }
+
+                let src_sec = clip.timeline_to_source(t).as_secs_f64();
+                if src_sec < 0.0 {
+                    continue;
+                }
+                let src_f = src_sec * sr;
+                let s0 = src_f.floor() as usize;
+                if s0 >= pcm_frames {
+                    continue;
+                }
+                let s1 = (s0 + 1).min(pcm_frames - 1);
+                let frac = (src_f - s0 as f64) as f32;
+
+                let l = pcm[s0 * 2] * (1.0 - frac) + pcm[s1 * 2] * frac;
+                let r = pcm[s0 * 2 + 1] * (1.0 - frac) + pcm[s1 * 2 + 1] * frac;
+
+                let out_i = i * 2;
+                out_interleaved[out_i] += l * base_gain * xfade * pan_l;
+                out_interleaved[out_i + 1] += r * base_gain * xfade * pan_r;
+            }
+        }
+    }
+
+    for s in out_interleaved[..frame_count * 2].iter_mut() {
+        *s = soft_limit(*s);
+    }
+}

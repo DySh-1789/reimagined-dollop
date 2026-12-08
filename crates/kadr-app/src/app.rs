@@ -1,0 +1,814 @@
+use crate::dialogs::export::{self, ExportDialogState};
+use crate::panels::{self, AppAction, PoolTab, timeline::TimelineViewState};
+use crate::shortcuts::{self, ShortcutAction};
+use crossbeam_channel::{Receiver, Sender, unbounded};
+use eframe::egui_wgpu;
+use egui::{Color32, ColorImage, TextureHandle, TextureOptions};
+use kadr_audio::{WaveformCache, WaveformPeaks};
+use kadr_core::{
+    AddClips, Clip, ClipId, Command, History, LinkId, MediaId, Project, Rational, RemoveClips,
+    RemoveTransition, SplitAt, Time, TrackId, TrackKind, TransitionId, autosave_path, load_project,
+    save_project, write_autosave,
+};
+use kadr_media::{Thumbnail, load_or_generate_thumbnail, load_or_generate_waveform, probe};
+use kadr_playback::{PlaybackEngine, PlaybackState};
+use kadr_render::{Compositor, GpuContext, wgpu};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+pub struct CliOptions {
+    pub open_project: Option<PathBuf>,
+    pub seek_secs: Option<f64>,
+    pub screenshot_path: Option<PathBuf>,
+}
+
+struct ScreenshotRunner {
+    out_path: PathBuf,
+    frames_seen: u32,
+    requested: bool,
+    done: Arc<AtomicBool>,
+}
+
+pub struct KadrApp {
+    project: Project,
+    project_path: Option<PathBuf>,
+    history: History,
+    playback: PlaybackEngine,
+    compositor: Compositor,
+    render_state: egui_wgpu::RenderState,
+    preview_tex_id: egui::TextureId,
+    preview_dims: (u32, u32),
+
+    thumbnails: HashMap<MediaId, TextureHandle>,
+    thumb_tx: Sender<(MediaId, Thumbnail)>,
+    thumb_rx: Receiver<(MediaId, Thumbnail)>,
+
+    waveforms: WaveformCache,
+    wave_tx: Sender<(MediaId, WaveformPeaks)>,
+    wave_rx: Receiver<(MediaId, WaveformPeaks)>,
+
+    pool_tab: PoolTab,
+    selected_clip: Option<ClipId>,
+    selected_transition: Option<(TrackId, TransitionId)>,
+    timeline_state: TimelineViewState,
+    export_dialog: Option<ExportDialogState>,
+
+    status_msg: Option<(String, Instant)>,
+    last_autosave: Instant,
+    last_rendered_hash: u64,
+    last_rendered_rev: u64,
+    screenshot: Option<ScreenshotRunner>,
+}
+
+impl KadrApp {
+    pub fn new(cc: &eframe::CreationContext<'_>, cli: CliOptions) -> Self {
+        configure_dark_theme(&cc.egui_ctx);
+
+        let render_state = cc
+            .wgpu_render_state
+            .clone()
+            .expect("eframe must be initialized with wgpu renderer");
+
+        let mut project = if let Some(path) = &cli.open_project {
+            match load_project(path) {
+                Ok(p) => p,
+                Err(e) => {
+                    tracing::error!("failed to load project {}: {e}", path.display());
+                    Project::new("Untitled")
+                }
+            }
+        } else {
+            Project::new("Untitled")
+        };
+
+        if project.timeline.video_tracks.is_empty() {
+            project = Project::new(project.name);
+        }
+
+        let gpu = GpuContext::from_shared(render_state.device.clone(), render_state.queue.clone());
+        let mut compositor = Compositor::new(gpu, project.settings.width, project.settings.height);
+        compositor.render_to_preview(project.settings.width, project.settings.height, &[]);
+
+        let preview_tex_id = render_state.renderer.write().register_native_texture(
+            &render_state.device,
+            compositor.preview_view(),
+            wgpu::FilterMode::Linear,
+        );
+        let preview_dims = (project.settings.width, project.settings.height);
+
+        let ctx_clone = cc.egui_ctx.clone();
+        let repaint = Arc::new(move || ctx_clone.request_repaint());
+        let mut playback = PlaybackEngine::with_default_audio_or_null(project.clone(), repaint);
+
+        if let Some(seek_s) = cli.seek_secs {
+            playback.seek(Time::from_secs_f64(seek_s));
+        } else if project.timeline.duration() > Time::ZERO {
+            playback.seek(Time::ZERO);
+        }
+
+        let (thumb_tx, thumb_rx) = unbounded();
+        let (wave_tx, wave_rx) = unbounded();
+
+        let initial_clip = if cli.open_project.is_some() {
+            project
+                .timeline
+                .video_tracks
+                .first()
+                .and_then(|t| t.clips.first())
+                .map(|c| c.id)
+        } else {
+            None
+        };
+
+        let app = Self {
+            project,
+            project_path: cli.open_project,
+            history: History::new(),
+            playback,
+            compositor,
+            render_state,
+            preview_tex_id,
+            preview_dims,
+            thumbnails: HashMap::new(),
+            thumb_tx,
+            thumb_rx,
+            waveforms: WaveformCache::default(),
+            wave_tx,
+            wave_rx,
+            pool_tab: PoolTab::Media,
+            selected_clip: initial_clip,
+            selected_transition: None,
+            timeline_state: TimelineViewState::default(),
+            export_dialog: None,
+            status_msg: None,
+            last_autosave: Instant::now(),
+            last_rendered_hash: u64::MAX,
+            last_rendered_rev: u64::MAX,
+            screenshot: cli.screenshot_path.map(|out_path| ScreenshotRunner {
+                out_path,
+                frames_seen: 0,
+                requested: false,
+                done: Arc::new(AtomicBool::new(false)),
+            }),
+        };
+
+        // Trigger background thumbnail/waveform generation for any pre-loaded project assets
+        for asset in app
+            .project
+            .media
+            .assets
+            .values()
+            .cloned()
+            .collect::<Vec<_>>()
+        {
+            app.spawn_asset_analysis(cc.egui_ctx.clone(), asset);
+        }
+        app
+    }
+
+    fn set_status(&mut self, msg: impl Into<String>) {
+        self.status_msg = Some((msg.into(), Instant::now()));
+    }
+
+    fn execute_command(&mut self, cmd: Box<dyn Command>) {
+        let label = cmd.label().to_string();
+        match self.history.execute(&mut self.project, cmd) {
+            Ok(()) => {
+                self.playback.sync_project(&self.project);
+            }
+            Err(e) => {
+                self.set_status(format!("{label} blocked: {e}"));
+            }
+        }
+    }
+
+    fn spawn_asset_analysis(&self, ctx: egui::Context, asset: kadr_core::MediaAsset) {
+        let t_tx = self.thumb_tx.clone();
+        let t_asset = asset.clone();
+        let t_ctx = ctx.clone();
+        thread::spawn(move || {
+            if let Ok(thumb) = load_or_generate_thumbnail(&t_asset) {
+                let _ = t_tx.send((t_asset.id, thumb));
+                t_ctx.request_repaint();
+            }
+        });
+
+        if asset.audio.is_some() {
+            let w_tx = self.wave_tx.clone();
+            let sr = self.project.settings.sample_rate;
+            thread::spawn(move || {
+                if let Ok(peaks) = load_or_generate_waveform(&asset, sr) {
+                    let _ = w_tx.send((asset.id, peaks));
+                    ctx.request_repaint();
+                }
+            });
+        }
+    }
+
+    fn import_paths(&mut self, ctx: &egui::Context, paths: &[PathBuf]) {
+        let mut imported = 0usize;
+        for path in paths {
+            match probe(path) {
+                Ok(asset) => {
+                    let asset_copy = asset.clone();
+                    self.execute_command(Box::new(kadr_core::ImportMedia::new(asset)));
+                    self.spawn_asset_analysis(ctx.clone(), asset_copy);
+                    imported += 1;
+                }
+                Err(e) => {
+                    self.set_status(format!("Failed to import {}: {e}", path.display()));
+                }
+            }
+        }
+        if imported > 0 {
+            self.set_status(format!("Imported {imported} asset(s)"));
+        }
+    }
+
+    fn add_asset_to_timeline(
+        &mut self,
+        asset_id: MediaId,
+        target_track: Option<TrackId>,
+        at_time: Option<Time>,
+    ) {
+        let Some(asset) = self.project.media.get(asset_id).cloned() else {
+            return;
+        };
+        let dur = asset.duration;
+        if dur <= Time::ZERO {
+            return;
+        }
+
+        let v_track_id = target_track
+            .and_then(|id| {
+                self.project
+                    .timeline
+                    .find_track(id)
+                    .filter(|t| t.kind == TrackKind::Video)
+                    .map(|t| t.id)
+            })
+            .or_else(|| self.project.timeline.video_tracks.first().map(|t| t.id));
+        let a_track_id = target_track
+            .and_then(|id| {
+                self.project
+                    .timeline
+                    .find_track(id)
+                    .filter(|t| t.kind == TrackKind::Audio)
+                    .map(|t| t.id)
+            })
+            .or_else(|| self.project.timeline.audio_tracks.first().map(|t| t.id));
+
+        let mut placements = Vec::new();
+        let has_v = asset.video.is_some();
+        let has_a = asset.audio.is_some();
+        let link = (has_v && has_a).then(LinkId::new);
+
+        let compute_start = |trk_id: TrackId, desired: Option<Time>| -> Time {
+            let Some(trk) = self.project.timeline.find_track(trk_id) else {
+                return Time::ZERO;
+            };
+            if let Some(d) = desired {
+                let overlaps = trk
+                    .clips
+                    .iter()
+                    .any(|c| !(d + dur <= c.timeline_start || d >= c.timeline_end()));
+                if !overlaps {
+                    return d;
+                }
+            }
+            trk.duration()
+        };
+
+        let start_t = if has_v {
+            v_track_id
+                .map(|id| compute_start(id, at_time))
+                .unwrap_or(Time::ZERO)
+        } else {
+            a_track_id
+                .map(|id| compute_start(id, at_time))
+                .unwrap_or(Time::ZERO)
+        };
+
+        if let (Some(v), Some(v_trk)) = (&asset.video, v_track_id) {
+            let mut vc = Clip::new(asset.id, v.stream_index, start_t, Time::ZERO, dur);
+            vc.link = link;
+            self.selected_clip = Some(vc.id);
+            placements.push((v_trk, vc));
+        }
+        if let (Some(a), Some(a_trk)) = (&asset.audio, a_track_id) {
+            let a_start = if has_v {
+                self.project
+                    .timeline
+                    .find_track(a_trk)
+                    .map(|t| {
+                        let overlaps = t.clips.iter().any(|c| {
+                            !(start_t + dur <= c.timeline_start || start_t >= c.timeline_end())
+                        });
+                        if overlaps { t.duration() } else { start_t }
+                    })
+                    .unwrap_or(start_t)
+            } else {
+                start_t
+            };
+            let mut ac = Clip::new(asset.id, a.stream_index, a_start, Time::ZERO, dur);
+            ac.link = link;
+            if !has_v {
+                self.selected_clip = Some(ac.id);
+            }
+            placements.push((a_trk, ac));
+        }
+
+        if !placements.is_empty() {
+            self.execute_command(Box::new(AddClips::new(placements)));
+        }
+    }
+
+    fn split_selected_or_under_playhead(&mut self) {
+        let t = self.playback.playhead();
+        let target = self
+            .selected_clip
+            .filter(|&id| {
+                self.project
+                    .timeline
+                    .find_clip(id)
+                    .is_some_and(|(_, c)| t > c.timeline_start && t < c.timeline_end())
+            })
+            .or_else(|| {
+                self.project
+                    .timeline
+                    .all_tracks()
+                    .flat_map(|trk| trk.clips.iter())
+                    .find(|c| t > c.timeline_start && t < c.timeline_end())
+                    .map(|c| c.id)
+            });
+
+        if let Some(clip_id) = target {
+            self.execute_command(Box::new(SplitAt::new(clip_id, t, false)));
+        } else {
+            self.set_status("Move playhead inside a clip to split");
+        }
+    }
+
+    fn delete_selected(&mut self) {
+        if let Some((trk_id, tr_id)) = self.selected_transition.take() {
+            self.execute_command(Box::new(RemoveTransition::new(trk_id, tr_id)));
+            return;
+        }
+        if let Some(clip_id) = self.selected_clip.take() {
+            self.execute_command(Box::new(RemoveClips::new(vec![clip_id], false)));
+        }
+    }
+
+    fn save_current_project(&mut self, force_dialog: bool) {
+        let dest = if force_dialog || self.project_path.is_none() {
+            rfd::FileDialog::new()
+                .add_filter("Kadr Project", &["kadr"])
+                .set_file_name(format!("{}.kadr", self.project.name))
+                .save_file()
+        } else {
+            self.project_path.clone()
+        };
+        if let Some(path) = dest {
+            match save_project(&self.project, &path) {
+                Ok(()) => {
+                    self.project_path = Some(path.clone());
+                    self.set_status(format!("Saved {}", path.display()));
+                }
+                Err(e) => self.set_status(format!("Save error: {e}")),
+            }
+        }
+    }
+
+    fn open_project_dialog(&mut self, ctx: &egui::Context) {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("Kadr Project", &["kadr"])
+            .pick_file()
+        {
+            match load_project(&path) {
+                Ok(proj) => {
+                    self.project = proj;
+                    self.project_path = Some(path.clone());
+                    self.history.clear();
+                    self.selected_clip = None;
+                    self.selected_transition = None;
+                    self.thumbnails.clear();
+                    self.waveforms.entries.clear();
+                    self.playback.pause();
+                    self.playback.sync_project(&self.project);
+                    self.playback.seek(Time::ZERO);
+                    for asset in self
+                        .project
+                        .media
+                        .assets
+                        .values()
+                        .cloned()
+                        .collect::<Vec<_>>()
+                    {
+                        self.spawn_asset_analysis(ctx.clone(), asset);
+                    }
+                    self.set_status(format!("Loaded {}", path.display()));
+                }
+                Err(e) => self.set_status(format!("Open failed: {e}")),
+            }
+        }
+    }
+
+    fn open_import_dialog(&mut self, ctx: &egui::Context) {
+        if let Some(files) = rfd::FileDialog::new()
+            .add_filter(
+                "Media Files",
+                &[
+                    "mp4", "mov", "mkv", "webm", "avi", "wav", "mp3", "aac", "flac", "png", "jpg",
+                    "jpeg", "webp",
+                ],
+            )
+            .pick_files()
+        {
+            self.import_paths(ctx, &files);
+        }
+    }
+
+    fn ensure_preview_updated(&mut self) {
+        let w = self.project.settings.width.max(1);
+        let h = self.project.settings.height.max(1);
+        let snap = self.playback.snapshot_layers();
+        let rev = self.history.revision();
+
+        if snap.content_hash == self.last_rendered_hash
+            && rev == self.last_rendered_rev
+            && (w, h) == self.preview_dims
+        {
+            return;
+        }
+
+        let layers = snap.as_render_layers();
+        self.compositor.render_to_preview(w, h, &layers);
+        if (w, h) != self.preview_dims {
+            self.render_state
+                .renderer
+                .write()
+                .update_egui_texture_from_wgpu_texture(
+                    &self.render_state.device,
+                    self.compositor.preview_view(),
+                    wgpu::FilterMode::Linear,
+                    self.preview_tex_id,
+                );
+            self.preview_dims = (w, h);
+        }
+        self.last_rendered_hash = snap.content_hash;
+        self.last_rendered_rev = rev;
+    }
+
+    fn handle_shortcut(&mut self, ctx: &egui::Context, act: ShortcutAction) {
+        match act {
+            ShortcutAction::TogglePlay => self.playback.toggle_play(),
+            ShortcutAction::ShuttleBack => self.playback.shuttle(-1.0),
+            ShortcutAction::ShuttlePause => self.playback.pause(),
+            ShortcutAction::ShuttleForward => {
+                let next = match self.playback.state() {
+                    PlaybackState::Playing { rate } if rate >= 1.0 => (rate * 2.0).min(4.0),
+                    _ => 1.0,
+                };
+                self.playback.shuttle(next);
+            }
+            ShortcutAction::StepPrevFrame => self.playback.step_frames(-1),
+            ShortcutAction::StepNextFrame => self.playback.step_frames(1),
+            ShortcutAction::SplitAtPlayhead => self.split_selected_or_under_playhead(),
+            ShortcutAction::DeleteSelected => self.delete_selected(),
+            ShortcutAction::Undo => {
+                if self.history.undo(&mut self.project) {
+                    self.playback.sync_project(&self.project);
+                }
+            }
+            ShortcutAction::Redo => {
+                if let Ok(true) = self.history.redo(&mut self.project) {
+                    self.playback.sync_project(&self.project);
+                }
+            }
+            ShortcutAction::Save => self.save_current_project(false),
+            ShortcutAction::Open => self.open_project_dialog(ctx),
+            ShortcutAction::Export => {
+                self.export_dialog = Some(ExportDialogState::new(&self.project));
+            }
+            ShortcutAction::Import => self.open_import_dialog(ctx),
+        }
+    }
+}
+
+impl eframe::App for KadrApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+
+        // Drain async thumbnail / waveform completions
+        while let Ok((id, thumb)) = self.thumb_rx.try_recv() {
+            let img = ColorImage::from_rgba_unmultiplied(
+                [thumb.width as usize, thumb.height as usize],
+                &thumb.rgba8,
+            );
+            let tex = ctx.load_texture(format!("thumb_{}", id.0), img, TextureOptions::LINEAR);
+            self.thumbnails.insert(id, tex);
+        }
+        while let Ok((id, peaks)) = self.wave_rx.try_recv() {
+            self.waveforms.entries.insert(id, peaks);
+        }
+
+        // OS drag-and-drop file import
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .collect()
+        });
+        if !dropped.is_empty() {
+            self.import_paths(&ctx, &dropped);
+        }
+
+        // Keyboard shortcuts
+        if let Some(act) = shortcuts::poll_shortcuts(&ctx) {
+            self.handle_shortcut(&ctx, act);
+        }
+
+        // Advance playback clock & maintain smooth FPS repaint only while playing
+        let _ = self.playback.tick();
+        if matches!(self.playback.state(), PlaybackState::Playing { .. }) {
+            let interval =
+                Duration::from_secs_f64(1.0 / self.project.settings.fps.as_f64().max(1.0));
+            ctx.request_repaint_after(interval);
+        }
+
+        // 60-second periodic autosave
+        if self.last_autosave.elapsed() >= Duration::from_secs(60) {
+            let _ = write_autosave(&self.project, self.project_path.as_deref());
+            self.last_autosave = Instant::now();
+        }
+
+        // Update GPU preview texture only when dirty
+        self.ensure_preview_updated();
+
+        let mut actions: Vec<AppAction> = Vec::new();
+
+        // Top toolbar
+        egui::Panel::top("top_bar")
+            .frame(
+                egui::Frame::side_top_panel(&ctx.global_style())
+                    .fill(Color32::from_rgb(20, 22, 27)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.strong(egui::RichText::new("KADR").color(Color32::from_rgb(56, 189, 248)));
+                    ui.separator();
+                    if ui.button("New").clicked() {
+                        self.project = Project::new("Untitled");
+                        self.project_path = None;
+                        self.history.clear();
+                        self.selected_clip = None;
+                        self.selected_transition = None;
+                        self.playback.pause();
+                        self.playback.sync_project(&self.project);
+                        self.playback.seek(Time::ZERO);
+                    }
+                    if ui.button("Open").clicked() {
+                        self.open_project_dialog(&ctx);
+                    }
+                    if ui.button("Save").clicked() {
+                        self.save_current_project(false);
+                    }
+                    if ui.button("Import").clicked() {
+                        actions.push(AppAction::OpenImportDialog);
+                    }
+                    ui.separator();
+                    if ui
+                        .add_enabled(self.history.can_undo(), egui::Button::new("Undo"))
+                        .on_hover_text(self.history.undo_label().unwrap_or("Nothing to undo"))
+                        .clicked()
+                        && self.history.undo(&mut self.project)
+                    {
+                        self.playback.sync_project(&self.project);
+                    }
+                    if ui
+                        .add_enabled(self.history.can_redo(), egui::Button::new("Redo"))
+                        .on_hover_text(self.history.redo_label().unwrap_or("Nothing to redo"))
+                        .clicked()
+                        && let Ok(true) = self.history.redo(&mut self.project)
+                    {
+                        self.playback.sync_project(&self.project);
+                    }
+                    if ui
+                        .button("Split")
+                        .on_hover_text("Split at Playhead (S)")
+                        .clicked()
+                    {
+                        self.split_selected_or_under_playhead();
+                    }
+                    ui.separator();
+
+                    let seq_label = format!(
+                        "{}x{} · {:.0}fps",
+                        self.project.settings.width,
+                        self.project.settings.height,
+                        self.project.settings.fps.as_f64()
+                    );
+                    egui::ComboBox::from_id_salt("seq_preset")
+                        .selected_text(seq_label)
+                        .show_ui(ui, |ui| {
+                            for (label, w, h, fps) in [
+                                ("1080p 30fps", 1920, 1080, Rational::fps(30, 1)),
+                                ("1080p 60fps", 1920, 1080, Rational::fps(60, 1)),
+                                ("720p 30fps", 1280, 720, Rational::fps(30, 1)),
+                                (
+                                    "Vertical 9:16 (1080x1920)",
+                                    1080,
+                                    1920,
+                                    Rational::fps(30, 1),
+                                ),
+                            ] {
+                                if ui.selectable_label(false, label).clicked() {
+                                    self.project.settings.width = w;
+                                    self.project.settings.height = h;
+                                    self.project.settings.fps = fps;
+                                    self.playback.sync_project(&self.project);
+                                }
+                            }
+                        });
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .button(egui::RichText::new("Export MP4").strong())
+                            .clicked()
+                        {
+                            self.export_dialog = Some(ExportDialogState::new(&self.project));
+                        }
+                        if let Some((msg, when)) = &self.status_msg {
+                            if when.elapsed() < Duration::from_secs(5) {
+                                ui.colored_label(Color32::from_rgb(250, 204, 21), msg);
+                            } else {
+                                self.status_msg = None;
+                            }
+                        }
+                    });
+                });
+            });
+
+        // Bottom timeline
+        egui::Panel::bottom("timeline_panel")
+            .resizable(true)
+            .default_size(300.0)
+            .min_size(180.0)
+            .frame(
+                egui::Frame::side_top_panel(&ctx.global_style())
+                    .fill(Color32::from_rgb(18, 20, 25)),
+            )
+            .show(ui, |ui| {
+                panels::timeline::show(
+                    ui,
+                    &self.project,
+                    &mut self.playback,
+                    &self.thumbnails,
+                    &self.waveforms,
+                    self.selected_clip,
+                    self.selected_transition,
+                    &mut self.timeline_state,
+                    &mut actions,
+                );
+            });
+
+        // Left Media Pool / Transitions
+        egui::Panel::left("media_pool_panel")
+            .resizable(true)
+            .default_size(270.0)
+            .min_size(200.0)
+            .frame(
+                egui::Frame::side_top_panel(&ctx.global_style())
+                    .fill(Color32::from_rgb(22, 24, 30)),
+            )
+            .show(ui, |ui| {
+                panels::media_pool::show(
+                    ui,
+                    &self.project,
+                    &self.thumbnails,
+                    &mut self.pool_tab,
+                    &mut actions,
+                );
+            });
+
+        // Right Inspector
+        egui::Panel::right("inspector_panel")
+            .resizable(true)
+            .default_size(265.0)
+            .min_size(200.0)
+            .frame(
+                egui::Frame::side_top_panel(&ctx.global_style())
+                    .fill(Color32::from_rgb(22, 24, 30)),
+            )
+            .show(ui, |ui| {
+                panels::inspector::show(
+                    ui,
+                    &self.project,
+                    self.selected_clip,
+                    self.selected_transition,
+                    &mut actions,
+                );
+            });
+
+        // Center GPU Preview
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::central_panel(&ctx.global_style()).fill(Color32::from_rgb(14, 15, 19)),
+            )
+            .show(ui, |ui| {
+                panels::preview::show(ui, &self.project, &mut self.playback, self.preview_tex_id);
+            });
+
+        // Process panel actions
+        for action in actions {
+            match action {
+                AppAction::OpenImportDialog => self.open_import_dialog(&ctx),
+                AppAction::AddAssetToTimeline {
+                    asset_id,
+                    target_track,
+                    at_time,
+                } => self.add_asset_to_timeline(asset_id, target_track, at_time),
+                AppAction::ExecuteCommand(cmd) => self.execute_command(cmd),
+                AppAction::SelectClip(cid) => {
+                    self.selected_clip = cid;
+                    self.selected_transition = None;
+                }
+                AppAction::SelectTransition(tid) => {
+                    self.selected_transition = tid;
+                    self.selected_clip = None;
+                }
+                AppAction::SetStatus(msg) => self.set_status(msg),
+            }
+        }
+
+        // Export modal
+        export::show(&ctx, &self.project, &mut self.export_dialog);
+
+        // Automated headless screenshot capture (for visual verification)
+        if let Some(shot) = &mut self.screenshot {
+            shot.frames_seen += 1;
+            if shot.done.load(Ordering::Acquire) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            } else if !shot.requested {
+                let expected_assets = self.project.media.assets.len();
+                let ready = shot.frames_seen >= 25
+                    || (shot.frames_seen >= 8
+                        && !self.playback.snapshot_layers().layers.is_empty()
+                        && self.thumbnails.len() >= expected_assets);
+                if ready {
+                    shot.requested = true;
+                    let out_path = shot.out_path.clone();
+                    let done = Arc::clone(&shot.done);
+                    let cb_ctx = ctx.clone();
+                    ctx.request_screenshot(move |img| {
+                        save_color_image_png(&img, &out_path);
+                        done.store(true, Ordering::Release);
+                        cb_ctx.request_repaint();
+                    });
+                } else {
+                    ctx.request_repaint_after(Duration::from_millis(50));
+                }
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(50));
+            }
+        }
+    }
+
+    fn on_exit(&mut self) {
+        let _ = write_autosave(&self.project, self.project_path.as_deref());
+        let _ = autosave_path(self.project_path.as_deref());
+    }
+}
+
+fn save_color_image_png(img: &ColorImage, path: &Path) {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let w = img.width() as u32;
+    let h = img.height() as u32;
+    let raw: Vec<u8> = img.as_raw().to_vec();
+    if let Some(buf) = image::RgbaImage::from_raw(w, h, raw)
+        && let Err(e) = buf.save(path)
+    {
+        tracing::error!("failed to save screenshot {}: {e}", path.display());
+    }
+}
+
+fn configure_dark_theme(ctx: &egui::Context) {
+    let mut visuals = egui::Visuals::dark();
+    visuals.panel_fill = Color32::from_rgb(20, 22, 27);
+    visuals.window_fill = Color32::from_rgb(24, 26, 32);
+    visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(28, 31, 38);
+    visuals.widgets.inactive.bg_fill = Color32::from_rgb(38, 42, 52);
+    visuals.widgets.hovered.bg_fill = Color32::from_rgb(50, 56, 70);
+    visuals.widgets.active.bg_fill = Color32::from_rgb(56, 189, 248);
+    visuals.selection.bg_fill = Color32::from_rgb(37, 99, 235);
+    ctx.set_visuals(visuals);
+}

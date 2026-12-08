@@ -1,0 +1,316 @@
+use crate::probe::MediaError;
+use ffmpeg_next::{ChannelLayout, Dictionary, Packet, codec, color, encoder, format, frame};
+use kadr_core::Rational;
+use std::path::Path;
+
+#[derive(Clone, Debug)]
+pub struct ExportCodecConfig {
+    pub width: u32,
+    pub height: u32,
+    pub fps: Rational,
+    pub sample_rate: u32,
+    pub crf: u8,
+    pub bitrate_kbps: Option<u32>,
+    pub preset: String,
+    pub encoder_preference: Vec<String>,
+}
+
+impl Default for ExportCodecConfig {
+    fn default() -> Self {
+        Self {
+            width: 1920,
+            height: 1080,
+            fps: Rational::fps(30, 1),
+            sample_rate: 48_000,
+            crf: 18,
+            bitrate_kbps: None,
+            preset: "medium".into(),
+            encoder_preference: vec![
+                "libx264".into(),
+                "h264_nvenc".into(),
+                "h264_vaapi".into(),
+                "h264_qsv".into(),
+                "h264_videotoolbox".into(),
+                "h264_mf".into(),
+                "libopenh264".into(),
+            ],
+        }
+    }
+}
+
+pub fn available_h264_encoders(preference: &[String]) -> Vec<String> {
+    crate::init();
+    preference
+        .iter()
+        .filter(|name| encoder::find_by_name(name).is_some())
+        .cloned()
+        .collect()
+}
+
+pub struct Mp4Encoder {
+    octx: format::context::Output,
+    v_stream_idx: usize,
+    v_encoder: encoder::Video,
+    v_enc_tb: ffmpeg_next::Rational,
+    v_ost_tb: ffmpeg_next::Rational,
+    a_stream_idx: usize,
+    a_encoder: encoder::Audio,
+    a_enc_tb: ffmpeg_next::Rational,
+    a_ost_tb: ffmpeg_next::Rational,
+    a_frame_size: usize,
+    a_pending_interleaved: Vec<f32>,
+    a_samples_written: i64,
+    width: u32,
+    height: u32,
+    encoder_name: String,
+}
+
+impl Mp4Encoder {
+    pub fn create(path: &Path, cfg: &ExportCodecConfig) -> Result<Self, MediaError> {
+        crate::init();
+        let mut octx = format::output(path)?;
+        let global_header = octx.format().flags().contains(format::Flags::GLOBAL_HEADER);
+
+        // 1. Open video encoder using preference chain
+        let (v_codec, v_opened, encoder_name) = open_video_encoder(cfg, global_header)?;
+        let mut v_ost = octx.add_stream(v_codec)?;
+        let v_stream_idx = v_ost.index();
+        v_ost.set_parameters(&v_opened);
+        let v_enc_tb = ffmpeg_next::Rational(cfg.fps.den as i32, cfg.fps.num as i32);
+        v_ost.set_time_base(v_enc_tb);
+
+        // 2. Open AAC audio encoder (planar f32 stereo)
+        let a_codec = encoder::find(codec::Id::AAC).ok_or(MediaError::NoEncoder)?;
+        let a_ctx = codec::context::Context::new_with_codec(a_codec);
+        let mut a_enc = a_ctx.encoder().audio()?;
+        if global_header {
+            a_enc.set_flags(codec::Flags::GLOBAL_HEADER);
+        }
+        a_enc.set_rate(cfg.sample_rate as i32);
+        a_enc.set_channel_layout(ChannelLayout::STEREO);
+        a_enc.set_format(format::Sample::F32(format::sample::Type::Planar));
+        a_enc.set_bit_rate(192_000);
+        let a_enc_tb = ffmpeg_next::Rational(1, cfg.sample_rate as i32);
+        a_enc.set_time_base(a_enc_tb);
+        let a_opened = a_enc.open_as(a_codec)?;
+        let a_frame_size = a_opened.frame_size().max(1024) as usize;
+
+        let mut a_ost = octx.add_stream(a_codec)?;
+        let a_stream_idx = a_ost.index();
+        a_ost.set_parameters(&a_opened);
+        a_ost.set_time_base(a_enc_tb);
+
+        // 3. Write header (+faststart for MP4)
+        let mut mov_opts = Dictionary::new();
+        mov_opts.set("movflags", "+faststart");
+        let _ = octx.write_header_with(mov_opts)?;
+
+        let v_ost_tb = octx.stream(v_stream_idx).unwrap().time_base();
+        let a_ost_tb = octx.stream(a_stream_idx).unwrap().time_base();
+
+        Ok(Self {
+            octx,
+            v_stream_idx,
+            v_encoder: v_opened,
+            v_enc_tb,
+            v_ost_tb,
+            a_stream_idx,
+            a_encoder: a_opened,
+            a_enc_tb,
+            a_ost_tb,
+            a_frame_size,
+            a_pending_interleaved: Vec::new(),
+            a_samples_written: 0,
+            width: cfg.width,
+            height: cfg.height,
+            encoder_name,
+        })
+    }
+
+    pub fn encoder_name(&self) -> &str {
+        &self.encoder_name
+    }
+
+    pub fn write_video_yuv420(
+        &mut self,
+        y: &[u8],
+        u: &[u8],
+        v: &[u8],
+        frame_index: i64,
+    ) -> Result<(), MediaError> {
+        let mut ff_frame = frame::Video::new(format::Pixel::YUV420P, self.width, self.height);
+        copy_into_ff_plane(
+            y,
+            self.width as usize,
+            self.height as usize,
+            ff_frame.stride(0),
+            ff_frame.data_mut(0),
+        );
+        let cw = self.width.div_ceil(2) as usize;
+        let ch = self.height.div_ceil(2) as usize;
+        copy_into_ff_plane(u, cw, ch, ff_frame.stride(1), ff_frame.data_mut(1));
+        copy_into_ff_plane(v, cw, ch, ff_frame.stride(2), ff_frame.data_mut(2));
+        ff_frame.set_pts(Some(frame_index));
+
+        self.v_encoder.send_frame(&ff_frame)?;
+        self.drain_video_packets()?;
+        Ok(())
+    }
+
+    pub fn write_audio_interleaved(&mut self, samples_f32: &[f32]) -> Result<(), MediaError> {
+        self.a_pending_interleaved.extend_from_slice(samples_f32);
+        let chunk_len = self.a_frame_size * 2;
+        while self.a_pending_interleaved.len() >= chunk_len {
+            let chunk: Vec<f32> = self.a_pending_interleaved.drain(..chunk_len).collect();
+            self.encode_audio_chunk(&chunk, self.a_frame_size)?;
+        }
+        Ok(())
+    }
+
+    fn encode_audio_chunk(
+        &mut self,
+        interleaved: &[f32],
+        samples: usize,
+    ) -> Result<(), MediaError> {
+        let mut ff_frame = frame::Audio::new(
+            format::Sample::F32(format::sample::Type::Planar),
+            samples,
+            ChannelLayout::STEREO,
+        );
+        ff_frame.set_rate(self.a_enc_tb.denominator() as u32);
+        ff_frame.set_pts(Some(self.a_samples_written));
+        self.a_samples_written += samples as i64;
+
+        {
+            let left = ff_frame.plane_mut::<f32>(0);
+            for i in 0..samples {
+                left[i] = interleaved[i * 2];
+            }
+        }
+        {
+            let right = ff_frame.plane_mut::<f32>(1);
+            for i in 0..samples {
+                right[i] = interleaved[i * 2 + 1];
+            }
+        }
+
+        self.a_encoder.send_frame(&ff_frame)?;
+        self.drain_audio_packets()?;
+        Ok(())
+    }
+
+    fn drain_video_packets(&mut self) -> Result<(), MediaError> {
+        let mut pkt = Packet::empty();
+        while self.v_encoder.receive_packet(&mut pkt).is_ok() {
+            pkt.set_stream(self.v_stream_idx);
+            pkt.rescale_ts(self.v_enc_tb, self.v_ost_tb);
+            pkt.write_interleaved(&mut self.octx)?;
+        }
+        Ok(())
+    }
+
+    fn drain_audio_packets(&mut self) -> Result<(), MediaError> {
+        let mut pkt = Packet::empty();
+        while self.a_encoder.receive_packet(&mut pkt).is_ok() {
+            pkt.set_stream(self.a_stream_idx);
+            pkt.rescale_ts(self.a_enc_tb, self.a_ost_tb);
+            pkt.write_interleaved(&mut self.octx)?;
+        }
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> Result<(), MediaError> {
+        if !self.a_pending_interleaved.is_empty() {
+            let rem_frames = self.a_pending_interleaved.len() / 2;
+            let mut padded = std::mem::take(&mut self.a_pending_interleaved);
+            padded.resize(self.a_frame_size * 2, 0.0);
+            if rem_frames > 0 {
+                self.encode_audio_chunk(&padded, self.a_frame_size)?;
+            }
+        }
+        self.v_encoder.send_eof()?;
+        self.drain_video_packets()?;
+        self.a_encoder.send_eof()?;
+        self.drain_audio_packets()?;
+        self.octx.write_trailer()?;
+        Ok(())
+    }
+}
+
+fn copy_into_ff_plane(
+    src: &[u8],
+    row_bytes: usize,
+    rows: usize,
+    dst_stride: usize,
+    dst: &mut [u8],
+) {
+    for r in 0..rows {
+        let s0 = r * row_bytes;
+        let d0 = r * dst_stride;
+        if s0 + row_bytes <= src.len() && d0 + row_bytes <= dst.len() {
+            dst[d0..d0 + row_bytes].copy_from_slice(&src[s0..s0 + row_bytes]);
+        }
+    }
+}
+
+fn open_video_encoder(
+    cfg: &ExportCodecConfig,
+    global_header: bool,
+) -> Result<(ffmpeg_next::Codec, encoder::Video, String), MediaError> {
+    let mut last_err = None;
+    for name in &cfg.encoder_preference {
+        let Some(c) = encoder::find_by_name(name) else {
+            continue;
+        };
+        let ctx = codec::context::Context::new_with_codec(c);
+        let Ok(mut enc) = ctx.encoder().video() else {
+            continue;
+        };
+        enc.set_width(cfg.width);
+        enc.set_height(cfg.height);
+        enc.set_format(format::Pixel::YUV420P);
+        let fps_rat = ffmpeg_next::Rational(cfg.fps.num as i32, cfg.fps.den as i32);
+        enc.set_frame_rate(Some(fps_rat));
+        enc.set_time_base(ffmpeg_next::Rational(
+            cfg.fps.den as i32,
+            cfg.fps.num as i32,
+        ));
+        enc.set_gop((cfg.fps.as_f64().round() as u32).max(1) * 2);
+        enc.set_colorspace(color::Space::BT709);
+        enc.set_color_range(color::Range::MPEG);
+        enc.set_color_primaries(color::Primaries::BT709);
+        enc.set_color_transfer_characteristic(color::TransferCharacteristic::BT709);
+        if let Some(kbps) = cfg.bitrate_kbps {
+            enc.set_bit_rate((kbps as usize) * 1000);
+        } else if name != "libx264" && name != "h264_nvenc" {
+            enc.set_bit_rate(6_000_000);
+        }
+        if global_header {
+            enc.set_flags(codec::Flags::GLOBAL_HEADER);
+        }
+
+        let mut opts = Dictionary::new();
+        if name == "libx264" {
+            opts.set("preset", &cfg.preset);
+            if cfg.bitrate_kbps.is_none() {
+                opts.set("crf", &cfg.crf.to_string());
+            }
+        } else if name == "h264_nvenc" {
+            opts.set("preset", "p4");
+            if cfg.bitrate_kbps.is_none() {
+                opts.set("cq", &cfg.crf.to_string());
+            }
+        }
+
+        match enc.open_with(opts) {
+            Ok(opened) => return Ok((c, opened, name.clone())),
+            Err(e) => {
+                tracing::debug!("encoder candidate {name} failed to open: {e}");
+                last_err = Some(e);
+            }
+        }
+    }
+    Err(last_err
+        .map(MediaError::Ffmpeg)
+        .unwrap_or(MediaError::NoEncoder))
+}

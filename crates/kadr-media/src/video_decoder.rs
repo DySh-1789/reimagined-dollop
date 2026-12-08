@@ -1,0 +1,440 @@
+use crate::frame_cache::FrameCache;
+use crate::probe::MediaError;
+use crate::pts_index::PtsIndex;
+use crate::ts::ff_ts_to_time;
+use ffmpeg_next::{Packet, codec, color, format, frame, software};
+use kadr_core::{ColorInfo, ColorRange, ColorSpace, MediaId, PixelFormat, Plane, Time, VideoFrame};
+use std::collections::{BTreeMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+
+const MAX_GOP_FRAMES: usize = 256;
+pub type RepaintCallback = Arc<dyn Fn() + Send + Sync>;
+
+pub struct VideoDecoder {
+    ictx: format::context::Input,
+    stream_index: usize,
+    time_base: ffmpeg_next::Rational,
+    decoder: codec::decoder::Video,
+    pts_index: PtsIndex,
+    gop_buffer: BTreeMap<i64, Arc<VideoFrame>>,
+    gop_range: Option<(Time, Time)>,
+    last_decoded_pts: Option<Time>,
+    default_color: ColorInfo,
+    scaler: Option<software::scaling::Context>,
+    packets_decoded: u64,
+}
+
+impl VideoDecoder {
+    pub fn open(path: &Path, stream_index: usize) -> Result<Self, MediaError> {
+        crate::init();
+        let ictx = format::input(path)?;
+        let stream = ictx
+            .stream(stream_index)
+            .ok_or(MediaError::InvalidStream(stream_index))?;
+        let time_base = stream.time_base();
+        let decoder = codec::context::Context::from_parameters(stream.parameters())?
+            .decoder()
+            .video()?;
+
+        let space = match decoder.color_space() {
+            color::Space::BT470BG | color::Space::SMPTE170M | color::Space::FCC => {
+                ColorSpace::Bt601
+            }
+            _ => ColorSpace::Bt709,
+        };
+        let range = match decoder.color_range() {
+            color::Range::JPEG => ColorRange::Full,
+            _ => ColorRange::Limited,
+        };
+        let pts_index = PtsIndex::build_or_load(path, stream_index)?;
+
+        Ok(Self {
+            ictx,
+            stream_index,
+            time_base,
+            decoder,
+            pts_index,
+            gop_buffer: BTreeMap::new(),
+            gop_range: None,
+            last_decoded_pts: None,
+            default_color: ColorInfo { space, range },
+            scaler: None,
+            packets_decoded: 0,
+        })
+    }
+
+    pub fn pts_index(&self) -> &PtsIndex {
+        &self.pts_index
+    }
+
+    pub fn packets_decoded(&self) -> u64 {
+        self.packets_decoded
+    }
+
+    pub fn decode_at(&mut self, t: Time) -> Result<Arc<VideoFrame>, MediaError> {
+        let target_pts = self
+            .pts_index
+            .frame_at(t)
+            .ok_or(MediaError::FrameNotFound)?
+            .pts;
+
+        // 1. Check GOP buffer directly (zero packet decoding on backward/within-GOP scrubs).
+        if let Some(frame) = self.gop_buffer.get(&target_pts.0) {
+            return Ok(Arc::clone(frame));
+        }
+        if let Some((lo, hi)) = self.gop_range
+            && target_pts >= lo
+            && target_pts <= hi
+            && let Some((_, f)) = self.gop_buffer.range(..=target_pts.0).next_back()
+            && (target_pts.0 - f.pts.0).abs() <= 2_000
+        {
+            return Ok(Arc::clone(f));
+        }
+
+        // 2. Decide between sequential forward decoding vs seeking to keyframe.
+        let kf_target = self
+            .pts_index
+            .keyframe_before(target_pts)
+            .map(|e| e.pts)
+            .unwrap_or(Time::ZERO);
+
+        let can_step_forward = if let Some(last) = self.last_decoded_pts {
+            target_pts >= last
+                && (target_pts - last) <= Time::from_secs_f64(2.0)
+                && (kf_target <= last || self.gop_range.is_some_and(|(lo, _)| kf_target <= lo))
+        } else {
+            false
+        };
+
+        if !can_step_forward {
+            let seek_us = kf_target.to_micros().max(0);
+            let _ = self.ictx.seek(seek_us, ..seek_us.saturating_add(50_000));
+            self.decoder.flush();
+            self.gop_buffer.clear();
+            self.gop_range = Some((kf_target, kf_target));
+            self.last_decoded_pts = None;
+        }
+
+        // 3. Decode packets until we reach target_pts (or hit EOF).
+        let mut ff_frame = frame::Video::empty();
+        let mut pkt = Packet::empty();
+        let mut reached_eof = false;
+
+        while self.last_decoded_pts.is_none_or(|p| p < target_pts) {
+            match pkt.read(&mut self.ictx) {
+                Ok(()) => {
+                    if pkt.stream() != self.stream_index {
+                        continue;
+                    }
+                    self.packets_decoded += 1;
+                    if self.decoder.send_packet(&pkt).is_err() {
+                        continue;
+                    }
+                    self.drain_frames(&mut ff_frame);
+                }
+                Err(_) => {
+                    reached_eof = true;
+                    break;
+                }
+            }
+        }
+
+        if reached_eof && self.last_decoded_pts.is_none_or(|p| p < target_pts) {
+            let _ = self.decoder.send_eof();
+            self.drain_frames(&mut ff_frame);
+        }
+
+        if let Some(frame) = self.gop_buffer.get(&target_pts.0) {
+            return Ok(Arc::clone(frame));
+        }
+        if let Some((_, f)) = self.gop_buffer.range(..=target_pts.0).next_back() {
+            return Ok(Arc::clone(f));
+        }
+        if let Some((_, f)) = self.gop_buffer.iter().next() {
+            return Ok(Arc::clone(f));
+        }
+        Err(MediaError::FrameNotFound)
+    }
+
+    fn drain_frames(&mut self, ff_frame: &mut frame::Video) {
+        while self.decoder.receive_frame(ff_frame).is_ok() {
+            let raw_pts = ff_frame.timestamp().or_else(|| ff_frame.pts()).unwrap_or(0);
+            let pts = ff_ts_to_time(raw_pts, self.time_base);
+            if let Ok(vf) = self.convert_ff_frame(ff_frame, pts) {
+                let arc = Arc::new(vf);
+                self.gop_buffer.insert(pts.0, arc);
+                while self.gop_buffer.len() > MAX_GOP_FRAMES {
+                    if let Some((&oldest_key, _)) = self.gop_buffer.iter().next() {
+                        self.gop_buffer.remove(&oldest_key);
+                    }
+                }
+                if let Some((&lo, _)) = self.gop_buffer.iter().next()
+                    && let Some((&hi, _)) = self.gop_buffer.iter().next_back()
+                {
+                    self.gop_range = Some((Time(lo), Time(hi)));
+                }
+                self.last_decoded_pts = Some(pts);
+            }
+        }
+    }
+
+    fn convert_ff_frame(
+        &mut self,
+        src: &frame::Video,
+        pts: Time,
+    ) -> Result<VideoFrame, MediaError> {
+        let w = src.width();
+        let h = src.height();
+
+        let space = match src.color_space() {
+            color::Space::BT470BG | color::Space::SMPTE170M | color::Space::FCC => {
+                ColorSpace::Bt601
+            }
+            color::Space::BT709 => ColorSpace::Bt709,
+            _ => self.default_color.space,
+        };
+        let range = match src.color_range() {
+            color::Range::JPEG => ColorRange::Full,
+            color::Range::MPEG => ColorRange::Limited,
+            _ => {
+                if src.format() == format::Pixel::YUVJ420P {
+                    ColorRange::Full
+                } else {
+                    self.default_color.range
+                }
+            }
+        };
+        let color = ColorInfo { space, range };
+
+        match src.format() {
+            format::Pixel::YUV420P | format::Pixel::YUVJ420P => {
+                let cw = w.div_ceil(2);
+                let ch = h.div_ceil(2);
+                Ok(VideoFrame {
+                    width: w,
+                    height: h,
+                    pts,
+                    format: PixelFormat::Yuv420p,
+                    color,
+                    planes: vec![
+                        copy_plane_tight(src.data(0), src.stride(0), w, h),
+                        copy_plane_tight(src.data(1), src.stride(1), cw, ch),
+                        copy_plane_tight(src.data(2), src.stride(2), cw, ch),
+                    ],
+                })
+            }
+            format::Pixel::NV12 => {
+                let cw = w.div_ceil(2);
+                let ch = h.div_ceil(2);
+                Ok(VideoFrame {
+                    width: w,
+                    height: h,
+                    pts,
+                    format: PixelFormat::Nv12,
+                    color,
+                    planes: vec![
+                        copy_plane_tight(src.data(0), src.stride(0), w, h),
+                        copy_plane_tight(src.data(1), src.stride(1), cw * 2, ch),
+                    ],
+                })
+            }
+            other_fmt => {
+                let scaler = match &mut self.scaler {
+                    Some(s) => s,
+                    None => {
+                        let s = software::scaling::Context::get(
+                            other_fmt,
+                            w,
+                            h,
+                            format::Pixel::YUV420P,
+                            w,
+                            h,
+                            software::scaling::Flags::BILINEAR,
+                        )?;
+                        self.scaler.insert(s)
+                    }
+                };
+                let mut yuv = frame::Video::empty();
+                scaler.run(src, &mut yuv)?;
+                let cw = w.div_ceil(2);
+                let ch = h.div_ceil(2);
+                Ok(VideoFrame {
+                    width: w,
+                    height: h,
+                    pts,
+                    format: PixelFormat::Yuv420p,
+                    color,
+                    planes: vec![
+                        copy_plane_tight(yuv.data(0), yuv.stride(0), w, h),
+                        copy_plane_tight(yuv.data(1), yuv.stride(1), cw, ch),
+                        copy_plane_tight(yuv.data(2), yuv.stride(2), cw, ch),
+                    ],
+                })
+            }
+        }
+    }
+}
+
+fn copy_plane_tight(data: &[u8], stride: usize, row_bytes: u32, rows: u32) -> Plane {
+    let rb = row_bytes as usize;
+    let mut out = Vec::with_capacity(rb * rows as usize);
+    for r in 0..rows as usize {
+        let start = r * stride;
+        let end = (start + rb).min(data.len());
+        if start < data.len() {
+            out.extend_from_slice(&data[start..end]);
+            if end - start < rb {
+                out.resize(out.len() + (rb - (end - start)), 0);
+            }
+        } else {
+            out.resize(out.len() + rb, 0);
+        }
+    }
+    Plane {
+        data: out,
+        stride: row_bytes,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Background worker per active video asset
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct WorkerState {
+    urgent: Option<Time>,
+    prefetch: VecDeque<Time>,
+    quit: bool,
+}
+
+pub struct VideoDecoderWorker {
+    state: Arc<(Mutex<WorkerState>, Condvar)>,
+    pts_index: Option<PtsIndex>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl VideoDecoderWorker {
+    pub fn spawn(
+        media_id: MediaId,
+        path: PathBuf,
+        stream_index: usize,
+        cache: Arc<Mutex<FrameCache>>,
+        repaint: RepaintCallback,
+    ) -> Self {
+        let pts_index = PtsIndex::build_or_load(&path, stream_index).ok();
+        let state = Arc::new((Mutex::new(WorkerState::default()), Condvar::new()));
+        let state_bg = Arc::clone(&state);
+
+        let handle = thread::Builder::new()
+            .name(format!("kadr-vdec-{}", media_id.0))
+            .spawn(move || {
+                let mut decoder = match VideoDecoder::open(&path, stream_index) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        tracing::error!("failed to open video decoder for {}: {e}", path.display());
+                        return;
+                    }
+                };
+                let (lock, cv) = &*state_bg;
+                loop {
+                    let (target, is_urgent) = {
+                        let mut guard = lock.lock().unwrap();
+                        loop {
+                            if guard.quit {
+                                return;
+                            }
+                            if let Some(u) = guard.urgent.take() {
+                                break (u, true);
+                            }
+                            if let Some(p) = guard.prefetch.pop_front() {
+                                break (p, false);
+                            }
+                            guard = cv.wait(guard).unwrap();
+                        }
+                    };
+
+                    // Skip if exact/near frame is already cached
+                    let target_pts = decoder
+                        .pts_index()
+                        .frame_at(target)
+                        .map(|e| e.pts)
+                        .unwrap_or(target);
+                    let already = {
+                        let c = cache.lock().unwrap();
+                        c.get_matching(media_id, target_pts, Time::from_ticks(2_000))
+                            .is_some()
+                    };
+                    if already {
+                        if is_urgent {
+                            (repaint)();
+                        }
+                        continue;
+                    }
+
+                    match decoder.decode_at(target) {
+                        Ok(frame) => {
+                            {
+                                let mut c = cache.lock().unwrap();
+                                c.insert(media_id, frame);
+                            }
+                            if is_urgent {
+                                (repaint)();
+                            }
+                        }
+                        Err(e) => {
+                            tracing::debug!("decode_at failed for {}: {e}", path.display());
+                        }
+                    }
+                }
+            })
+            .ok();
+
+        Self {
+            state,
+            pts_index,
+            handle,
+        }
+    }
+
+    pub fn pts_index(&self) -> Option<&PtsIndex> {
+        self.pts_index.as_ref()
+    }
+
+    pub fn request_frame(&self, t: Time) {
+        let (lock, cv) = &*self.state;
+        let mut guard = lock.lock().unwrap();
+        guard.urgent = Some(t);
+        guard.prefetch.clear();
+        cv.notify_one();
+    }
+
+    pub fn request_prefetch(&self, times: &[Time]) {
+        let (lock, cv) = &*self.state;
+        let mut guard = lock.lock().unwrap();
+        for &t in times {
+            if guard.prefetch.len() >= 8 {
+                break;
+            }
+            if !guard.prefetch.contains(&t) {
+                guard.prefetch.push_back(t);
+            }
+        }
+        cv.notify_one();
+    }
+}
+
+impl Drop for VideoDecoderWorker {
+    fn drop(&mut self) {
+        {
+            let (lock, cv) = &*self.state;
+            let mut guard = lock.lock().unwrap();
+            guard.quit = true;
+            cv.notify_all();
+        }
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}

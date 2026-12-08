@@ -1,0 +1,4 @@
+/target
+*.kadr.autosave
+.DS_Store
+Thumbs.db

@@ -1,0 +1,536 @@
+use kadr_core::*;
+use std::path::PathBuf;
+
+fn sample_video_audio_asset(name: &str, secs: f64) -> MediaAsset {
+    MediaAsset {
+        id: MediaId::new(),
+        name: name.into(),
+        path: PathBuf::from(format!("/tmp/media/{name}.mp4")),
+        duration: Time::from_secs_f64(secs),
+        is_image: false,
+        video: Some(VideoStreamInfo {
+            stream_index: StreamIndex(0),
+            width: 1920,
+            height: 1080,
+            fps: Rational::fps(30, 1),
+            is_vfr: false,
+            color: ColorInfo::default(),
+            rotation_deg: 0,
+        }),
+        audio: Some(AudioStreamInfo {
+            stream_index: StreamIndex(1),
+            sample_rate: 48_000,
+            channels: 2,
+        }),
+    }
+}
+
+fn setup_linked_pair(
+    proj: &mut Project,
+    hist: &mut History,
+    asset: &MediaAsset,
+    start_s: f64,
+    source_in_s: f64,
+    dur_s: f64,
+) -> (ClipId, ClipId, LinkId) {
+    let link = LinkId::new();
+    let v1 = proj.timeline.video_tracks[0].id;
+    let a1 = proj.timeline.audio_tracks[0].id;
+
+    let mut vc = Clip::new(
+        asset.id,
+        StreamIndex(0),
+        Time::from_secs_f64(start_s),
+        Time::from_secs_f64(source_in_s),
+        Time::from_secs_f64(dur_s),
+    );
+    vc.link = Some(link);
+
+    let mut ac = Clip::new(
+        asset.id,
+        StreamIndex(1),
+        Time::from_secs_f64(start_s),
+        Time::from_secs_f64(source_in_s),
+        Time::from_secs_f64(dur_s),
+    );
+    ac.link = Some(link);
+
+    let vid = vc.id;
+    let aid = ac.id;
+    hist.execute(proj, Box::new(AddClips::new(vec![(v1, vc), (a1, ac)])))
+        .unwrap();
+    (vid, aid, link)
+}
+
+#[test]
+fn every_command_apply_and_revert_restores_exact_project() {
+    let mut proj = Project::new("test");
+    let mut hist = History::new();
+    let asset = sample_video_audio_asset("a", 10.0);
+    let asset2 = sample_video_audio_asset("b", 10.0);
+
+    let assert_cmd_reversible = |proj: &mut Project, hist: &mut History, cmd: Box<dyn Command>| {
+        let before = proj.clone();
+        hist.execute(proj, cmd).unwrap();
+        let after = proj.clone();
+        assert!(hist.undo(proj));
+        assert_eq!(*proj, before, "undo did not restore project");
+        assert!(hist.redo(proj).unwrap());
+        assert_eq!(*proj, after, "redo did not restore state");
+    };
+
+    // ImportMedia
+    assert_cmd_reversible(
+        &mut proj,
+        &mut hist,
+        Box::new(ImportMedia::new(asset.clone())),
+    );
+    assert_cmd_reversible(
+        &mut proj,
+        &mut hist,
+        Box::new(ImportMedia::new(asset2.clone())),
+    );
+
+    // AddTrack / RemoveTrack / SetTrackFlags
+    assert_cmd_reversible(
+        &mut proj,
+        &mut hist,
+        Box::new(AddTrack::new(TrackKind::Video, "V3")),
+    );
+    let v3_id = proj.timeline.video_tracks[2].id;
+    assert_cmd_reversible(
+        &mut proj,
+        &mut hist,
+        Box::new(SetTrackFlags::new(
+            v3_id,
+            Some(true),
+            Some(false),
+            Some(true),
+        )),
+    );
+    assert_cmd_reversible(&mut proj, &mut hist, Box::new(RemoveTrack::new(v3_id)));
+
+    // AddClips (linked)
+    let v1 = proj.timeline.video_tracks[0].id;
+    let a1 = proj.timeline.audio_tracks[0].id;
+    let link1 = LinkId::new();
+    let mut vc1 = Clip::new(
+        asset.id,
+        StreamIndex(0),
+        Time::ZERO,
+        Time::from_secs_f64(1.0),
+        Time::from_secs_f64(3.0),
+    );
+    vc1.link = Some(link1);
+    let mut ac1 = Clip::new(
+        asset.id,
+        StreamIndex(1),
+        Time::ZERO,
+        Time::from_secs_f64(1.0),
+        Time::from_secs_f64(3.0),
+    );
+    ac1.link = Some(link1);
+    let vc1_id = vc1.id;
+    let ac1_id = ac1.id;
+    assert_cmd_reversible(
+        &mut proj,
+        &mut hist,
+        Box::new(AddClips::new(vec![(v1, vc1), (a1, ac1)])),
+    );
+
+    let link2 = LinkId::new();
+    let mut vc2 = Clip::new(
+        asset2.id,
+        StreamIndex(0),
+        Time::from_secs_f64(3.0),
+        Time::from_secs_f64(2.0),
+        Time::from_secs_f64(3.0),
+    );
+    vc2.link = Some(link2);
+    let mut ac2 = Clip::new(
+        asset2.id,
+        StreamIndex(1),
+        Time::from_secs_f64(3.0),
+        Time::from_secs_f64(2.0),
+        Time::from_secs_f64(3.0),
+    );
+    ac2.link = Some(link2);
+    let vc2_id = vc2.id;
+    assert_cmd_reversible(
+        &mut proj,
+        &mut hist,
+        Box::new(AddClips::new(vec![(v1, vc2), (a1, ac2)])),
+    );
+
+    // AddTransition / SetTransitionDuration / RemoveTransition
+    assert_cmd_reversible(
+        &mut proj,
+        &mut hist,
+        Box::new(AddTransition::new(
+            v1,
+            vc1_id,
+            vc2_id,
+            TransitionKind::CrossDissolve,
+            Time::from_secs_f64(1.0),
+        )),
+    );
+    let tr_id = proj.timeline.video_tracks[0].transitions[0].id;
+    assert_cmd_reversible(
+        &mut proj,
+        &mut hist,
+        Box::new(SetTransitionDuration::new(
+            v1,
+            tr_id,
+            Time::from_secs_f64(0.5),
+            None,
+        )),
+    );
+    assert_cmd_reversible(
+        &mut proj,
+        &mut hist,
+        Box::new(RemoveTransition::new(v1, tr_id)),
+    );
+
+    // SetClipProps
+    assert_cmd_reversible(
+        &mut proj,
+        &mut hist,
+        Box::new(SetClipProps::new(
+            vc1_id,
+            ClipPropsSnapshot {
+                transform: Transform {
+                    x: 0.1,
+                    y: -0.2,
+                    scale_x: 1.5,
+                    scale_y: 1.5,
+                    rotation_deg: 15.0,
+                },
+                opacity: 0.8,
+                audio: ClipAudio {
+                    gain_db: -3.0,
+                    pan: 0.25,
+                },
+                color_adjust: (0.1, 1.2, 1.1),
+            },
+            None,
+        )),
+    );
+
+    // MoveClips (linked)
+    assert_cmd_reversible(
+        &mut proj,
+        &mut hist,
+        Box::new(MoveClips::new(
+            vec![ClipMove {
+                clip_id: vc2_id,
+                new_track: v1,
+                new_start: Time::from_secs_f64(4.0),
+            }],
+            false,
+        )),
+    );
+
+    // TrimClip (linked)
+    assert_cmd_reversible(
+        &mut proj,
+        &mut hist,
+        Box::new(TrimClip::new(
+            vc1_id,
+            TrimEdge::Right,
+            Time::from_secs_f64(-0.5),
+            false,
+        )),
+    );
+
+    // SplitAt (linked)
+    assert_cmd_reversible(
+        &mut proj,
+        &mut hist,
+        Box::new(SplitAt::new(vc1_id, Time::from_secs_f64(1.0), false)),
+    );
+
+    // UnlinkClips & LinkClips
+    assert_cmd_reversible(
+        &mut proj,
+        &mut hist,
+        Box::new(UnlinkClips::new(vec![vc1_id])),
+    );
+    assert_cmd_reversible(
+        &mut proj,
+        &mut hist,
+        Box::new(LinkClips::new(vec![vc1_id, ac1_id])),
+    );
+
+    // RemoveClips
+    assert_cmd_reversible(
+        &mut proj,
+        &mut hist,
+        Box::new(RemoveClips::new(vec![vc2_id], false)),
+    );
+}
+
+#[test]
+fn linked_move_trim_split_operate_on_av_pair_and_alt_unlinks() {
+    let mut proj = Project::new("linked");
+    let mut hist = History::new();
+    let asset = sample_video_audio_asset("av", 10.0);
+    hist.execute(&mut proj, Box::new(ImportMedia::new(asset.clone())))
+        .unwrap();
+
+    let (vid, aid, _) = setup_linked_pair(&mut proj, &mut hist, &asset, 1.0, 1.0, 4.0);
+    let v1 = proj.timeline.video_tracks[0].id;
+
+    // Linked move shifts both V and A
+    hist.execute(
+        &mut proj,
+        Box::new(MoveClips::new(
+            vec![ClipMove {
+                clip_id: vid,
+                new_track: v1,
+                new_start: Time::from_secs_f64(2.0),
+            }],
+            false,
+        )),
+    )
+    .unwrap();
+    assert_eq!(
+        proj.timeline.find_clip(vid).unwrap().1.timeline_start,
+        Time::from_secs_f64(2.0)
+    );
+    assert_eq!(
+        proj.timeline.find_clip(aid).unwrap().1.timeline_start,
+        Time::from_secs_f64(2.0)
+    );
+
+    // Linked trim shifts both V and A
+    hist.execute(
+        &mut proj,
+        Box::new(TrimClip::new(
+            vid,
+            TrimEdge::Left,
+            Time::from_secs_f64(0.5),
+            false,
+        )),
+    )
+    .unwrap();
+    assert_eq!(
+        proj.timeline.find_clip(vid).unwrap().1.duration,
+        Time::from_secs_f64(3.5)
+    );
+    assert_eq!(
+        proj.timeline.find_clip(aid).unwrap().1.duration,
+        Time::from_secs_f64(3.5)
+    );
+
+    // Unlinked move (Alt) shifts only video
+    hist.execute(
+        &mut proj,
+        Box::new(MoveClips::new(
+            vec![ClipMove {
+                clip_id: vid,
+                new_track: v1,
+                new_start: Time::from_secs_f64(3.0),
+            }],
+            true,
+        )),
+    )
+    .unwrap();
+    assert_eq!(
+        proj.timeline.find_clip(vid).unwrap().1.timeline_start,
+        Time::from_secs_f64(3.0)
+    );
+    assert_eq!(
+        proj.timeline.find_clip(aid).unwrap().1.timeline_start,
+        Time::from_secs_f64(2.5)
+    );
+
+    // Align again and linked split
+    hist.undo(&mut proj);
+    hist.execute(
+        &mut proj,
+        Box::new(SplitAt::new(vid, Time::from_secs_f64(4.0), false)),
+    )
+    .unwrap();
+    assert_eq!(proj.timeline.video_tracks[0].clips.len(), 2);
+    assert_eq!(proj.timeline.audio_tracks[0].clips.len(), 2);
+    assert_eq!(
+        proj.timeline.video_tracks[0].clips[0].link,
+        proj.timeline.audio_tracks[0].clips[0].link
+    );
+    assert_eq!(
+        proj.timeline.video_tracks[0].clips[1].link,
+        proj.timeline.audio_tracks[0].clips[1].link
+    );
+    assert_ne!(
+        proj.timeline.video_tracks[0].clips[0].link,
+        proj.timeline.video_tracks[0].clips[1].link
+    );
+}
+
+#[test]
+fn transition_handles_and_validation_failures() {
+    let mut proj = Project::new("tr");
+    let mut hist = History::new();
+    let asset = sample_video_audio_asset("clip", 4.0);
+    hist.execute(&mut proj, Box::new(ImportMedia::new(asset.clone())))
+        .unwrap();
+    let v1 = proj.timeline.video_tracks[0].id;
+
+    // Clip A at 0..2 (source 0..2 -> post-handle 2s), Clip B at 2..4 (source 0..2 -> NO pre-handle!)
+    let c_a = Clip::new(
+        asset.id,
+        StreamIndex(0),
+        Time::ZERO,
+        Time::ZERO,
+        Time::from_secs_f64(2.0),
+    );
+    let c_b = Clip::new(
+        asset.id,
+        StreamIndex(0),
+        Time::from_secs_f64(2.0),
+        Time::ZERO,
+        Time::from_secs_f64(2.0),
+    );
+    let a_id = c_a.id;
+    let b_id = c_b.id;
+    hist.execute(
+        &mut proj,
+        Box::new(AddClips::new(vec![(v1, c_a), (v1, c_b)])),
+    )
+    .unwrap();
+
+    // Should fail because c_b has 0 pre-handle
+    let err = hist
+        .execute(
+            &mut proj,
+            Box::new(AddTransition::new(
+                v1,
+                a_id,
+                b_id,
+                TransitionKind::CrossDissolve,
+                Time::from_secs_f64(1.0),
+            )),
+        )
+        .unwrap_err();
+    assert!(matches!(err, EditError::InsufficientHandles));
+
+    // Trim c_b left by +1.0s so it gains 1.0s pre-handle
+    hist.execute(
+        &mut proj,
+        Box::new(TrimClip::new(
+            b_id,
+            TrimEdge::Left,
+            Time::from_secs_f64(1.0),
+            true,
+        )),
+    )
+    .unwrap();
+    // Move c_b back to 2.0s so it touches c_a
+    hist.execute(
+        &mut proj,
+        Box::new(MoveClips::new(
+            vec![ClipMove {
+                clip_id: b_id,
+                new_track: v1,
+                new_start: Time::from_secs_f64(2.0),
+            }],
+            true,
+        )),
+    )
+    .unwrap();
+
+    // Now transition of 1.0s (0.5s on each side) succeeds
+    hist.execute(
+        &mut proj,
+        Box::new(AddTransition::new(
+            v1,
+            a_id,
+            b_id,
+            TransitionKind::CrossDissolve,
+            Time::from_secs_f64(1.0),
+        )),
+    )
+    .unwrap();
+
+    // Query at junction t=2.0s => midpoint progress 0.5
+    let layers = proj
+        .timeline
+        .active_video_layers_at(Time::from_secs_f64(2.0));
+    assert_eq!(layers.len(), 1);
+    match &layers[0].source {
+        ActiveVideoSource::Transition { progress, .. } => {
+            assert!((progress - 0.5).abs() < 1e-4, "progress={progress}");
+        }
+        other => panic!("expected Transition, got {other:?}"),
+    }
+
+    // Overlap check in validate()
+    let mut bad_track = proj.timeline.video_tracks[0].clone();
+    bad_track.clips[1].timeline_start = Time::from_secs_f64(1.5);
+    assert!(matches!(
+        bad_track.validate(&proj.media),
+        Err(ValidationError::ClipOverlap(_, _))
+    ));
+}
+
+#[test]
+fn ron_round_trip_relative_paths_and_v0_migration() {
+    let dir = std::env::temp_dir().join(format!("kadr_io_test_{}", uuid::Uuid::new_v4()));
+    let media_dir = dir.join("assets");
+    std::fs::create_dir_all(&media_dir).unwrap();
+
+    let mut proj = Project::new("roundtrip");
+    let mut asset = sample_video_audio_asset("vid", 5.0);
+    asset.path = media_dir.join("vid.mp4");
+    proj.media.insert(asset);
+
+    let proj_path = dir.join("demo.kadr");
+    save_project(&proj, &proj_path).unwrap();
+
+    let raw = std::fs::read_to_string(&proj_path).unwrap();
+    assert!(
+        raw.contains("assets/vid.mp4"),
+        "expected relative path in RON:\n{raw}"
+    );
+
+    let loaded = load_project(&proj_path).unwrap();
+    assert_eq!(loaded, proj);
+
+    // v0 migration test (missing `version` field)
+    let without_ver = raw.replacen("version: 1,", "", 1);
+    let migrated = migrate_ron(&without_ver).unwrap();
+    assert_eq!(migrated.version, PROJECT_SCHEMA_VERSION);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn command_merge_coalesces_slider_updates() {
+    let mut proj = Project::new("merge");
+    let mut hist = History::new();
+    let asset = sample_video_audio_asset("c", 5.0);
+    hist.execute(&mut proj, Box::new(ImportMedia::new(asset.clone())))
+        .unwrap();
+    let (vid, _, _) = setup_linked_pair(&mut proj, &mut hist, &asset, 0.0, 0.0, 3.0);
+
+    for i in 1..=5 {
+        hist.execute(
+            &mut proj,
+            Box::new(SetClipProps::new(
+                vid,
+                ClipPropsSnapshot {
+                    transform: Transform::default(),
+                    opacity: 0.1 * i as f32,
+                    audio: ClipAudio::default(),
+                    color_adjust: (0.0, 1.0, 1.0),
+                },
+                Some(42),
+            )),
+        )
+        .unwrap();
+    }
+    assert!((proj.timeline.find_clip(vid).unwrap().1.opacity - 0.5).abs() < 1e-6);
+    // Single undo should revert all 5 merged slider steps back to 1.0
+    hist.undo(&mut proj);
+    assert!((proj.timeline.find_clip(vid).unwrap().1.opacity - 1.0).abs() < 1e-6);
+}
