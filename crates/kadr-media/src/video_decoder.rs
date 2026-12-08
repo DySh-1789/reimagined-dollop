@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 
-const MAX_GOP_FRAMES: usize = 256;
-const MAX_GOP_BYTES: usize = 192 * 1024 * 1024;
+const DEFAULT_MAX_GOP_FRAMES: usize = 96;
+const DEFAULT_MAX_GOP_BYTES: usize = 48 * 1024 * 1024;
 pub type RepaintCallback = Arc<dyn Fn() + Send + Sync>;
 
 pub struct VideoDecoder {
@@ -18,26 +18,45 @@ pub struct VideoDecoder {
     stream_index: usize,
     time_base: ffmpeg_next::Rational,
     decoder: codec::decoder::Video,
-    pts_index: PtsIndex,
+    pts_index: Arc<PtsIndex>,
     gop_buffer: BTreeMap<i64, Arc<VideoFrame>>,
     gop_bytes: usize,
+    max_gop_frames: usize,
+    max_gop_bytes: usize,
     gop_range: Option<(Time, Time)>,
     last_decoded_pts: Option<Time>,
     default_color: ColorInfo,
     scaler: Option<(format::Pixel, u32, u32, software::scaling::Context)>,
+    scaled_yuv: frame::Video,
     packets_decoded: u64,
 }
 
 impl VideoDecoder {
     pub fn open(path: &Path, stream_index: usize) -> Result<Self, MediaError> {
-        let pts_index = PtsIndex::build_or_load(path, stream_index)?;
+        let pts_index = Arc::new(PtsIndex::build_or_load(path, stream_index)?);
         Self::open_with_index(path, stream_index, pts_index)
     }
 
     pub fn open_with_index(
         path: &Path,
         stream_index: usize,
-        pts_index: PtsIndex,
+        pts_index: impl Into<Arc<PtsIndex>>,
+    ) -> Result<Self, MediaError> {
+        Self::open_with_limits(
+            path,
+            stream_index,
+            pts_index.into(),
+            DEFAULT_MAX_GOP_FRAMES,
+            DEFAULT_MAX_GOP_BYTES,
+        )
+    }
+
+    pub fn open_with_limits(
+        path: &Path,
+        stream_index: usize,
+        pts_index: Arc<PtsIndex>,
+        max_gop_frames: usize,
+        max_gop_bytes: usize,
     ) -> Result<Self, MediaError> {
         crate::init();
         let ictx = format::input(path)?;
@@ -45,9 +64,17 @@ impl VideoDecoder {
             .stream(stream_index)
             .ok_or(MediaError::InvalidStream(stream_index))?;
         let time_base = stream.time_base();
-        let decoder = codec::context::Context::from_parameters(stream.parameters())?
-            .decoder()
-            .video()?;
+        let mut ctx = codec::context::Context::from_parameters(stream.parameters())?;
+        // Cap libavcodec frame-threading worker count so each open decoder does not allocate
+        // dozens of full-resolution internal DPB reference buffers on high-core-count CPUs.
+        let threads = thread::available_parallelism()
+            .map(|n| n.get().clamp(1, 4))
+            .unwrap_or(2);
+        ctx.set_threading(codec::threading::Config {
+            kind: codec::threading::Type::Frame,
+            count: threads,
+        });
+        let decoder = ctx.decoder().video()?;
 
         let space = match decoder.color_space() {
             color::Space::BT470BG | color::Space::SMPTE170M | color::Space::FCC => {
@@ -68,16 +95,23 @@ impl VideoDecoder {
             pts_index,
             gop_buffer: BTreeMap::new(),
             gop_bytes: 0,
+            max_gop_frames: max_gop_frames.max(1),
+            max_gop_bytes: max_gop_bytes.max(1024 * 1024),
             gop_range: None,
             last_decoded_pts: None,
             default_color: ColorInfo { space, range },
             scaler: None,
+            scaled_yuv: frame::Video::empty(),
             packets_decoded: 0,
         })
     }
 
     pub fn pts_index(&self) -> &PtsIndex {
         &self.pts_index
+    }
+
+    pub fn pts_index_arc(&self) -> Arc<PtsIndex> {
+        Arc::clone(&self.pts_index)
     }
 
     pub fn packets_decoded(&self) -> u64 {
@@ -182,8 +216,8 @@ impl VideoDecoder {
                 }
                 self.gop_bytes += bytes;
 
-                while self.gop_buffer.len() > MAX_GOP_FRAMES
-                    || (self.gop_bytes > MAX_GOP_BYTES && self.gop_buffer.len() > 1)
+                while self.gop_buffer.len() > self.max_gop_frames
+                    || (self.gop_bytes > self.max_gop_bytes && self.gop_buffer.len() > 1)
                 {
                     if let Some((&oldest_key, _)) = self.gop_buffer.iter().next()
                         && let Some(removed) = self.gop_buffer.remove(&oldest_key)
@@ -281,8 +315,7 @@ impl VideoDecoder {
                     self.scaler = Some((other_fmt, w, h, s));
                 }
                 let (_, _, _, scaler) = self.scaler.as_mut().expect("scaler initialized");
-                let mut yuv = frame::Video::empty();
-                scaler.run(src, &mut yuv)?;
+                scaler.run(src, &mut self.scaled_yuv)?;
                 let cw = w.div_ceil(2);
                 let ch = h.div_ceil(2);
                 Ok(VideoFrame {
@@ -292,9 +325,19 @@ impl VideoDecoder {
                     format: PixelFormat::Yuv420p,
                     color,
                     planes: vec![
-                        copy_plane_tight(yuv.data(0), yuv.stride(0), w, h),
-                        copy_plane_tight(yuv.data(1), yuv.stride(1), cw, ch),
-                        copy_plane_tight(yuv.data(2), yuv.stride(2), cw, ch),
+                        copy_plane_tight(self.scaled_yuv.data(0), self.scaled_yuv.stride(0), w, h),
+                        copy_plane_tight(
+                            self.scaled_yuv.data(1),
+                            self.scaled_yuv.stride(1),
+                            cw,
+                            ch,
+                        ),
+                        copy_plane_tight(
+                            self.scaled_yuv.data(2),
+                            self.scaled_yuv.stride(2),
+                            cw,
+                            ch,
+                        ),
                     ],
                 })
             }
@@ -363,7 +406,7 @@ impl VideoDecoderWorker {
                         return;
                     }
                 };
-                *pts_bg.write().unwrap() = Some(Arc::new(decoder.pts_index().clone()));
+                *pts_bg.write().unwrap() = Some(decoder.pts_index_arc());
                 (repaint)();
 
                 let (lock, cv) = &*state_bg;

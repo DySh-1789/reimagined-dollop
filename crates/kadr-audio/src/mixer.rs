@@ -82,9 +82,29 @@ pub fn mix_stereo_block(inputs: &[MixInput<'_>], out: &mut [f32]) {
     }
 }
 
+/// Sample storage format accepted by [`render_timeline_audio_block`] (`f32` for full-precision
+/// export, `i16` for half-memory preview cache).
+pub trait PcmSample: Copy {
+    fn to_f32(self) -> f32;
+}
+
+impl PcmSample for f32 {
+    #[inline(always)]
+    fn to_f32(self) -> f32 {
+        self
+    }
+}
+
+impl PcmSample for i16 {
+    #[inline(always)]
+    fn to_f32(self) -> f32 {
+        self as f32 * (1.0 / 32768.0)
+    }
+}
+
 /// Mixes `[start_frame .. start_frame + frame_count)` of `timeline` into `out_interleaved`
 /// (`len == frame_count * 2`) with sample-accurate clip bounds, gain/pan, and transition crossfades.
-pub fn render_timeline_audio_block<'a, F>(
+pub fn render_timeline_audio_block<'a, S, F>(
     timeline: &kadr_core::Timeline,
     sample_rate: u32,
     start_frame: u64,
@@ -92,7 +112,8 @@ pub fn render_timeline_audio_block<'a, F>(
     mut pcm_lookup: F,
     out_interleaved: &mut [f32],
 ) where
-    F: FnMut(kadr_core::MediaId) -> Option<&'a [f32]>,
+    S: PcmSample + 'a,
+    F: FnMut(kadr_core::MediaId) -> Option<&'a [S]>,
 {
     out_interleaved.fill(0.0);
     if frame_count == 0 || sample_rate == 0 || out_interleaved.len() < frame_count * 2 {
@@ -213,8 +234,8 @@ pub fn render_timeline_audio_block<'a, F>(
                     xfade *= (1.0 - p).sqrt();
                 }
 
-                let l = pcm[s0 * 2] * (1.0 - frac) + pcm[s1 * 2] * frac;
-                let r = pcm[s0 * 2 + 1] * (1.0 - frac) + pcm[s1 * 2 + 1] * frac;
+                let l = pcm[s0 * 2].to_f32() * (1.0 - frac) + pcm[s1 * 2].to_f32() * frac;
+                let r = pcm[s0 * 2 + 1].to_f32() * (1.0 - frac) + pcm[s1 * 2 + 1].to_f32() * frac;
 
                 let out_i = i * 2;
                 out_interleaved[out_i] += l * gain_l * xfade;

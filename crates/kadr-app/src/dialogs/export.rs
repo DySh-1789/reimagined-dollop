@@ -3,12 +3,20 @@ use kadr_export::{ExportHandle, ExportPreset, ExportProgress, ExportSettings, sp
 use kadr_media::available_h264_encoders;
 use std::path::PathBuf;
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ExportDialogEvent {
+    None,
+    Started,
+    Finished,
+}
+
 pub struct ExportDialogState {
     pub settings: ExportSettings,
     pub available_encoders: Vec<String>,
     pub selected_encoder: String,
     pub active_export: Option<ExportHandle>,
     pub last_progress: Option<ExportProgress>,
+    was_running: bool,
 }
 
 impl ExportDialogState {
@@ -28,13 +36,18 @@ impl ExportDialogState {
             selected_encoder,
             active_export: None,
             last_progress: None,
+            was_running: false,
         }
     }
 }
 
-pub fn show(ctx: &egui::Context, project: &Project, state: &mut Option<ExportDialogState>) {
+pub fn show(
+    ctx: &egui::Context,
+    project: &Project,
+    state: &mut Option<ExportDialogState>,
+) -> ExportDialogEvent {
     let Some(dlg) = state.as_mut() else {
-        return;
+        return ExportDialogEvent::None;
     };
 
     if let Some(handle) = &dlg.active_export {
@@ -44,6 +57,11 @@ pub fn show(ctx: &egui::Context, project: &Project, state: &mut Option<ExportDia
     }
 
     let is_running = dlg.active_export.as_ref().is_some_and(|h| !h.is_finished());
+    let mut event = ExportDialogEvent::None;
+    if dlg.was_running && !is_running {
+        dlg.was_running = false;
+        event = ExportDialogEvent::Finished;
+    }
     if is_running {
         ctx.request_repaint_after(std::time::Duration::from_millis(50));
     }
@@ -182,6 +200,8 @@ pub fn show(ctx: &egui::Context, project: &Project, state: &mut Option<ExportDia
                         cfg.encoder_preference = pref;
                         dlg.last_progress = None;
                         dlg.active_export = Some(spawn_export(project.clone(), cfg));
+                        dlg.was_running = true;
+                        event = ExportDialogEvent::Started;
                     }
                     if ui.button("Close").clicked() {
                         close_requested = true;
@@ -193,4 +213,5 @@ pub fn show(ctx: &egui::Context, project: &Project, state: &mut Option<ExportDia
     if close_requested {
         *state = None;
     }
+    event
 }

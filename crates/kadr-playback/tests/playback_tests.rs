@@ -183,3 +183,49 @@ fn same_file_transition_and_media_removal_purges_frame_cache() {
     engine.sync_project(&empty_proj);
     assert_eq!(engine.frame_cache().lock().unwrap().total_bytes(), 0);
 }
+
+#[test]
+fn unused_pool_assets_spawn_no_workers_and_export_release_recovers() {
+    let red = probe(&fixture("clip_red_30fps.mp4")).unwrap();
+    let blue = probe(&fixture("clip_blue_30fps.mp4")).unwrap();
+    let red_id = red.id;
+
+    let mut proj = Project::new("lazy");
+    let v1 = proj.timeline.video_tracks[0].id;
+    proj.media.insert(red);
+    proj.media.insert(blue); // Unused in Media Pool: must NOT spawn a worker!
+
+    let mut engine = PlaybackEngine::new(
+        proj.clone(),
+        Box::new(NullSink::new(48_000)),
+        Arc::new(|| {}),
+    );
+    assert_eq!(
+        engine.active_worker_count(),
+        0,
+        "media assets not placed on timeline must not spawn decoder workers"
+    );
+
+    // Place only `red` on the timeline -> exactly 1 worker spawned
+    let c1 = Clip::new(
+        red_id,
+        StreamIndex(0),
+        Time::ZERO,
+        Time::ZERO,
+        Time::from_secs_f64(1.0),
+    );
+    let mut hist = History::new();
+    hist.execute(&mut proj, Box::new(AddClips::new(vec![(v1, c1)])))
+        .unwrap();
+    engine.sync_project(&proj);
+    assert_eq!(engine.active_worker_count(), 1);
+
+    // Release caches for export -> drops workers & frame cache cleanly
+    engine.release_caches_for_export();
+    assert_eq!(engine.active_worker_count(), 0);
+    assert_eq!(engine.frame_cache().lock().unwrap().total_bytes(), 0);
+
+    // Seeking afterward automatically restores workers
+    engine.seek(Time::from_secs_f64(0.2));
+    assert_eq!(engine.active_worker_count(), 1);
+}

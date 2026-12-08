@@ -1,4 +1,4 @@
-use crate::dialogs::export::{self, ExportDialogState};
+use crate::dialogs::export::{self, ExportDialogEvent, ExportDialogState};
 use crate::panels::{self, AppAction, PoolTab, timeline::TimelineViewState};
 use crate::shortcuts::{self, ShortcutAction};
 use crossbeam_channel::{Receiver, Sender, unbounded};
@@ -178,11 +178,20 @@ impl KadrApp {
         self.status_msg = Some((msg.into(), Instant::now()));
     }
 
+    fn sync_after_project_change(&mut self) {
+        self.thumbnails
+            .retain(|id, _| self.project.media.assets.contains_key(id));
+        self.waveforms
+            .entries
+            .retain(|id, _| self.project.media.assets.contains_key(id));
+        self.playback.sync_project(&self.project);
+    }
+
     fn execute_command(&mut self, cmd: Box<dyn Command>) {
         let label = cmd.label().to_string();
         match self.history.execute(&mut self.project, cmd) {
             Ok(()) => {
-                self.playback.sync_project(&self.project);
+                self.sync_after_project_change();
             }
             Err(e) => {
                 self.set_status(format!("{label} blocked: {e}"));
@@ -517,12 +526,12 @@ impl KadrApp {
             ShortcutAction::DeleteSelected => self.delete_selected(),
             ShortcutAction::Undo => {
                 if self.history.undo(&mut self.project) {
-                    self.playback.sync_project(&self.project);
+                    self.sync_after_project_change();
                 }
             }
             ShortcutAction::Redo => {
                 if let Ok(true) = self.history.redo(&mut self.project) {
-                    self.playback.sync_project(&self.project);
+                    self.sync_after_project_change();
                 }
             }
             ShortcutAction::Save => self.save_current_project(false),
@@ -539,17 +548,21 @@ impl eframe::App for KadrApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
 
-        // Drain async thumbnail / waveform completions
+        // Drain async thumbnail / waveform completions (ignore assets already removed/undone)
         while let Ok((id, thumb)) = self.thumb_rx.try_recv() {
-            let img = ColorImage::from_rgba_unmultiplied(
-                [thumb.width as usize, thumb.height as usize],
-                &thumb.rgba8,
-            );
-            let tex = ctx.load_texture(format!("thumb_{}", id.0), img, TextureOptions::LINEAR);
-            self.thumbnails.insert(id, tex);
+            if self.project.media.assets.contains_key(&id) {
+                let img = ColorImage::from_rgba_unmultiplied(
+                    [thumb.width as usize, thumb.height as usize],
+                    &thumb.rgba8,
+                );
+                let tex = ctx.load_texture(format!("thumb_{}", id.0), img, TextureOptions::LINEAR);
+                self.thumbnails.insert(id, tex);
+            }
         }
         while let Ok((id, peaks)) = self.wave_rx.try_recv() {
-            self.waveforms.entries.insert(id, peaks);
+            if self.project.media.assets.contains_key(&id) {
+                self.waveforms.entries.insert(id, peaks);
+            }
         }
         while let Ok(res) = self.import_rx.try_recv() {
             match res {
@@ -632,7 +645,7 @@ impl eframe::App for KadrApp {
                         .clicked()
                         && self.history.undo(&mut self.project)
                     {
-                        self.playback.sync_project(&self.project);
+                        self.sync_after_project_change();
                     }
                     if ui
                         .add_enabled(self.history.can_redo(), egui::Button::new("Redo"))
@@ -640,7 +653,7 @@ impl eframe::App for KadrApp {
                         .clicked()
                         && let Ok(true) = self.history.redo(&mut self.project)
                     {
-                        self.playback.sync_project(&self.project);
+                        self.sync_after_project_change();
                     }
                     if ui
                         .button("Split")
@@ -839,8 +852,12 @@ impl eframe::App for KadrApp {
             }
         }
 
-        // Export modal
-        export::show(&ctx, &self.project, &mut self.export_dialog);
+        // Export modal (flush playback caches while exporting so RAM does not double)
+        match export::show(&ctx, &self.project, &mut self.export_dialog) {
+            ExportDialogEvent::Started => self.playback.release_caches_for_export(),
+            ExportDialogEvent::Finished => self.playback.sync_project(&self.project),
+            ExportDialogEvent::None => {}
+        }
 
         // Automated headless screenshot capture (for visual verification)
         if let Some(shot) = &mut self.screenshot {

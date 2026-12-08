@@ -201,3 +201,30 @@ fn pts_index_cache_key_is_deterministic() {
     assert_eq!(k1.len(), 16);
     assert_eq!(k1, k2);
 }
+
+#[test]
+fn streaming_waveform_i16_audio_and_direct_thumbnails() {
+    let wav = probe(&fixture("music_44k.wav")).unwrap();
+    let pcm_f32 = decode_audio_full(&wav.path, 0, 48_000).unwrap();
+    let pcm_i16 = kadr_media::decode_audio_full_i16(&wav.path, 0, 48_000).unwrap();
+    assert_eq!(pcm_f32.len(), pcm_i16.len());
+
+    let expected_peaks = kadr_audio::WaveformPeaks::compute(
+        &pcm_f32,
+        kadr_media::waveform_extract::DEFAULT_SAMPLES_PER_PEAK,
+    );
+    let streamed_peaks = kadr_media::load_or_generate_waveform(&wav, 48_000).unwrap();
+    assert_eq!(streamed_peaks.peaks.len(), expected_peaks.peaks.len());
+    for (a, b) in streamed_peaks.peaks.iter().zip(&expected_peaks.peaks) {
+        assert!((a.0 - b.0).abs() < 1e-4 && (a.1 - b.1).abs() < 1e-4);
+    }
+
+    let vid = probe(&fixture("clip_red_30fps.mp4")).unwrap();
+    let vthumb = kadr_media::load_or_generate_thumbnail(&vid).unwrap();
+    assert_eq!(vthumb.width, kadr_media::THUMB_WIDTH);
+    assert_eq!(vthumb.height, kadr_media::THUMB_HEIGHT);
+    assert_eq!(
+        vthumb.rgba8.len(),
+        (kadr_media::THUMB_WIDTH * kadr_media::THUMB_HEIGHT * 4) as usize
+    );
+}

@@ -21,6 +21,7 @@ kadr-export.workspace = true
 kadr-media.workspace = true
 kadr-playback.workspace = true
 kadr-render.workspace = true
+mimalloc.workspace = true
 rayon.workspace = true
 rfd.workspace = true
 tracing.workspace = true

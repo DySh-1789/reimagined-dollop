@@ -8,7 +8,6 @@ use std::path::{Path, PathBuf};
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PtsEntry {
     pub pts: Time,
-    pub dts: i64,
     pub is_keyframe: bool,
 }
 
@@ -21,7 +20,8 @@ pub struct PtsIndex {
 
 impl PtsIndex {
     pub fn build_or_load(path: &Path, stream_index: usize) -> Result<Self, MediaError> {
-        if let Some(cache_path) = cache_file_for(path, &format!("pts_{stream_index}.ron"))
+        let cache_name = format!("pts_v2_{stream_index}.ron");
+        if let Some(cache_path) = cache_file_for(path, &cache_name)
             && let Ok(raw) = std::fs::read_to_string(&cache_path)
             && let Ok(idx) = ron::from_str::<PtsIndex>(&raw)
         {
@@ -29,7 +29,7 @@ impl PtsIndex {
         }
 
         let idx = Self::build(path, stream_index)?;
-        if let Some(cache_path) = cache_file_for(path, &format!("pts_{stream_index}.ron")) {
+        if let Some(cache_path) = cache_file_for(path, &cache_name) {
             if let Some(parent) = cache_path.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
@@ -55,10 +55,8 @@ impl PtsIndex {
             }
             let raw_pts = packet.pts().or_else(|| packet.dts()).unwrap_or(0);
             let pts = ff_ts_to_time(raw_pts, tb);
-            let dts = packet.dts().unwrap_or(raw_pts);
             entries.push(PtsEntry {
                 pts,
-                dts,
                 is_keyframe: packet.is_key(),
             });
         }

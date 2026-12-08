@@ -274,7 +274,7 @@ pub fn export_project_sync(
     }
 
     // Lazily opened clip-keyed decoders (supports same-file transitions without seeking ping-pong).
-    let mut pts_indexes: HashMap<(MediaId, usize), PtsIndex> = HashMap::new();
+    let mut pts_indexes: HashMap<(MediaId, usize), Arc<PtsIndex>> = HashMap::new();
     let mut decoders: HashMap<ClipId, VideoDecoder> = HashMap::new();
 
     let t_start = Instant::now();
@@ -390,12 +390,19 @@ pub fn export_project_sync(
                 std::collections::hash_map::Entry::Vacant(v) => {
                     let key = (clip.source, clip.stream.0);
                     let idx = match pts_indexes.entry(key) {
-                        std::collections::hash_map::Entry::Occupied(e) => e.get().clone(),
-                        std::collections::hash_map::Entry::Vacant(pv) => pv
-                            .insert(PtsIndex::build_or_load(&asset.path, clip.stream.0)?)
-                            .clone(),
+                        std::collections::hash_map::Entry::Occupied(e) => Arc::clone(e.get()),
+                        std::collections::hash_map::Entry::Vacant(pv) => Arc::clone(pv.insert(
+                            Arc::new(PtsIndex::build_or_load(&asset.path, clip.stream.0)?),
+                        )),
                     };
-                    let opened = VideoDecoder::open_with_index(&asset.path, clip.stream.0, idx)?;
+                    // Export only steps forward sequentially: cap GOP buffer to 2 frames.
+                    let opened = VideoDecoder::open_with_limits(
+                        &asset.path,
+                        clip.stream.0,
+                        idx,
+                        2,
+                        32 * 1024 * 1024,
+                    )?;
                     v.insert(opened)
                 }
             };

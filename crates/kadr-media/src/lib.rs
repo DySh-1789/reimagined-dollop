@@ -22,7 +22,9 @@ pub fn init() {
     });
 }
 
-pub use audio_decoder::{decode_audio_full, slice_stereo_range};
+pub use audio_decoder::{
+    decode_audio_full, decode_audio_full_i16, decode_audio_streaming, slice_stereo_range,
+};
 pub use encoder::{ExportCodecConfig, Mp4Encoder, available_h264_encoders};
 pub use frame_cache::{DEFAULT_CACHE_MAX_BYTES, FrameCache};
 pub use image_source::load_image_frame;

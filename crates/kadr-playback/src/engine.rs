@@ -1,8 +1,8 @@
 use kadr_audio::{AudioSink, CpalSink, NullSink, render_timeline_audio_block};
 use kadr_core::{ActiveVideoSource, MediaId, Project, Time, Transform, TransitionKind, VideoFrame};
 use kadr_media::{
-    DEFAULT_CACHE_MAX_BYTES, FrameCache, RepaintCallback, VideoDecoderWorker, decode_audio_full,
-    load_image_frame,
+    DEFAULT_CACHE_MAX_BYTES, FrameCache, RepaintCallback, VideoDecoderWorker,
+    decode_audio_full_i16, load_image_frame,
 };
 use kadr_render::{LayerClipInput, RenderLayer};
 use std::collections::{HashMap, HashSet};
@@ -87,7 +87,8 @@ impl ResolvedFrameSet {
 
 struct AudioSharedState {
     project: Arc<RwLock<Project>>,
-    pcm_cache: Arc<Mutex<HashMap<MediaId, Arc<Vec<f32>>>>>,
+    /// Compact `i16` stereo PCM (half the RAM of `f32`) loaded only for timeline-referenced audio.
+    pcm_cache: Arc<Mutex<HashMap<MediaId, Arc<Vec<i16>>>>>,
     loading_audio: Mutex<HashSet<MediaId>>,
     feed_sample: AtomicU64,
     playing_unity: AtomicBool,
@@ -104,6 +105,7 @@ pub struct PlaybackEngine {
     play_origin_sample: u64,
     play_origin_instant: Option<Instant>,
     last_resolved_hash: u64,
+    caches_released: bool,
 
     project: Arc<RwLock<Project>>,
     frame_cache: Arc<Mutex<FrameCache>>,
@@ -216,6 +218,7 @@ impl PlaybackEngine {
             play_origin_sample: 0,
             play_origin_instant: None,
             last_resolved_hash: 0,
+            caches_released: false,
             project: project_arc,
             frame_cache: Arc::new(Mutex::new(FrameCache::new(DEFAULT_CACHE_MAX_BYTES))),
             image_cache: Arc::new(Mutex::new(HashMap::new())),
@@ -244,7 +247,31 @@ impl PlaybackEngine {
         &self.frame_cache
     }
 
+    pub fn active_worker_count(&self) -> usize {
+        self.workers.len()
+    }
+
+    /// Pauses playback and releases decoded frame/image/audio caches and video decoder workers
+    /// before starting an export, avoiding double RAM usage during rendering.
+    pub fn release_caches_for_export(&mut self) {
+        self.pause();
+        self.workers.clear();
+        self.frame_cache.lock().unwrap().clear();
+        self.image_cache.lock().unwrap().clear();
+        self.audio_shared.pcm_cache.lock().unwrap().clear();
+        self.caches_released = true;
+    }
+
+    fn ensure_active(&mut self) {
+        if self.caches_released {
+            self.caches_released = false;
+            let proj = self.project.read().unwrap().clone();
+            self.sync_workers_with_project(&proj);
+        }
+    }
+
     pub fn sync_project(&mut self, project: &Project) {
+        self.caches_released = false;
         {
             let mut guard = self.project.write().unwrap();
             *guard = project.clone();
@@ -257,46 +284,85 @@ impl PlaybackEngine {
     }
 
     fn sync_workers_with_project(&mut self, proj: &Project) {
-        let active_ids: HashSet<MediaId> = proj.media.assets.keys().copied().collect();
-        self.workers.retain(|id, _| active_ids.contains(id));
+        // Only spawn decoders and load image/audio caches for assets actually placed on the timeline.
+        // Assets sitting unused in the Media Pool consume zero playback RAM or decoder threads.
+        let mut used_video: HashSet<MediaId> = HashSet::new();
+        let mut used_images: HashSet<MediaId> = HashSet::new();
+        let mut used_audio: HashSet<MediaId> = HashSet::new();
+
+        for trk in &proj.timeline.video_tracks {
+            for clip in &trk.clips {
+                if let Some(asset) = proj.media.get(clip.source) {
+                    if asset.is_image {
+                        used_images.insert(asset.id);
+                    } else if asset.video.is_some() {
+                        used_video.insert(asset.id);
+                    }
+                }
+            }
+        }
+        for trk in &proj.timeline.audio_tracks {
+            for clip in &trk.clips {
+                if let Some(asset) = proj.media.get(clip.source)
+                    && asset.audio.is_some()
+                {
+                    used_audio.insert(asset.id);
+                }
+            }
+        }
+
+        self.workers.retain(|id, _| used_video.contains(id));
         self.image_cache
             .lock()
             .unwrap()
-            .retain(|id, _| active_ids.contains(id));
-        self.frame_cache.lock().unwrap().retain_media(&active_ids);
+            .retain(|id, _| used_images.contains(id));
+        self.frame_cache.lock().unwrap().retain_media(&used_video);
         self.audio_shared
             .pcm_cache
             .lock()
             .unwrap()
-            .retain(|id, _| active_ids.contains(id));
+            .retain(|id, _| used_audio.contains(id));
 
-        for asset in proj.media.assets.values() {
-            if asset.is_image {
-                let already = self.image_cache.lock().unwrap().contains_key(&asset.id);
-                if !already {
-                    let mut loading = self.loading_images.lock().unwrap();
-                    if loading.insert(asset.id) {
-                        let image_cache = Arc::clone(&self.image_cache);
-                        let loading_images = Arc::clone(&self.loading_images);
-                        let proj_arc = Arc::clone(&self.project);
-                        let id = asset.id;
-                        let path = asset.path.clone();
-                        let repaint = Arc::clone(&self.repaint);
-                        rayon::spawn(move || {
-                            if let Ok(vf) = load_image_frame(&path) {
-                                let still_present =
-                                    proj_arc.read().unwrap().media.get(id).is_some();
-                                if still_present {
-                                    image_cache.lock().unwrap().insert(id, vf);
-                                    (repaint)();
-                                }
+        for &id in &used_images {
+            let Some(asset) = proj.media.get(id) else {
+                continue;
+            };
+            let already = self.image_cache.lock().unwrap().contains_key(&id);
+            if !already {
+                let mut loading = self.loading_images.lock().unwrap();
+                if loading.insert(id) {
+                    let image_cache = Arc::clone(&self.image_cache);
+                    let loading_images = Arc::clone(&self.loading_images);
+                    let proj_arc = Arc::clone(&self.project);
+                    let path = asset.path.clone();
+                    let repaint = Arc::clone(&self.repaint);
+                    rayon::spawn(move || {
+                        if let Ok(vf) = load_image_frame(&path) {
+                            let still_used = {
+                                let p = proj_arc.read().unwrap();
+                                p.media.get(id).is_some()
+                                    && p.timeline
+                                        .video_tracks
+                                        .iter()
+                                        .any(|t| t.clips.iter().any(|c| c.source == id))
+                            };
+                            if still_used {
+                                image_cache.lock().unwrap().insert(id, vf);
+                                (repaint)();
                             }
-                            loading_images.lock().unwrap().remove(&id);
-                        });
-                    }
+                        }
+                        loading_images.lock().unwrap().remove(&id);
+                    });
                 }
-            } else if let Some(v) = &asset.video
-                && !self.workers.contains_key(&asset.id)
+            }
+        }
+
+        for &id in &used_video {
+            if self.workers.contains_key(&id) {
+                continue;
+            }
+            if let Some(asset) = proj.media.get(id)
+                && let Some(v) = &asset.video
             {
                 let worker = VideoDecoderWorker::spawn(
                     asset.id,
@@ -307,34 +373,45 @@ impl PlaybackEngine {
                 );
                 self.workers.insert(asset.id, worker);
             }
+        }
 
-            if let Some(a) = &asset.audio {
-                let already = self
-                    .audio_shared
-                    .pcm_cache
-                    .lock()
-                    .unwrap()
-                    .contains_key(&asset.id);
-                if !already {
-                    let mut loading = self.audio_shared.loading_audio.lock().unwrap();
-                    if loading.insert(asset.id) {
-                        let shared = Arc::clone(&self.audio_shared);
-                        let id = asset.id;
-                        let path = asset.path.clone();
-                        let sidx = a.stream_index.0;
-                        let repaint = Arc::clone(&self.repaint);
-                        rayon::spawn(move || {
-                            if let Ok(pcm) = decode_audio_full(&path, sidx, shared.sample_rate) {
-                                let still_present =
-                                    shared.project.read().unwrap().media.get(id).is_some();
-                                if still_present {
-                                    shared.pcm_cache.lock().unwrap().insert(id, Arc::new(pcm));
-                                    (repaint)();
-                                }
+        for &id in &used_audio {
+            let Some(asset) = proj.media.get(id) else {
+                continue;
+            };
+            let Some(a) = &asset.audio else {
+                continue;
+            };
+            let already = self
+                .audio_shared
+                .pcm_cache
+                .lock()
+                .unwrap()
+                .contains_key(&id);
+            if !already {
+                let mut loading = self.audio_shared.loading_audio.lock().unwrap();
+                if loading.insert(id) {
+                    let shared = Arc::clone(&self.audio_shared);
+                    let path = asset.path.clone();
+                    let sidx = a.stream_index.0;
+                    let repaint = Arc::clone(&self.repaint);
+                    rayon::spawn(move || {
+                        if let Ok(pcm) = decode_audio_full_i16(&path, sidx, shared.sample_rate) {
+                            let still_used = {
+                                let p = shared.project.read().unwrap();
+                                p.media.get(id).is_some()
+                                    && p.timeline
+                                        .audio_tracks
+                                        .iter()
+                                        .any(|t| t.clips.iter().any(|c| c.source == id))
+                            };
+                            if still_used {
+                                shared.pcm_cache.lock().unwrap().insert(id, Arc::new(pcm));
+                                (repaint)();
                             }
-                            shared.loading_audio.lock().unwrap().remove(&id);
-                        });
-                    }
+                        }
+                        shared.loading_audio.lock().unwrap().remove(&id);
+                    });
                 }
             }
         }
@@ -365,6 +442,7 @@ impl PlaybackEngine {
             self.pause();
             return;
         }
+        self.ensure_active();
         let dur = self.project.read().unwrap().timeline.duration();
         if rate > 0.0 && self.playhead >= dur && dur > Time::ZERO {
             self.playhead = Time::ZERO;
@@ -400,6 +478,7 @@ impl PlaybackEngine {
     }
 
     pub fn seek(&mut self, t: Time) {
+        self.ensure_active();
         let dur = self.project.read().unwrap().timeline.duration();
         let clamped = Time(t.0.clamp(0, dur.0.max(0)));
         self.playhead = clamped;

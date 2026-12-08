@@ -2,7 +2,7 @@ use kadr_core::{MediaId, Time, VideoFrame};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
-pub const DEFAULT_CACHE_MAX_BYTES: usize = 1024 * 1024 * 1024; // 1 GiB
+pub const DEFAULT_CACHE_MAX_BYTES: usize = 256 * 1024 * 1024; // 256 MiB
 
 pub struct FrameCache {
     by_media: HashMap<MediaId, BTreeMap<i64, (Arc<VideoFrame>, u64)>>,
