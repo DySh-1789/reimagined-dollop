@@ -1,15 +1,256 @@
-use kadr_audio::{AudioSink, CpalSink, NullSink, render_timeline_audio_block};
+use kadr_audio::{AudioSink, CpalSink, NullSink, render_timeline_audio_block_streaming};
 use kadr_core::{ActiveVideoSource, MediaId, Project, Time, Transform, TransitionKind, VideoFrame};
 use kadr_media::{
-    DEFAULT_CACHE_MAX_BYTES, FrameCache, RepaintCallback, VideoDecoderWorker,
-    decode_audio_full_i16, load_image_frame,
+    DEFAULT_CACHE_MAX_BYTES, FrameCache, PtsIndex, RepaintCallback, StreamingAudioDecoder,
+    VideoDecoderWorker, load_image_frame_capped,
 };
 use kadr_render::{LayerClipInput, RenderLayer};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+const MAX_ACTIVE_VIDEO_WORKERS: usize = 4;
+const IDLE_WORKER_EVICT_SECS: u64 = 15;
+const MAX_IMAGE_CACHE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_AUDIO_CHUNK_CACHE_BYTES: usize = 48 * 1024 * 1024;
+const AUDIO_CHUNK_SECS: u64 = 2;
+const MAX_AUDIO_DECODERS: usize = 4;
+
+fn video_frame_bytes(vf: &VideoFrame) -> usize {
+    vf.planes.iter().map(|p| p.data.len()).sum()
+}
+
+struct ImageCache {
+    entries: HashMap<MediaId, (Arc<VideoFrame>, usize, u64)>,
+    total_bytes: usize,
+    max_bytes: usize,
+    tick: u64,
+}
+
+impl ImageCache {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            total_bytes: 0,
+            max_bytes,
+            tick: 0,
+        }
+    }
+
+    fn contains_key(&self, id: &MediaId) -> bool {
+        self.entries.contains_key(id)
+    }
+
+    fn get(&mut self, id: &MediaId) -> Option<Arc<VideoFrame>> {
+        self.tick = self.tick.wrapping_add(1);
+        let t = self.tick;
+        let entry = self.entries.get_mut(id)?;
+        entry.2 = t;
+        Some(Arc::clone(&entry.0))
+    }
+
+    fn insert(&mut self, id: MediaId, frame: Arc<VideoFrame>) {
+        let bytes = video_frame_bytes(&frame);
+        if let Some((_, old_bytes, _)) = self.entries.remove(&id) {
+            self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
+        }
+        self.tick = self.tick.wrapping_add(1);
+        self.entries.insert(id, (frame, bytes, self.tick));
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        while self.total_bytes > self.max_bytes && self.entries.len() > 1 {
+            let oldest = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, _, last))| *last)
+                .map(|(k, _)| *k);
+            let Some(k) = oldest else {
+                break;
+            };
+            if let Some((_, b, _)) = self.entries.remove(&k) {
+                self.total_bytes = self.total_bytes.saturating_sub(b);
+            }
+        }
+    }
+
+    fn retain<F>(&mut self, mut keep: F)
+    where
+        F: FnMut(&MediaId) -> bool,
+    {
+        self.entries.retain(|id, (_, b, _)| {
+            let k = keep(id);
+            if !k {
+                self.total_bytes = self.total_bytes.saturating_sub(*b);
+            }
+            k
+        });
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+    }
+
+    fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+}
+
+struct AudioChunkEntry {
+    pcm: Arc<Vec<i16>>,
+    bytes: usize,
+    last_used: u64,
+}
+
+struct AudioChunkCache {
+    entries: HashMap<(MediaId, u64), AudioChunkEntry>,
+    total_bytes: usize,
+    max_bytes: usize,
+    tick: u64,
+}
+
+impl AudioChunkCache {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            total_bytes: 0,
+            max_bytes,
+            tick: 0,
+        }
+    }
+
+    fn contains(&self, key: (MediaId, u64)) -> bool {
+        self.entries.contains_key(&key)
+    }
+
+    fn get(&mut self, key: (MediaId, u64)) -> Option<Arc<Vec<i16>>> {
+        self.tick = self.tick.wrapping_add(1);
+        let t = self.tick;
+        let entry = self.entries.get_mut(&key)?;
+        entry.last_used = t;
+        Some(Arc::clone(&entry.pcm))
+    }
+
+    fn insert(&mut self, key: (MediaId, u64), pcm: Arc<Vec<i16>>) {
+        let bytes = pcm.len() * std::mem::size_of::<i16>();
+        if let Some(old) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+        }
+        self.tick = self.tick.wrapping_add(1);
+        self.entries.insert(
+            key,
+            AudioChunkEntry {
+                pcm,
+                bytes,
+                last_used: self.tick,
+            },
+        );
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        while self.total_bytes > self.max_bytes && self.entries.len() > 1 {
+            let oldest = self
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(k, _)| *k);
+            let Some(k) = oldest else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&k) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+            }
+        }
+    }
+
+    fn retain_media(&mut self, keep: &HashSet<MediaId>) {
+        self.entries.retain(|(id, _), e| {
+            let k = keep.contains(id);
+            if !k {
+                self.total_bytes = self.total_bytes.saturating_sub(e.bytes);
+            }
+            k
+        });
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+    }
+
+    fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+}
+
+struct AudioChunkReq {
+    media_id: MediaId,
+    path: PathBuf,
+    stream_index: usize,
+    chunk_idx: u64,
+}
+
+#[derive(Default)]
+struct AudioDecQueueState {
+    pending: VecDeque<AudioChunkReq>,
+    in_flight: HashSet<(MediaId, u64)>,
+    retain_media: Option<HashSet<MediaId>>,
+    clear_all: bool,
+    quit: bool,
+}
+
+struct AudioDecQueue {
+    state: Mutex<AudioDecQueueState>,
+    cv: Condvar,
+}
+
+impl AudioDecQueue {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(AudioDecQueueState::default()),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn enqueue_many(&self, reqs: Vec<AudioChunkReq>) {
+        if reqs.is_empty() {
+            return;
+        }
+        let mut st = self.state.lock().unwrap();
+        let mut added = false;
+        for req in reqs {
+            if st.in_flight.insert((req.media_id, req.chunk_idx)) {
+                st.pending.push_back(req);
+                added = true;
+            }
+        }
+        if added {
+            self.cv.notify_one();
+        }
+    }
+
+    fn retain_media(&self, keep: HashSet<MediaId>) {
+        let mut st = self.state.lock().unwrap();
+        st.pending.retain(|r| keep.contains(&r.media_id));
+        st.in_flight.retain(|(id, _)| keep.contains(id));
+        st.retain_media = Some(keep);
+        self.cv.notify_one();
+    }
+
+    fn clear_all(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.pending.clear();
+        st.in_flight.clear();
+        st.clear_all = true;
+        self.cv.notify_one();
+    }
+
+    fn quit(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.quit = true;
+        self.cv.notify_all();
+    }
+}
 
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub enum PlaybackState {
@@ -87,13 +328,14 @@ impl ResolvedFrameSet {
 
 struct AudioSharedState {
     project: Arc<RwLock<Project>>,
-    /// Compact `i16` stereo PCM (half the RAM of `f32`) loaded only for timeline-referenced audio.
-    pcm_cache: Arc<Mutex<HashMap<MediaId, Arc<Vec<i16>>>>>,
-    loading_audio: Mutex<HashSet<MediaId>>,
+    /// Bounded 48 MiB LRU of 2-second stereo `i16` chunks decoded lazily on demand.
+    audio_chunks: Arc<Mutex<AudioChunkCache>>,
+    audio_dec_queue: Arc<AudioDecQueue>,
     feed_sample: AtomicU64,
     playing_unity: AtomicBool,
     quit: AtomicBool,
     sample_rate: u32,
+    chunk_frames: usize,
     /// Bumped whenever seek/scrub/shuttle resets audio position.
     reset_generation: AtomicU32,
 }
@@ -105,18 +347,23 @@ pub struct PlaybackEngine {
     play_origin_sample: u64,
     play_origin_instant: Option<Instant>,
     last_resolved_hash: u64,
+    last_idle_check: Instant,
     caches_released: bool,
 
     project: Arc<RwLock<Project>>,
     frame_cache: Arc<Mutex<FrameCache>>,
-    image_cache: Arc<Mutex<HashMap<MediaId, Arc<VideoFrame>>>>,
+    image_cache: Arc<Mutex<ImageCache>>,
     loading_images: Arc<Mutex<HashSet<MediaId>>>,
-    workers: HashMap<MediaId, VideoDecoderWorker>,
+    /// Bounded LRU of active video decoder workers (`MAX_ACTIVE_VIDEO_WORKERS`).
+    workers: HashMap<MediaId, (VideoDecoderWorker, Instant)>,
+    /// Lightweight PTS indexes retained for timeline video assets even after an idle worker is evicted.
+    pts_indexes: HashMap<MediaId, Arc<PtsIndex>>,
     repaint: RepaintCallback,
 
     sink: Box<dyn AudioSink>,
     audio_shared: Arc<AudioSharedState>,
     audio_thread: Option<JoinHandle<()>>,
+    audio_dec_thread: Option<JoinHandle<()>>,
 }
 
 impl PlaybackEngine {
@@ -133,21 +380,123 @@ impl PlaybackEngine {
     }
 
     pub fn new(project: Project, mut sink: Box<dyn AudioSink>, repaint: RepaintCallback) -> Self {
-        let sample_rate = sink.sample_rate();
+        let sample_rate = sink.sample_rate().max(1);
+        let chunk_frames = (sample_rate as usize) * (AUDIO_CHUNK_SECS as usize);
         let producer = sink.take_producer();
         let project_arc = Arc::new(RwLock::new(project));
-        let pcm_cache = Arc::new(Mutex::new(HashMap::new()));
+        let audio_chunks = Arc::new(Mutex::new(AudioChunkCache::new(
+            MAX_AUDIO_CHUNK_CACHE_BYTES,
+        )));
+        let audio_dec_queue = Arc::new(AudioDecQueue::new());
 
         let audio_shared = Arc::new(AudioSharedState {
             project: Arc::clone(&project_arc),
-            pcm_cache: Arc::clone(&pcm_cache),
-            loading_audio: Mutex::new(HashSet::new()),
+            audio_chunks: Arc::clone(&audio_chunks),
+            audio_dec_queue: Arc::clone(&audio_dec_queue),
             feed_sample: AtomicU64::new(0),
             playing_unity: AtomicBool::new(false),
             quit: AtomicBool::new(false),
             sample_rate,
+            chunk_frames,
             reset_generation: AtomicU32::new(0),
         });
+
+        let audio_dec_thread = {
+            let shared = Arc::clone(&audio_shared);
+            let dec_repaint = Arc::clone(&repaint);
+            Some(
+                thread::Builder::new()
+                    .name("kadr-audio-dec".into())
+                    .spawn(move || {
+                        let mut decoders: HashMap<MediaId, (StreamingAudioDecoder, u64)> =
+                            HashMap::new();
+                        let mut dec_tick: u64 = 0;
+
+                        loop {
+                            let req = {
+                                let mut st = shared.audio_dec_queue.state.lock().unwrap();
+                                loop {
+                                    if st.quit {
+                                        return;
+                                    }
+                                    if st.clear_all {
+                                        st.clear_all = false;
+                                        decoders.clear();
+                                    }
+                                    if let Some(keep) = st.retain_media.take() {
+                                        decoders.retain(|id, _| keep.contains(id));
+                                    }
+                                    if let Some(r) = st.pending.pop_front() {
+                                        break r;
+                                    }
+                                    st = shared.audio_dec_queue.cv.wait(st).unwrap();
+                                }
+                            };
+
+                            let key = (req.media_id, req.chunk_idx);
+                            let already_cached = shared.audio_chunks.lock().unwrap().contains(key);
+                            if !already_cached {
+                                let still_used = {
+                                    let p = shared.project.read().unwrap();
+                                    p.media.get(req.media_id).is_some()
+                                        && p.timeline.audio_tracks.iter().any(|t| {
+                                            t.clips.iter().any(|c| c.source == req.media_id)
+                                        })
+                                };
+                                if still_used {
+                                    dec_tick = dec_tick.wrapping_add(1);
+                                    if !decoders.contains_key(&req.media_id) {
+                                        if decoders.len() >= MAX_AUDIO_DECODERS
+                                            && let Some(oldest) = decoders
+                                                .iter()
+                                                .min_by_key(|(_, (_, last))| *last)
+                                                .map(|(k, _)| *k)
+                                        {
+                                            decoders.remove(&oldest);
+                                        }
+                                        if let Ok(d) = StreamingAudioDecoder::open(
+                                            &req.path,
+                                            req.stream_index,
+                                            shared.sample_rate,
+                                        ) {
+                                            decoders.insert(req.media_id, (d, dec_tick));
+                                        }
+                                    }
+                                    if let Some((dec, last)) = decoders.get_mut(&req.media_id) {
+                                        *last = dec_tick;
+                                        let pcm = dec
+                                            .decode_chunk_i16(req.chunk_idx, shared.chunk_frames);
+                                        let still_valid = {
+                                            let p = shared.project.read().unwrap();
+                                            p.media.get(req.media_id).is_some()
+                                                && p.timeline.audio_tracks.iter().any(|t| {
+                                                    t.clips.iter().any(|c| c.source == req.media_id)
+                                                })
+                                        };
+                                        if still_valid {
+                                            shared
+                                                .audio_chunks
+                                                .lock()
+                                                .unwrap()
+                                                .insert(key, Arc::new(pcm));
+                                            (dec_repaint)();
+                                        }
+                                    }
+                                }
+                            }
+
+                            shared
+                                .audio_dec_queue
+                                .state
+                                .lock()
+                                .unwrap()
+                                .in_flight
+                                .remove(&key);
+                        }
+                    })
+                    .expect("spawn audio decoder thread"),
+            )
+        };
 
         let audio_thread = producer.map(|mut prod| {
             let shared = Arc::clone(&audio_shared);
@@ -156,6 +505,11 @@ impl PlaybackEngine {
                 .spawn(move || {
                     const BLOCK_FRAMES: usize = 512;
                     let mut mix_buf = vec![0.0_f32; BLOCK_FRAMES * 2];
+                    let mut clip_scratch: Vec<f32> = Vec::new();
+                    let mut missing_keys: Vec<(MediaId, u64)> = Vec::new();
+                    let mut to_enqueue: Vec<AudioChunkReq> = Vec::new();
+                    let chunk_frames = shared.chunk_frames;
+
                     while !shared.quit.load(Ordering::Acquire) {
                         if !shared.playing_unity.load(Ordering::Acquire) {
                             thread::sleep(Duration::from_millis(8));
@@ -167,17 +521,87 @@ impl PlaybackEngine {
                         }
                         let gen_before = shared.reset_generation.load(Ordering::Acquire);
                         let start_sample = shared.feed_sample.load(Ordering::Acquire);
+                        missing_keys.clear();
+                        to_enqueue.clear();
                         {
                             let proj = shared.project.read().unwrap();
-                            let pcm_map = shared.pcm_cache.lock().unwrap();
-                            render_timeline_audio_block(
-                                &proj.timeline,
-                                shared.sample_rate,
-                                start_sample,
-                                BLOCK_FRAMES,
-                                |id| pcm_map.get(&id).map(|v| v.as_slice()),
-                                &mut mix_buf,
-                            );
+                            {
+                                let mut chunks = shared.audio_chunks.lock().unwrap();
+                                render_timeline_audio_block_streaming(
+                                    &proj.timeline,
+                                    shared.sample_rate,
+                                    start_sample,
+                                    BLOCK_FRAMES,
+                                    &mut clip_scratch,
+                                    |_clip_id, media_id, s_min, win_frames, dst| {
+                                        let first_c = s_min / chunk_frames as u64;
+                                        let last_c =
+                                            (s_min + win_frames as u64 - 1) / chunk_frames as u64;
+                                        let mut any_hit = false;
+                                        for c_idx in first_c..=last_c {
+                                            if let Some(pcm) = chunks.get((media_id, c_idx)) {
+                                                any_hit = true;
+                                                let c_start = c_idx * chunk_frames as u64;
+                                                let c_end = c_start + (pcm.len() / 2) as u64;
+                                                let copy_lo = s_min.max(c_start);
+                                                let copy_hi =
+                                                    (s_min + win_frames as u64).min(c_end);
+                                                if copy_hi > copy_lo {
+                                                    let src_f = (copy_lo - c_start) as usize;
+                                                    let dst_f = (copy_lo - s_min) as usize;
+                                                    let count = (copy_hi - copy_lo) as usize;
+                                                    for k in 0..count {
+                                                        dst[(dst_f + k) * 2] = pcm[(src_f + k) * 2]
+                                                            as f32
+                                                            * (1.0 / 32768.0);
+                                                        dst[(dst_f + k) * 2 + 1] =
+                                                            pcm[(src_f + k) * 2 + 1] as f32
+                                                                * (1.0 / 32768.0);
+                                                    }
+                                                }
+                                            } else {
+                                                missing_keys.push((media_id, c_idx));
+                                            }
+                                        }
+                                        let max_chunk = proj
+                                            .media
+                                            .get(media_id)
+                                            .map(|a| {
+                                                ((a.duration.as_secs_f64()
+                                                    * shared.sample_rate as f64)
+                                                    .ceil()
+                                                    as u64)
+                                                    / chunk_frames as u64
+                                            })
+                                            .unwrap_or(last_c);
+                                        for ahead in 1..=2_u64 {
+                                            let nc = last_c + ahead;
+                                            if nc <= max_chunk && !chunks.contains((media_id, nc)) {
+                                                missing_keys.push((media_id, nc));
+                                            }
+                                        }
+                                        any_hit
+                                    },
+                                    &mut mix_buf,
+                                );
+                            }
+                            for &(media_id, chunk_idx) in &missing_keys {
+                                if let Some(asset) = proj.media.get(media_id)
+                                    && let Some(a) = &asset.audio
+                                {
+                                    to_enqueue.push(AudioChunkReq {
+                                        media_id,
+                                        path: asset.path.clone(),
+                                        stream_index: a.stream_index.0,
+                                        chunk_idx,
+                                    });
+                                }
+                            }
+                        }
+                        if !to_enqueue.is_empty() {
+                            shared
+                                .audio_dec_queue
+                                .enqueue_many(std::mem::take(&mut to_enqueue));
                         }
                         // Discard block if seek/shuttle bumped reset_generation while mixing.
                         if shared.reset_generation.load(Ordering::Acquire) != gen_before
@@ -218,16 +642,19 @@ impl PlaybackEngine {
             play_origin_sample: 0,
             play_origin_instant: None,
             last_resolved_hash: 0,
+            last_idle_check: Instant::now(),
             caches_released: false,
             project: project_arc,
             frame_cache: Arc::new(Mutex::new(FrameCache::new(DEFAULT_CACHE_MAX_BYTES))),
-            image_cache: Arc::new(Mutex::new(HashMap::new())),
+            image_cache: Arc::new(Mutex::new(ImageCache::new(MAX_IMAGE_CACHE_BYTES))),
             loading_images: Arc::new(Mutex::new(HashSet::new())),
             workers: HashMap::new(),
+            pts_indexes: HashMap::new(),
             repaint,
             sink,
             audio_shared,
             audio_thread,
+            audio_dec_thread,
         };
         let initial_proj = engine.project.read().unwrap().clone();
         engine.sync_workers_with_project(&initial_proj);
@@ -251,14 +678,24 @@ impl PlaybackEngine {
         self.workers.len()
     }
 
-    /// Pauses playback and releases decoded frame/image/audio caches and video decoder workers
+    pub fn image_cache_bytes(&self) -> usize {
+        self.image_cache.lock().unwrap().total_bytes()
+    }
+
+    pub fn audio_cache_bytes(&self) -> usize {
+        self.audio_shared.audio_chunks.lock().unwrap().total_bytes()
+    }
+
+    /// Pauses playback and releases decoded frame/image/audio caches and decoder workers
     /// before starting an export, avoiding double RAM usage during rendering.
     pub fn release_caches_for_export(&mut self) {
         self.pause();
         self.workers.clear();
+        self.pts_indexes.clear();
         self.frame_cache.lock().unwrap().clear();
         self.image_cache.lock().unwrap().clear();
-        self.audio_shared.pcm_cache.lock().unwrap().clear();
+        self.audio_shared.audio_chunks.lock().unwrap().clear();
+        self.audio_shared.audio_dec_queue.clear_all();
         self.caches_released = true;
     }
 
@@ -284,8 +721,9 @@ impl PlaybackEngine {
     }
 
     fn sync_workers_with_project(&mut self, proj: &Project) {
-        // Only spawn decoders and load image/audio caches for assets actually placed on the timeline.
-        // Assets sitting unused in the Media Pool consume zero playback RAM or decoder threads.
+        // Prune caches and workers for assets no longer placed on the timeline.
+        // Actual video workers, downscaled images, and audio chunks are opened lazily near
+        // the playhead inside `schedule_decodes`, bounding RAM & thread count for large timelines.
         let mut used_video: HashSet<MediaId> = HashSet::new();
         let mut used_images: HashSet<MediaId> = HashSet::new();
         let mut used_audio: HashSet<MediaId> = HashSet::new();
@@ -312,108 +750,207 @@ impl PlaybackEngine {
         }
 
         self.workers.retain(|id, _| used_video.contains(id));
+        self.pts_indexes.retain(|id, _| used_video.contains(id));
         self.image_cache
             .lock()
             .unwrap()
-            .retain(|id, _| used_images.contains(id));
+            .retain(|id| used_images.contains(id));
         self.frame_cache.lock().unwrap().retain_media(&used_video);
         self.audio_shared
-            .pcm_cache
+            .audio_chunks
             .lock()
             .unwrap()
-            .retain(|id, _| used_audio.contains(id));
+            .retain_media(&used_audio);
+        self.audio_shared.audio_dec_queue.retain_media(used_audio);
+    }
 
-        for &id in &used_images {
-            let Some(asset) = proj.media.get(id) else {
-                continue;
-            };
-            let already = self.image_cache.lock().unwrap().contains_key(&id);
-            if !already {
-                let mut loading = self.loading_images.lock().unwrap();
-                if loading.insert(id) {
-                    let image_cache = Arc::clone(&self.image_cache);
-                    let loading_images = Arc::clone(&self.loading_images);
-                    let proj_arc = Arc::clone(&self.project);
-                    let path = asset.path.clone();
-                    let repaint = Arc::clone(&self.repaint);
-                    rayon::spawn(move || {
-                        if let Ok(vf) = load_image_frame(&path) {
-                            let still_used = {
-                                let p = proj_arc.read().unwrap();
-                                p.media.get(id).is_some()
-                                    && p.timeline
-                                        .video_tracks
-                                        .iter()
-                                        .any(|t| t.clips.iter().any(|c| c.source == id))
-                            };
-                            if still_used {
-                                image_cache.lock().unwrap().insert(id, vf);
-                                (repaint)();
-                            }
-                        }
-                        loading_images.lock().unwrap().remove(&id);
-                    });
-                }
+    fn ensure_video_worker(
+        &mut self,
+        proj: &Project,
+        media_id: MediaId,
+        protected: &HashSet<MediaId>,
+    ) -> bool {
+        let now = Instant::now();
+        if let Some((worker, last_used)) = self.workers.get_mut(&media_id) {
+            *last_used = now;
+            if let Some(idx) = worker.pts_index() {
+                self.pts_indexes.entry(media_id).or_insert(idx);
             }
+            return true;
         }
+        let Some(asset) = proj.media.get(media_id) else {
+            return false;
+        };
+        let Some(v) = &asset.video else {
+            return false;
+        };
 
-        for &id in &used_video {
-            if self.workers.contains_key(&id) {
-                continue;
-            }
-            if let Some(asset) = proj.media.get(id)
-                && let Some(v) = &asset.video
+        // Enforce LRU worker pool cap by evicting the least recently used non-active worker.
+        while self.workers.len() >= MAX_ACTIVE_VIDEO_WORKERS {
+            let victim = self
+                .workers
+                .iter()
+                .filter(|(id, _)| !protected.contains(id))
+                .min_by_key(|(_, (_, last))| *last)
+                .map(|(id, _)| *id);
+            let Some(victim_id) = victim else {
+                break;
+            };
+            if let Some((w, _)) = self.workers.remove(&victim_id)
+                && let Some(idx) = w.pts_index()
             {
-                let worker = VideoDecoderWorker::spawn(
-                    asset.id,
-                    asset.path.clone(),
-                    v.stream_index.0,
-                    Arc::clone(&self.frame_cache),
-                    Arc::clone(&self.repaint),
-                );
-                self.workers.insert(asset.id, worker);
+                self.pts_indexes.insert(victim_id, idx);
             }
         }
 
-        for &id in &used_audio {
-            let Some(asset) = proj.media.get(id) else {
-                continue;
-            };
-            let Some(a) = &asset.audio else {
-                continue;
-            };
-            let already = self
-                .audio_shared
-                .pcm_cache
-                .lock()
-                .unwrap()
-                .contains_key(&id);
-            if !already {
-                let mut loading = self.audio_shared.loading_audio.lock().unwrap();
-                if loading.insert(id) {
-                    let shared = Arc::clone(&self.audio_shared);
-                    let path = asset.path.clone();
-                    let sidx = a.stream_index.0;
-                    let repaint = Arc::clone(&self.repaint);
-                    rayon::spawn(move || {
-                        if let Ok(pcm) = decode_audio_full_i16(&path, sidx, shared.sample_rate) {
-                            let still_used = {
-                                let p = shared.project.read().unwrap();
-                                p.media.get(id).is_some()
-                                    && p.timeline
-                                        .audio_tracks
-                                        .iter()
-                                        .any(|t| t.clips.iter().any(|c| c.source == id))
-                            };
-                            if still_used {
-                                shared.pcm_cache.lock().unwrap().insert(id, Arc::new(pcm));
-                                (repaint)();
-                            }
-                        }
-                        shared.loading_audio.lock().unwrap().remove(&id);
-                    });
+        let worker = VideoDecoderWorker::spawn(
+            asset.id,
+            asset.path.clone(),
+            v.stream_index.0,
+            Arc::clone(&self.frame_cache),
+            Arc::clone(&self.repaint),
+        );
+        self.workers.insert(media_id, (worker, now));
+        true
+    }
+
+    fn evict_idle_workers(&mut self) {
+        if self.last_idle_check.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+        self.last_idle_check = Instant::now();
+        if self.workers.is_empty() {
+            return;
+        }
+        let active: HashSet<MediaId> = {
+            let proj = self.project.read().unwrap();
+            let mut set = HashSet::new();
+            for layer in proj.timeline.active_video_layers_at(self.playhead) {
+                match layer.source {
+                    ActiveVideoSource::Single { clip, .. } => {
+                        set.insert(clip.source);
+                    }
+                    ActiveVideoSource::Transition {
+                        left_clip,
+                        right_clip,
+                        ..
+                    } => {
+                        set.insert(left_clip.source);
+                        set.insert(right_clip.source);
+                    }
                 }
             }
+            set
+        };
+
+        let idle_limit = Duration::from_secs(IDLE_WORKER_EVICT_SECS);
+        let to_evict: Vec<MediaId> = self
+            .workers
+            .iter()
+            .filter(|(id, (_, last))| !active.contains(id) && last.elapsed() >= idle_limit)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in to_evict {
+            if let Some((w, _)) = self.workers.remove(&id)
+                && let Some(idx) = w.pts_index()
+            {
+                self.pts_indexes.insert(id, idx);
+            }
+        }
+    }
+
+    fn request_lazy_image(&self, proj: &Project, media_id: MediaId) {
+        let Some(asset) = proj.media.get(media_id) else {
+            return;
+        };
+        if !asset.is_image || self.image_cache.lock().unwrap().contains_key(&media_id) {
+            return;
+        }
+        let mut loading = self.loading_images.lock().unwrap();
+        if !loading.insert(media_id) {
+            return;
+        }
+        let image_cache = Arc::clone(&self.image_cache);
+        let loading_images = Arc::clone(&self.loading_images);
+        let proj_arc = Arc::clone(&self.project);
+        let path = asset.path.clone();
+        let max_w = proj.settings.width.max(64);
+        let max_h = proj.settings.height.max(64);
+        let repaint = Arc::clone(&self.repaint);
+        rayon::spawn(move || {
+            if let Ok(vf) = load_image_frame_capped(&path, max_w, max_h) {
+                let still_used = {
+                    let p = proj_arc.read().unwrap();
+                    p.media.get(media_id).is_some()
+                        && p.timeline
+                            .video_tracks
+                            .iter()
+                            .any(|t| t.clips.iter().any(|c| c.source == media_id))
+                };
+                if still_used {
+                    image_cache.lock().unwrap().insert(media_id, vf);
+                    (repaint)();
+                }
+            }
+            loading_images.lock().unwrap().remove(&media_id);
+        });
+    }
+
+    fn prefetch_audio_around(&self, proj: &Project, t: Time) {
+        let sr = self.audio_shared.sample_rate as f64;
+        let chunk_frames = self.audio_shared.chunk_frames as u64;
+        let win_end = t + Time::from_secs_f64(AUDIO_CHUNK_SECS as f64 * 2.0);
+        let mut reqs = Vec::new();
+        let chunks = self.audio_shared.audio_chunks.lock().unwrap();
+
+        for trk in proj.timeline.audible_audio_tracks() {
+            for (idx, clip) in trk.clips.iter().enumerate() {
+                let left_tr = if idx > 0 {
+                    let prev = &trk.clips[idx - 1];
+                    trk.transitions
+                        .iter()
+                        .find(|tr| tr.left == prev.id && tr.right == clip.id)
+                        .map(|tr| tr.span_at_junction(prev.timeline_end()))
+                } else {
+                    None
+                };
+                let right_tr = trk.clips.get(idx + 1).and_then(|next| {
+                    trk.transitions
+                        .iter()
+                        .find(|tr| tr.left == clip.id && tr.right == next.id)
+                        .map(|tr| tr.span_at_junction(clip.timeline_end()))
+                });
+                let eff_start = left_tr.map(|(s, _)| s).unwrap_or(clip.timeline_start);
+                let eff_end = right_tr.map(|(_, e)| e).unwrap_or(clip.timeline_end());
+                if eff_end <= t || eff_start >= win_end {
+                    continue;
+                }
+                let Some(asset) = proj.media.get(clip.source) else {
+                    continue;
+                };
+                let Some(a) = &asset.audio else {
+                    continue;
+                };
+                let probe_t = t.max(eff_start);
+                let src_t = clip.timeline_to_source(probe_t).max(Time::ZERO);
+                let src_frame = (src_t.as_secs_f64() * sr).floor().max(0.0) as u64;
+                let base_chunk = src_frame / chunk_frames;
+                let max_chunk = ((asset.duration.as_secs_f64() * sr).ceil() as u64) / chunk_frames;
+                for c_idx in base_chunk..=(base_chunk + 1).min(max_chunk) {
+                    if !chunks.contains((asset.id, c_idx)) {
+                        reqs.push(AudioChunkReq {
+                            media_id: asset.id,
+                            path: asset.path.clone(),
+                            stream_index: a.stream_index.0,
+                            chunk_idx: c_idx,
+                        });
+                    }
+                }
+            }
+        }
+        drop(chunks);
+        if !reqs.is_empty() {
+            self.audio_shared.audio_dec_queue.enqueue_many(reqs);
         }
     }
 
@@ -528,6 +1065,7 @@ impl PlaybackEngine {
     /// Advances the playback clock and returns `true` if the visual frame or playhead changed.
     pub fn tick(&mut self) -> bool {
         self.sink.advance();
+        self.evict_idle_workers();
         let mut changed = false;
 
         if let PlaybackState::Playing { rate } = self.state {
@@ -569,8 +1107,8 @@ impl PlaybackEngine {
         changed
     }
 
-    fn schedule_decodes(&self, t: Time, prefetch: bool) {
-        let proj = self.project.read().unwrap();
+    fn schedule_decodes(&mut self, t: Time, prefetch: bool) {
+        let proj = self.project.read().unwrap().clone();
         let fps = proj.settings.fps;
         let step = Time::frame_duration(fps);
         let rate = match self.state {
@@ -615,21 +1153,34 @@ impl PlaybackEngine {
             }
         }
 
+        let protected_video: HashSet<MediaId> = urgent_by_media.keys().copied().collect();
+
         for (media_id, times) in urgent_by_media {
-            if let Some(worker) = self.workers.get(&media_id) {
+            let Some(asset) = proj.media.get(media_id) else {
+                continue;
+            };
+            if asset.is_image {
+                self.request_lazy_image(&proj, media_id);
+                continue;
+            }
+            if self.ensure_video_worker(&proj, media_id, &protected_video)
+                && let Some((worker, _)) = self.workers.get(&media_id)
+            {
                 worker.request_frames(&times);
                 if let Some(pref) = prefetch_by_media.get(&media_id) {
                     worker.request_prefetch(pref);
                 }
             }
         }
+
+        self.prefetch_audio_around(&proj, t);
     }
 
     /// Snapshots `Arc<VideoFrame>`s for the current playhead without holding locks during GPU passes.
     pub fn snapshot_layers(&self) -> ResolvedFrameSet {
         let proj = self.project.read().unwrap();
         let mut fc = self.frame_cache.lock().unwrap();
-        let img_cache = self.image_cache.lock().unwrap();
+        let mut img_cache = self.image_cache.lock().unwrap();
         let mut layers = Vec::new();
         let mut hash: u64 = self.playhead.0 as u64;
 
@@ -637,12 +1188,13 @@ impl PlaybackEngine {
             let asset = proj.media.get(clip.source)?;
             let base_rot = asset.video.as_ref().map(|v| v.rotation_deg).unwrap_or(0);
             let frame = if asset.is_image {
-                img_cache.get(&clip.source).cloned()?
+                img_cache.get(&clip.source)?
             } else {
                 let target_pts = self
                     .workers
                     .get(&clip.source)
-                    .and_then(|w| w.pts_index())
+                    .and_then(|(w, _)| w.pts_index())
+                    .or_else(|| self.pts_indexes.get(&clip.source).cloned())
                     .and_then(|idx| idx.frame_at(src_t).map(|e| e.pts))
                     .unwrap_or(src_t);
                 fc.get_at(clip.source, target_pts)
@@ -721,8 +1273,12 @@ impl PlaybackEngine {
 impl Drop for PlaybackEngine {
     fn drop(&mut self) {
         self.audio_shared.quit.store(true, Ordering::Release);
+        self.audio_shared.audio_dec_queue.quit();
         self.sink.set_playing(false);
         if let Some(h) = self.audio_thread.take() {
+            let _ = h.join();
+        }
+        if let Some(h) = self.audio_dec_thread.take() {
             let _ = h.join();
         }
     }

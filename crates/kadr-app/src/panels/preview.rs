@@ -2,12 +2,32 @@ use egui::{Color32, Vec2};
 use kadr_core::Project;
 use kadr_playback::{PlaybackEngine, PlaybackState};
 
+/// Computes an aspect-preserving preview render target size bounded by both the physical
+/// preview pane size and the project sequence resolution, quantized to 64px width buckets
+/// so resizing panes does not thrash GPU target allocations.
+pub fn compute_preview_target_dims(seq_w: u32, seq_h: u32, phys_w: u32, phys_h: u32) -> (u32, u32) {
+    let sw = seq_w.max(2);
+    let sh = seq_h.max(2);
+    let req_w = phys_w.clamp(64, sw);
+    let req_h = phys_h.clamp(64, sh);
+    let scale = (req_w as f32 / sw as f32)
+        .min(req_h as f32 / sh as f32)
+        .min(1.0);
+    if scale >= 0.92 {
+        return (sw, sh);
+    }
+    let raw_w = ((sw as f32 * scale).ceil() as u32).max(64);
+    let q_w = raw_w.div_ceil(64).saturating_mul(64).min(sw);
+    let q_h = (((q_w as f64) * (sh as f64) / (sw as f64)).round() as u32).clamp(64, sh);
+    ((q_w & !1).max(2), (q_h & !1).max(2))
+}
+
 pub fn show(
     ui: &mut egui::Ui,
     project: &Project,
     playback: &mut PlaybackEngine,
     preview_tex_id: egui::TextureId,
-) {
+) -> (u32, u32) {
     let fps = project.settings.fps;
     let total_dur = project.timeline.duration();
     let seq_w = project.settings.width.max(1) as f32;
@@ -23,6 +43,14 @@ pub fn show(
     if draw_size.y > video_avail.y {
         draw_size = Vec2::new(video_avail.y * aspect, video_avail.y);
     }
+
+    let ppp = ui.ctx().pixels_per_point().max(1.0);
+    let target_dims = compute_preview_target_dims(
+        project.settings.width,
+        project.settings.height,
+        (draw_size.x * ppp).ceil() as u32,
+        (draw_size.y * ppp).ceil() as u32,
+    );
 
     egui::Frame::NONE
         .fill(Color32::from_rgb(10, 11, 14))
@@ -88,4 +116,6 @@ pub fn show(
             ));
         });
     });
+
+    target_dims
 }

@@ -23,11 +23,12 @@ pub fn init() {
 }
 
 pub use audio_decoder::{
-    decode_audio_full, decode_audio_full_i16, decode_audio_streaming, slice_stereo_range,
+    StreamingAudioDecoder, decode_audio_full, decode_audio_full_i16, decode_audio_streaming,
+    slice_stereo_range,
 };
 pub use encoder::{ExportCodecConfig, Mp4Encoder, available_h264_encoders};
 pub use frame_cache::{DEFAULT_CACHE_MAX_BYTES, FrameCache};
-pub use image_source::load_image_frame;
+pub use image_source::{load_image_frame, load_image_frame_capped};
 pub use probe::{MediaError, is_image_extension, probe};
 pub use pts_index::{PtsEntry, PtsIndex};
 pub use thumbnails::{THUMB_HEIGHT, THUMB_WIDTH, Thumbnail, load_or_generate_thumbnail};

@@ -4,6 +4,7 @@ pub mod waveform;
 
 pub use mixer::{
     MixInput, PcmSample, db_to_linear, mix_stereo_block, pan_gains, render_timeline_audio_block,
+    render_timeline_audio_block_streaming,
 };
 pub use sink::{AudioError, AudioSink, CpalSink, NullSink};
 pub use waveform::{WaveformCache, WaveformPeaks};

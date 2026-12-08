@@ -12,12 +12,22 @@ pub struct UploadedFrame {
     pub p2: wgpu::TextureView,
 }
 
+const MAX_UPLOAD_POOL_BYTES: usize = 64 * 1024 * 1024;
+const STALE_BUCKET_FRAMES: u64 = 4;
+
+struct PoolBucket {
+    textures: Vec<(wgpu::Texture, wgpu::TextureView)>,
+    cursor: usize,
+    bytes_per_tex: usize,
+    last_used_frame: u64,
+}
+
 pub struct FrameUploader {
     dummy_view: wgpu::TextureView,
     _dummy_tex: wgpu::Texture,
-    pool: HashMap<(u32, u32, wgpu::TextureFormat), Vec<(wgpu::Texture, wgpu::TextureView)>>,
-    cursors: HashMap<(u32, u32, wgpu::TextureFormat), usize>,
-    total_pooled: usize,
+    pool: HashMap<(u32, u32, wgpu::TextureFormat), PoolBucket>,
+    pooled_bytes: usize,
+    frame_seq: u64,
 }
 
 impl FrameUploader {
@@ -60,19 +70,35 @@ impl FrameUploader {
             dummy_view,
             _dummy_tex: dummy_tex,
             pool: HashMap::new(),
-            cursors: HashMap::new(),
-            total_pooled: 0,
+            pooled_bytes: 0,
+            frame_seq: 0,
         }
     }
 
+    pub fn pooled_bytes(&self) -> usize {
+        self.pooled_bytes
+    }
+
     pub fn begin_frame(&mut self) {
-        for cursor in self.cursors.values_mut() {
-            *cursor = 0;
-        }
-        if self.total_pooled > 64 {
+        self.frame_seq = self.frame_seq.wrapping_add(1);
+        let cur = self.frame_seq;
+        // Evict resolutions/formats not used in the last few frames so stale 4K/photo textures
+        // release GPU/iGPU memory promptly.
+        self.pool.retain(|_, b| {
+            let keep = cur.saturating_sub(b.last_used_frame) <= STALE_BUCKET_FRAMES;
+            if !keep {
+                self.pooled_bytes = self
+                    .pooled_bytes
+                    .saturating_sub(b.textures.len() * b.bytes_per_tex);
+            }
+            keep
+        });
+        if self.pooled_bytes > MAX_UPLOAD_POOL_BYTES {
             self.pool.clear();
-            self.cursors.clear();
-            self.total_pooled = 0;
+            self.pooled_bytes = 0;
+        }
+        for bucket in self.pool.values_mut() {
+            bucket.cursor = 0;
         }
     }
 
@@ -205,9 +231,18 @@ impl FrameUploader {
         bpp: u32,
     ) -> wgpu::TextureView {
         let key = (width, height, format);
-        let cursor = self.cursors.entry(key).or_insert(0);
-        let list = self.pool.entry(key).or_default();
-        if *cursor == list.len() {
+        let bytes_per_tex = (width as usize)
+            .saturating_mul(height as usize)
+            .saturating_mul(bpp as usize);
+        let cur_frame = self.frame_seq;
+        let bucket = self.pool.entry(key).or_insert_with(|| PoolBucket {
+            textures: Vec::new(),
+            cursor: 0,
+            bytes_per_tex,
+            last_used_frame: cur_frame,
+        });
+        bucket.last_used_frame = cur_frame;
+        if bucket.cursor == bucket.textures.len() {
             let tex = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
                 size: wgpu::Extent3d {
@@ -223,11 +258,11 @@ impl FrameUploader {
                 view_formats: &[],
             });
             let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-            list.push((tex, view));
-            self.total_pooled += 1;
+            bucket.textures.push((tex, view));
+            self.pooled_bytes = self.pooled_bytes.saturating_add(bytes_per_tex);
         }
-        let (tex, view) = &list[*cursor];
-        *cursor += 1;
+        let (tex, view) = &bucket.textures[bucket.cursor];
+        bucket.cursor += 1;
 
         let min_row = width * bpp;
         let bpr = stride.max(min_row);

@@ -2,15 +2,6 @@ use bytemuck::{Pod, Zeroable};
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
-pub struct YuvUniform {
-    pub format_kind: u32, // 0 = Yuv420p, 1 = Nv12, 2 = Rgba8
-    pub color_space: u32, // 0 = Bt601, 1 = Bt709
-    pub color_range: u32, // 0 = Limited, 1 = Full
-    pub _pad: u32,
-}
-
-#[repr(C)]
-#[derive(Copy, Clone, Debug, Pod, Zeroable)]
 pub struct LayerUniform {
     pub canvas_size: [f32; 2],
     pub source_size: [f32; 2],
@@ -22,8 +13,12 @@ pub struct LayerUniform {
     pub contrast: f32,
     pub saturation: f32,
     pub base_rotation_rad: f32,
-    pub _pad1: f32,
-    pub _pad2: f32,
+    pub format_kind: u32, // 0 = Yuv420p, 1 = Nv12, 2 = Rgba8
+    pub color_space: u32, // 0 = Bt601, 1 = Bt709
+    pub color_range: u32, // 0 = Limited, 1 = Full
+    pub _pad0: u32,
+    pub _pad1: u32,
+    pub _pad2: u32,
 }
 
 #[repr(C)]

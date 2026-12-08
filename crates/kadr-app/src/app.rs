@@ -41,6 +41,7 @@ pub struct KadrApp {
     render_state: egui_wgpu::RenderState,
     preview_tex_id: egui::TextureId,
     preview_dims: (u32, u32),
+    preview_target_dims: (u32, u32),
 
     thumbnails: HashMap<MediaId, TextureHandle>,
     thumb_tx: Sender<(MediaId, Thumbnail)>,
@@ -91,15 +92,21 @@ impl KadrApp {
         }
 
         let gpu = GpuContext::from_shared(render_state.device.clone(), render_state.queue.clone());
-        let mut compositor = Compositor::new(gpu, project.settings.width, project.settings.height);
-        compositor.render_to_preview(project.settings.width, project.settings.height, &[]);
+        let init_dims = panels::preview::compute_preview_target_dims(
+            project.settings.width,
+            project.settings.height,
+            960,
+            540,
+        );
+        let mut compositor = Compositor::new(gpu, init_dims.0, init_dims.1);
+        compositor.render_to_preview(init_dims.0, init_dims.1, &[]);
 
         let preview_tex_id = render_state.renderer.write().register_native_texture(
             &render_state.device,
             compositor.preview_view(),
             wgpu::FilterMode::Linear,
         );
-        let preview_dims = (project.settings.width, project.settings.height);
+        let preview_dims = init_dims;
 
         let ctx_clone = cc.egui_ctx.clone();
         let repaint = Arc::new(move || ctx_clone.request_repaint());
@@ -135,6 +142,7 @@ impl KadrApp {
             render_state,
             preview_tex_id,
             preview_dims,
+            preview_target_dims: init_dims,
             thumbnails: HashMap::new(),
             thumb_tx,
             thumb_rx,
@@ -478,8 +486,14 @@ impl KadrApp {
     }
 
     fn ensure_preview_updated(&mut self) {
-        let w = self.project.settings.width.max(1);
-        let h = self.project.settings.height.max(1);
+        let w = self
+            .preview_target_dims
+            .0
+            .clamp(2, self.project.settings.width.max(2));
+        let h = self
+            .preview_target_dims
+            .1
+            .clamp(2, self.project.settings.height.max(2));
         let snap = self.playback.snapshot_layers();
         let rev = self.history.revision();
 
@@ -790,13 +804,23 @@ impl eframe::App for KadrApp {
             });
 
         // Center GPU Preview
+        let mut desired_preview_dims = self.preview_target_dims;
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::central_panel(&ctx.global_style()).fill(Color32::from_rgb(14, 15, 19)),
             )
             .show(ui, |ui| {
-                panels::preview::show(ui, &self.project, &mut self.playback, self.preview_tex_id);
+                desired_preview_dims = panels::preview::show(
+                    ui,
+                    &self.project,
+                    &mut self.playback,
+                    self.preview_tex_id,
+                );
             });
+        if desired_preview_dims != self.preview_target_dims {
+            self.preview_target_dims = desired_preview_dims;
+            ctx.request_repaint();
+        }
 
         // Highlight the top resize handle of timeline_panel so it stands out cleanly on hover/drag
         {

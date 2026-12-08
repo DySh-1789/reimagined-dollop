@@ -1,14 +1,14 @@
 use crossbeam_channel::{Receiver, Sender, unbounded};
-use kadr_audio::render_timeline_audio_block;
+use kadr_audio::render_timeline_audio_block_streaming;
 use kadr_core::{ActiveVideoSource, ClipId, MediaId, Project, Rational, Time, VideoFrame};
 use kadr_media::{
-    ExportCodecConfig, MediaError, Mp4Encoder, PtsIndex, VideoDecoder, decode_audio_full,
-    load_image_frame,
+    ExportCodecConfig, MediaError, Mp4Encoder, PtsIndex, StreamingAudioDecoder, VideoDecoder,
+    load_image_frame_capped,
 };
 use kadr_render::{
     Compositor, GpuContext, LayerClipInput, RenderError, RenderLayer, Yuv420pPlanes, YuvReadback,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -224,10 +224,12 @@ pub fn export_project_sync(
         encoder.encoder_name()
     );
 
-    // Inspect only assets/clips actually referenced by visible video & audible audio tracks.
-    let mut used_images: HashSet<MediaId> = HashSet::new();
-    let mut used_audio: HashSet<MediaId> = HashSet::new();
+    // Compute effective end times for visible video clips, images, and audible audio clips so
+    // decoders & decoded images are opened lazily and dropped as soon as their last clip finishes.
     let mut clip_eff_end: HashMap<ClipId, Time> = HashMap::new();
+    let mut image_last_end: HashMap<MediaId, Time> = HashMap::new();
+    let mut image_max_scale: HashMap<MediaId, f32> = HashMap::new();
+    let mut audio_clip_eff_end: HashMap<ClipId, Time> = HashMap::new();
 
     for trk in project.timeline.visible_video_tracks() {
         for clip in &trk.clips {
@@ -242,51 +244,57 @@ pub fn export_project_sync(
             if let Some(asset) = project.media.get(clip.source)
                 && asset.is_image
             {
-                used_images.insert(asset.id);
+                image_last_end
+                    .entry(asset.id)
+                    .and_modify(|e| *e = (*e).max(eff_end))
+                    .or_insert(eff_end);
+                let s = clip
+                    .transform
+                    .scale_x
+                    .abs()
+                    .max(clip.transform.scale_y.abs())
+                    .clamp(1.0, 4.0);
+                image_max_scale
+                    .entry(asset.id)
+                    .and_modify(|m| *m = m.max(s))
+                    .or_insert(s);
             }
         }
     }
     for trk in project.timeline.audible_audio_tracks() {
         for clip in &trk.clips {
-            if let Some(asset) = project.media.get(clip.source)
-                && asset.audio.is_some()
-            {
-                used_audio.insert(asset.id);
+            let mut eff_end = clip.timeline_end();
+            for tr in &trk.transitions {
+                if tr.left == clip.id {
+                    let (_, tr_end) = tr.span_at_junction(clip.timeline_end());
+                    eff_end = eff_end.max(tr_end);
+                }
             }
+            audio_clip_eff_end.insert(clip.id, eff_end);
         }
     }
 
+    // Lazily opened clip-keyed decoders & images (supports same-file transitions without ping-pong
+    // and keeps peak RAM constant regardless of timeline length or media pool size).
     let mut images: HashMap<MediaId, Arc<VideoFrame>> = HashMap::new();
-    for id in used_images {
-        if let Some(asset) = project.media.get(id) {
-            images.insert(id, load_image_frame(&asset.path)?);
-        }
-    }
-
-    let mut audio_pcm: HashMap<MediaId, Vec<f32>> = HashMap::new();
-    for id in used_audio {
-        if let Some(asset) = project.media.get(id)
-            && let Some(a) = &asset.audio
-        {
-            let pcm = decode_audio_full(&asset.path, a.stream_index.0, settings.sample_rate)?;
-            audio_pcm.insert(id, pcm);
-        }
-    }
-
-    // Lazily opened clip-keyed decoders (supports same-file transitions without seeking ping-pong).
     let mut pts_indexes: HashMap<(MediaId, usize), Arc<PtsIndex>> = HashMap::new();
     let mut decoders: HashMap<ClipId, VideoDecoder> = HashMap::new();
+    let mut audio_decoders: HashMap<ClipId, StreamingAudioDecoder> = HashMap::new();
 
     let t_start = Instant::now();
     let mut audio_samples_emitted: u64 = 0;
     let mut audio_buf: Vec<f32> = Vec::new();
+    let mut audio_clip_scratch: Vec<f32> = Vec::new();
+    let mut yuv_planes = Yuv420pPlanes::default();
     let fps_f64 = settings.fps.as_f64();
 
     let emit_frame = |done_idx: i64,
-                      planes: Yuv420pPlanes,
+                      planes: &Yuv420pPlanes,
                       encoder: &mut Mp4Encoder,
+                      audio_decoders: &mut HashMap<ClipId, StreamingAudioDecoder>,
                       audio_samples_emitted: &mut u64,
-                      audio_buf: &mut Vec<f32>|
+                      audio_buf: &mut Vec<f32>,
+                      audio_clip_scratch: &mut Vec<f32>|
      -> Result<(), ExportError> {
         encoder.write_video_yuv420(&planes.y, &planes.u, &planes.v, done_idx)?;
 
@@ -295,16 +303,56 @@ pub fn export_project_sync(
         let frame_audio_count = target_samples.saturating_sub(*audio_samples_emitted) as usize;
         if frame_audio_count > 0 {
             audio_buf.resize(frame_audio_count * 2, 0.0);
-            render_timeline_audio_block(
+            let mut audio_err: Option<ExportError> = None;
+            render_timeline_audio_block_streaming(
                 &project.timeline,
                 settings.sample_rate,
                 *audio_samples_emitted,
                 frame_audio_count,
-                |id| audio_pcm.get(&id).map(Vec::as_slice),
+                audio_clip_scratch,
+                |clip_id, media_id, s_min, win_frames, dst| {
+                    if audio_err.is_some() {
+                        return false;
+                    }
+                    let Some(asset) = project.media.get(media_id) else {
+                        return false;
+                    };
+                    let Some(a) = &asset.audio else {
+                        return false;
+                    };
+                    let dec = match audio_decoders.entry(clip_id) {
+                        std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                        std::collections::hash_map::Entry::Vacant(v) => {
+                            match StreamingAudioDecoder::open(
+                                &asset.path,
+                                a.stream_index.0,
+                                settings.sample_rate,
+                            ) {
+                                Ok(d) => v.insert(d),
+                                Err(e) => {
+                                    audio_err = Some(ExportError::Media(e));
+                                    return false;
+                                }
+                            }
+                        }
+                    };
+                    dec.read_frames(s_min, win_frames, dst);
+                    true
+                },
                 audio_buf,
             );
+            if let Some(err) = audio_err {
+                return Err(err);
+            }
             encoder.write_audio_interleaved(&audio_buf[..frame_audio_count * 2])?;
             *audio_samples_emitted = target_samples;
+            let block_t_end =
+                Time::from_secs_f64(target_samples as f64 / settings.sample_rate as f64);
+            audio_decoders.retain(|id, _| {
+                audio_clip_eff_end
+                    .get(id)
+                    .is_some_and(|&end| end > block_t_end)
+            });
         }
 
         if let Some(tx) = progress_tx {
@@ -337,14 +385,16 @@ pub fn export_project_sync(
         }
 
         if yuv_rb.pending_len() >= yuv_rb.capacity()
-            && let Some((done_idx, planes)) = yuv_rb.collect_oldest(&gpu)?
+            && let Some(done_idx) = yuv_rb.collect_oldest_into(&gpu, &mut yuv_planes)?
         {
             emit_frame(
                 done_idx,
-                planes,
+                &yuv_planes,
                 &mut encoder,
+                &mut audio_decoders,
                 &mut audio_samples_emitted,
                 &mut audio_buf,
+                &mut audio_clip_scratch,
             )?;
         }
 
@@ -383,7 +433,16 @@ pub fn export_project_sync(
             };
             let base_rot = asset.video.as_ref().map(|v| v.rotation_deg).unwrap_or(0);
             if asset.is_image {
-                return Ok(images.get(&clip.source).cloned().map(|vf| (vf, base_rot)));
+                let vf = match images.entry(clip.source) {
+                    std::collections::hash_map::Entry::Occupied(e) => Arc::clone(e.get()),
+                    std::collections::hash_map::Entry::Vacant(v) => {
+                        let scale = image_max_scale.get(&clip.source).copied().unwrap_or(1.0);
+                        let cap_w = ((settings.width as f32) * scale).ceil().max(64.0) as u32;
+                        let cap_h = ((settings.height as f32) * scale).ceil().max(64.0) as u32;
+                        Arc::clone(v.insert(load_image_frame_capped(&asset.path, cap_w, cap_h)?))
+                    }
+                };
+                return Ok(Some((vf, base_rot)));
             }
             let dec = match decoders.entry(clip.id) {
                 std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
@@ -514,6 +573,7 @@ pub fn export_project_sync(
         )?;
 
         decoders.retain(|id, _| clip_eff_end.get(id).is_some_and(|&end| end > t));
+        images.retain(|id, _| image_last_end.get(id).is_some_and(|&end| end > t));
     }
 
     while yuv_rb.pending_len() > 0 {
@@ -523,13 +583,15 @@ pub fn export_project_sync(
             let _ = std::fs::remove_file(&settings.output_path);
             return Err(ExportError::Cancelled);
         }
-        if let Some((done_idx, planes)) = yuv_rb.collect_oldest(&gpu)? {
+        if let Some(done_idx) = yuv_rb.collect_oldest_into(&gpu, &mut yuv_planes)? {
             emit_frame(
                 done_idx,
-                planes,
+                &yuv_planes,
                 &mut encoder,
+                &mut audio_decoders,
                 &mut audio_samples_emitted,
                 &mut audio_buf,
+                &mut audio_clip_scratch,
             )?;
         }
     }

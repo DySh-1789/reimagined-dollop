@@ -228,3 +228,50 @@ fn streaming_waveform_i16_audio_and_direct_thumbnails() {
         (kadr_media::THUMB_WIDTH * kadr_media::THUMB_HEIGHT * 4) as usize
     );
 }
+
+#[test]
+fn streaming_audio_decoder_and_capped_image_loading() {
+    let wav = probe(&fixture("music_44k.wav")).unwrap();
+    let full = decode_audio_full(&wav.path, 0, 48_000).unwrap();
+    let mut dec = kadr_media::StreamingAudioDecoder::open(&wav.path, 0, 48_000).unwrap();
+
+    // Sequential forward reads should match full decode accurately
+    let total_frames = (full.len() / 2).min(48_000);
+    let mut streamed = vec![0.0_f32; total_frames * 2];
+    let block = 1600usize;
+    let mut pos = 0usize;
+    while pos < total_frames {
+        let n = block.min(total_frames - pos);
+        dec.read_frames(pos as u64, n, &mut streamed[pos * 2..(pos + n) * 2]);
+        pos += n;
+    }
+    let mut max_diff = 0.0_f32;
+    for (a, b) in streamed.iter().zip(&full[..total_frames * 2]) {
+        max_diff = max_diff.max((a - b).abs());
+    }
+    assert!(
+        max_diff < 1e-4,
+        "sequential StreamingAudioDecoder diverged from decode_audio_full: max_diff={max_diff}"
+    );
+
+    // Seeking backward and decoding an i16 chunk should produce non-zero audio matching source energy
+    let chunk0 = dec.decode_chunk_i16(0, 48_000);
+    assert_eq!(chunk0.len(), 48_000 * 2);
+    let peak = chunk0.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+    assert!(peak > 1000, "expected audible PCM in chunk 0, peak={peak}");
+
+    // Downscaled capped image load: create a 1200x800 PNG in /tmp and cap to 320x180
+    let tmp_img = std::env::temp_dir().join("kadr_test_capped_img.png");
+    let img = image::RgbaImage::from_pixel(1200, 800, image::Rgba([20, 140, 220, 255]));
+    img.save(&tmp_img).unwrap();
+    let vf = kadr_media::load_image_frame_capped(&tmp_img, 320, 180).unwrap();
+    assert!(
+        vf.width <= 320 && vf.height <= 180,
+        "got {}x{}",
+        vf.width,
+        vf.height
+    );
+    assert_eq!(vf.width, 270);
+    assert_eq!(vf.height, 180);
+    let _ = std::fs::remove_file(&tmp_img);
+}

@@ -9,7 +9,7 @@ pub fn align_bytes_per_row(unaligned: u32) -> u32 {
     unaligned.div_ceil(align) * align
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Yuv420pPlanes {
     pub width: u32,
     pub height: u32,
@@ -341,10 +341,11 @@ impl YuvReadback {
         Ok(())
     }
 
-    pub fn collect_oldest(
+    pub fn collect_oldest_into(
         &mut self,
         ctx: &GpuContext,
-    ) -> Result<Option<(i64, Yuv420pPlanes)>, RenderError> {
+        dst: &mut Yuv420pPlanes,
+    ) -> Result<Option<i64>, RenderError> {
         let Some(req) = self.pending.pop_front() else {
             return Ok(None);
         };
@@ -360,24 +361,52 @@ impl YuvReadback {
             return Err(e);
         }
 
-        let y = unpad_mapped_slice(&slot.y_buf, req.y_size, req.width, req.height, req.y_stride);
-        let u = unpad_mapped_slice(&slot.u_buf, req.uv_size, req.uv_w, req.uv_h, req.uv_stride);
-        let v = unpad_mapped_slice(&slot.v_buf, req.uv_size, req.uv_w, req.uv_h, req.uv_stride);
+        let ry = unpad_mapped_into(
+            &slot.y_buf,
+            req.y_size,
+            req.width,
+            req.height,
+            req.y_stride,
+            &mut dst.y,
+        );
+        let ru = unpad_mapped_into(
+            &slot.u_buf,
+            req.uv_size,
+            req.uv_w,
+            req.uv_h,
+            req.uv_stride,
+            &mut dst.u,
+        );
+        let rv = unpad_mapped_into(
+            &slot.v_buf,
+            req.uv_size,
+            req.uv_w,
+            req.uv_h,
+            req.uv_stride,
+            &mut dst.v,
+        );
 
         slot.y_buf.unmap();
         slot.u_buf.unmap();
         slot.v_buf.unmap();
 
-        Ok(Some((
-            req.frame_idx,
-            Yuv420pPlanes {
-                width: req.width,
-                height: req.height,
-                y: y?,
-                u: u?,
-                v: v?,
-            },
-        )))
+        ry?;
+        ru?;
+        rv?;
+        dst.width = req.width;
+        dst.height = req.height;
+        Ok(Some(req.frame_idx))
+    }
+
+    pub fn collect_oldest(
+        &mut self,
+        ctx: &GpuContext,
+    ) -> Result<Option<(i64, Yuv420pPlanes)>, RenderError> {
+        let mut planes = Yuv420pPlanes::default();
+        match self.collect_oldest_into(ctx, &mut planes)? {
+            Some(idx) => Ok(Some((idx, planes))),
+            None => Ok(None),
+        }
     }
 
     pub fn discard_pending(&mut self, ctx: &GpuContext) {
@@ -512,6 +541,32 @@ fn await_map_rx(
     }
 }
 
+fn unpad_mapped_into(
+    buf: &wgpu::Buffer,
+    size: u64,
+    row_bytes: u32,
+    rows: u32,
+    padded_stride: u32,
+    dst: &mut Vec<u8>,
+) -> Result<(), RenderError> {
+    let slice = buf.slice(0..size);
+    let mapped = slice
+        .get_mapped_range()
+        .map_err(|_| wgpu::BufferAsyncError)?;
+    let total = (row_bytes as usize) * (rows as usize);
+    dst.clear();
+    if dst.capacity() < total {
+        dst.reserve(total - dst.capacity());
+    }
+    let stride = padded_stride as usize;
+    let rb = row_bytes as usize;
+    for r in 0..rows as usize {
+        let start = r * stride;
+        dst.extend_from_slice(&mapped[start..start + rb]);
+    }
+    Ok(())
+}
+
 fn unpad_mapped_slice(
     buf: &wgpu::Buffer,
     size: u64,
@@ -519,16 +574,7 @@ fn unpad_mapped_slice(
     rows: u32,
     padded_stride: u32,
 ) -> Result<Vec<u8>, RenderError> {
-    let slice = buf.slice(0..size);
-    let mapped = slice
-        .get_mapped_range()
-        .map_err(|_| wgpu::BufferAsyncError)?;
     let mut tight = Vec::with_capacity((row_bytes as usize) * (rows as usize));
-    let stride = padded_stride as usize;
-    let rb = row_bytes as usize;
-    for r in 0..rows as usize {
-        let start = r * stride;
-        tight.extend_from_slice(&mapped[start..start + rb]);
-    }
+    unpad_mapped_into(buf, size, row_bytes, rows, padded_stride, &mut tight)?;
     Ok(tight)
 }

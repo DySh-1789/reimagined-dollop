@@ -229,3 +229,76 @@ fn unused_pool_assets_spawn_no_workers_and_export_release_recovers() {
     engine.seek(Time::from_secs_f64(0.2));
     assert_eq!(engine.active_worker_count(), 1);
 }
+
+#[test]
+fn distant_timeline_clips_do_not_eagerly_spawn_workers_and_audio_chunks_load_lazily() {
+    let red = probe(&fixture("clip_red_30fps.mp4")).unwrap();
+    let blue = probe(&fixture("clip_blue_30fps.mp4")).unwrap();
+    let wav = probe(&fixture("music_44k.wav")).unwrap();
+    let red_id = red.id;
+    let blue_id = blue.id;
+    let wav_id = wav.id;
+
+    let mut proj = Project::new("lazy_tier2");
+    let v1 = proj.timeline.video_tracks[0].id;
+    let a1 = proj.timeline.audio_tracks[0].id;
+    proj.media.insert(red);
+    proj.media.insert(blue);
+    proj.media.insert(wav);
+
+    let mut hist = History::new();
+    // Place `red` at 0..1s and `blue` far away at 10..11s; place audio at 0..2s
+    let c1 = Clip::new(
+        red_id,
+        StreamIndex(0),
+        Time::ZERO,
+        Time::ZERO,
+        Time::from_secs_f64(1.0),
+    );
+    let c2 = Clip::new(
+        blue_id,
+        StreamIndex(0),
+        Time::from_secs_f64(10.0),
+        Time::ZERO,
+        Time::from_secs_f64(1.0),
+    );
+    let ca = Clip::new(
+        wav_id,
+        StreamIndex(0),
+        Time::ZERO,
+        Time::ZERO,
+        Time::from_secs_f64(2.0),
+    );
+    hist.execute(
+        &mut proj,
+        Box::new(AddClips::new(vec![(v1, c1), (v1, c2), (a1, ca)])),
+    )
+    .unwrap();
+
+    let mut engine = PlaybackEngine::new(proj, Box::new(NullSink::new(48_000)), Arc::new(|| {}));
+    // At t=0 only `red` is active, so `blue` does NOT spawn a worker eagerly!
+    assert_eq!(
+        engine.active_worker_count(),
+        1,
+        "distant clip at t=10s must not eagerly spawn a decoder worker at t=0"
+    );
+
+    // Background chunked audio decoder warms the initial 2s chunk around t=0
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while engine.audio_cache_bytes() == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for lazy audio chunk cache"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(engine.audio_cache_bytes() > 0);
+
+    // Seeking to t=10.2s lazily spawns `blue` worker as well
+    engine.seek(Time::from_secs_f64(10.2));
+    assert_eq!(engine.active_worker_count(), 2);
+
+    // Release clears audio chunk cache cleanly
+    engine.release_caches_for_export();
+    assert_eq!(engine.audio_cache_bytes(), 0);
+}

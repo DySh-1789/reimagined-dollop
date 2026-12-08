@@ -181,3 +181,268 @@ pub fn slice_stereo_range(pcm: &[f32], sample_rate: u32, start: Time, duration: 
     }
     out
 }
+
+/// Constant-memory streaming audio decoder with a small sliding stereo `f32` window (~0.5–2 s).
+/// Supports sequential forward streaming (export) and seeking with preroll (chunked playback LRU).
+pub struct StreamingAudioDecoder {
+    ictx: format::context::Input,
+    stream_index: usize,
+    time_base: ffmpeg_next::Rational,
+    decoder: codec::decoder::Audio,
+    in_format: format::Sample,
+    in_layout: ChannelLayout,
+    in_rate: u32,
+    target_rate: u32,
+    resampler: software::resampling::Context,
+    in_frame: frame::Audio,
+    dst_frame: frame::Audio,
+    dst_cap: usize,
+    /// Interleaved stereo `f32` samples starting at `buf_start_frame` (in `target_rate` frames).
+    buf: Vec<f32>,
+    buf_offset: usize,
+    buf_start_frame: u64,
+    pts_synced: bool,
+    eof: bool,
+}
+
+impl StreamingAudioDecoder {
+    pub fn open(path: &Path, stream_index: usize, target_rate: u32) -> Result<Self, MediaError> {
+        crate::init();
+        let ictx = format::input(path)?;
+        let stream = ictx
+            .stream(stream_index)
+            .ok_or(MediaError::InvalidStream(stream_index))?;
+        let time_base = stream.time_base();
+        let decoder = codec::context::Context::from_parameters(stream.parameters())?
+            .decoder()
+            .audio()?;
+        let in_format = decoder.format();
+        let in_layout = if decoder.channel_layout().channels() > 0 {
+            decoder.channel_layout()
+        } else {
+            ChannelLayout::default(decoder.channels().max(1) as i32)
+        };
+        let in_rate = decoder.rate().max(1);
+        let resampler = software::resampling::Context::get(
+            in_format,
+            in_layout,
+            in_rate,
+            format::Sample::F32(format::sample::Type::Packed),
+            ChannelLayout::STEREO,
+            target_rate,
+        )?;
+
+        Ok(Self {
+            ictx,
+            stream_index,
+            time_base,
+            decoder,
+            in_format,
+            in_layout,
+            in_rate,
+            target_rate,
+            resampler,
+            in_frame: frame::Audio::empty(),
+            dst_frame: frame::Audio::empty(),
+            dst_cap: 0,
+            buf: Vec::new(),
+            buf_offset: 0,
+            buf_start_frame: 0,
+            pts_synced: true, // fresh open starts at frame 0
+            eof: false,
+        })
+    }
+
+    #[inline]
+    fn buffered_frames(&self) -> u64 {
+        ((self.buf.len().saturating_sub(self.buf_offset)) / 2) as u64
+    }
+
+    #[inline]
+    fn buf_end_frame(&self) -> u64 {
+        self.buf_start_frame + self.buffered_frames()
+    }
+
+    fn seek_before(&mut self, target_frame: u64) {
+        let target_us = ((target_frame as f64 / self.target_rate as f64) * 1_000_000.0) as i64;
+        // Seek ~200 ms early so codec preroll / frame priming settles before target_frame.
+        let seek_us = target_us.saturating_sub(200_000).max(0);
+        let _ = self.ictx.seek(seek_us, ..seek_us.saturating_add(50_000));
+        self.decoder.flush();
+        if let Ok(r) = software::resampling::Context::get(
+            self.in_format,
+            self.in_layout,
+            self.in_rate,
+            format::Sample::F32(format::sample::Type::Packed),
+            ChannelLayout::STEREO,
+            self.target_rate,
+        ) {
+            self.resampler = r;
+        }
+        self.buf.clear();
+        self.buf_offset = 0;
+        self.buf_start_frame = if seek_us == 0 { 0 } else { target_frame };
+        self.pts_synced = seek_us == 0;
+        self.eof = false;
+    }
+
+    fn decode_one_packet(&mut self) -> bool {
+        if self.eof {
+            return false;
+        }
+        let mut pkt = ffmpeg_next::Packet::empty();
+        loop {
+            match pkt.read(&mut self.ictx) {
+                Ok(()) => {
+                    if pkt.stream() != self.stream_index {
+                        continue;
+                    }
+                    if self.decoder.send_packet(&pkt).is_err() {
+                        continue;
+                    }
+                    self.drain_into_buf();
+                    return true;
+                }
+                Err(_) => {
+                    self.eof = true;
+                    let _ = self.decoder.send_eof();
+                    self.drain_into_buf();
+                    let mut flush_frame = frame::Audio::empty();
+                    loop {
+                        flush_frame.set_format(format::Sample::F32(format::sample::Type::Packed));
+                        flush_frame.set_channel_layout(ChannelLayout::STEREO);
+                        flush_frame.set_rate(self.target_rate);
+                        match self.resampler.flush(&mut flush_frame) {
+                            Ok(Some(_)) | Ok(None) => {
+                                let n = flush_frame.samples();
+                                if n == 0 {
+                                    break;
+                                }
+                                let plane = flush_frame.plane::<f32>(0);
+                                self.buf.extend_from_slice(&plane[..n * 2]);
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    return false;
+                }
+            }
+        }
+    }
+
+    fn drain_into_buf(&mut self) {
+        while self.decoder.receive_frame(&mut self.in_frame).is_ok() {
+            if !self.pts_synced {
+                let raw_pts = self
+                    .in_frame
+                    .timestamp()
+                    .or_else(|| self.in_frame.pts())
+                    .unwrap_or(0);
+                let t = crate::ts::ff_ts_to_time(raw_pts, self.time_base);
+                let frame_pos = (t.as_secs_f64() * self.target_rate as f64).round().max(0.0) as u64;
+                self.buf_start_frame = frame_pos;
+                self.pts_synced = true;
+            }
+            if self.in_frame.channel_layout().channels() == 0 {
+                self.in_frame.set_channel_layout(ChannelLayout::default(
+                    self.in_frame.channels().max(1) as i32,
+                ));
+            }
+            let est_samples = ((self.in_frame.samples() as u64 * self.target_rate as u64)
+                / self.in_rate as u64
+                + 128) as usize;
+            if self.dst_cap < est_samples {
+                self.dst_frame = frame::Audio::new(
+                    format::Sample::F32(format::sample::Type::Packed),
+                    est_samples,
+                    ChannelLayout::STEREO,
+                );
+                self.dst_frame.set_rate(self.target_rate);
+                self.dst_cap = est_samples;
+            }
+            if self
+                .resampler
+                .run(&self.in_frame, &mut self.dst_frame)
+                .is_ok()
+            {
+                let n = self.dst_frame.samples();
+                if n > 0 {
+                    let plane = self.dst_frame.plane::<f32>(0);
+                    self.buf.extend_from_slice(&plane[..n * 2]);
+                }
+            }
+        }
+    }
+
+    fn trim_before(&mut self, keep_from_frame: u64) {
+        if keep_from_frame <= self.buf_start_frame {
+            return;
+        }
+        let drop_frames = (keep_from_frame - self.buf_start_frame).min(self.buffered_frames());
+        self.buf_offset += (drop_frames as usize) * 2;
+        self.buf_start_frame += drop_frames;
+        if self.buf_offset >= self.buf.len() {
+            self.buf.clear();
+            self.buf_offset = 0;
+        } else if self.buf_offset >= 32_768 {
+            self.buf.copy_within(self.buf_offset.., 0);
+            let rem = self.buf.len() - self.buf_offset;
+            self.buf.truncate(rem);
+            self.buf_offset = 0;
+        }
+    }
+
+    /// Reads `frame_count` stereo `f32` frames starting at `start_frame` into `out[..frame_count*2]`.
+    /// Samples past EOF are zero-filled.
+    pub fn read_frames(&mut self, start_frame: u64, frame_count: usize, out: &mut [f32]) {
+        let needed_samples = frame_count * 2;
+        debug_assert!(out.len() >= needed_samples);
+        out[..needed_samples].fill(0.0);
+        if frame_count == 0 {
+            return;
+        }
+
+        let end_frame = start_frame + frame_count as u64;
+        let max_forward_skip = (self.target_rate as u64) * 4;
+        if start_frame < self.buf_start_frame
+            || start_frame > self.buf_end_frame() + max_forward_skip
+        {
+            self.seek_before(start_frame);
+        }
+
+        // Trim aggressively while advancing so memory stays bounded to a small sliding window.
+        let keep_behind = (self.target_rate as u64) / 4; // 0.25 s lookbehind for interpolation
+        while !self.eof && (!self.pts_synced || self.buf_end_frame() < end_frame) {
+            self.decode_one_packet();
+            if self.pts_synced && start_frame > keep_behind {
+                self.trim_before(start_frame - keep_behind);
+            }
+        }
+
+        if self.pts_synced && end_frame > self.buf_start_frame && start_frame < self.buf_end_frame()
+        {
+            let copy_start = start_frame.max(self.buf_start_frame);
+            let copy_end = end_frame.min(self.buf_end_frame());
+            let copy_frames = (copy_end - copy_start) as usize;
+            let src_idx = self.buf_offset + ((copy_start - self.buf_start_frame) as usize) * 2;
+            let dst_idx = ((copy_start - start_frame) as usize) * 2;
+            out[dst_idx..dst_idx + copy_frames * 2]
+                .copy_from_slice(&self.buf[src_idx..src_idx + copy_frames * 2]);
+        }
+
+        if self.pts_synced && start_frame > keep_behind {
+            self.trim_before(start_frame - keep_behind);
+        }
+    }
+
+    /// Decodes a single stereo `i16` chunk `[chunk_index * chunk_frames .. (chunk_index + 1) * chunk_frames)`.
+    pub fn decode_chunk_i16(&mut self, chunk_index: u64, chunk_frames: usize) -> Vec<i16> {
+        let mut tmp = vec![0.0_f32; chunk_frames * 2];
+        self.read_frames(chunk_index * chunk_frames as u64, chunk_frames, &mut tmp);
+        let mut out = Vec::with_capacity(tmp.len());
+        for s in tmp {
+            out.push((s.clamp(-1.0, 1.0) * 32767.0).round() as i16);
+        }
+        out
+    }
+}

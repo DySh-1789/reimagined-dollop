@@ -248,3 +248,167 @@ pub fn render_timeline_audio_block<'a, S, F>(
         *s = soft_limit(*s);
     }
 }
+
+/// Mixes `[start_frame .. start_frame + frame_count)` of `timeline` into `out_interleaved`
+/// (`len == frame_count * 2`) by requesting only the narrow source sample window needed for each
+/// active clip via `fill_source_window(clip_id, media_id, src_start_frame, src_frame_count, dst)`.
+///
+/// This enables constant-memory streaming audio playback (chunked LRU) and streaming export
+/// without buffering entire audio files in RAM.
+pub fn render_timeline_audio_block_streaming<F>(
+    timeline: &kadr_core::Timeline,
+    sample_rate: u32,
+    start_frame: u64,
+    frame_count: usize,
+    clip_scratch: &mut Vec<f32>,
+    mut fill_source_window: F,
+    out_interleaved: &mut [f32],
+) where
+    F: FnMut(kadr_core::ClipId, kadr_core::MediaId, u64, usize, &mut [f32]) -> bool,
+{
+    out_interleaved.fill(0.0);
+    if frame_count == 0 || sample_rate == 0 || out_interleaved.len() < frame_count * 2 {
+        return;
+    }
+
+    let sr = sample_rate as f64;
+    let block_t0 = kadr_core::Time::from_secs_f64(start_frame as f64 / sr);
+    let block_t1 = kadr_core::Time::from_secs_f64((start_frame + frame_count as u64) as f64 / sr);
+
+    for trk in timeline.audible_audio_tracks() {
+        for (idx, clip) in trk.clips.iter().enumerate() {
+            let left_tr = if idx > 0 {
+                let prev = &trk.clips[idx - 1];
+                trk.transitions
+                    .iter()
+                    .find(|tr| tr.left == prev.id && tr.right == clip.id)
+                    .map(|tr| tr.span_at_junction(prev.timeline_end()))
+            } else {
+                None
+            };
+            let right_tr = trk.clips.get(idx + 1).and_then(|next| {
+                trk.transitions
+                    .iter()
+                    .find(|tr| tr.left == clip.id && tr.right == next.id)
+                    .map(|tr| tr.span_at_junction(clip.timeline_end()))
+            });
+
+            let eff_start = left_tr.map(|(s, _)| s).unwrap_or(clip.timeline_start);
+            let eff_end = right_tr.map(|(_, e)| e).unwrap_or(clip.timeline_end());
+
+            if eff_end <= block_t0 || eff_start >= block_t1 {
+                continue;
+            }
+
+            let base_gain = db_to_linear(clip.audio.gain_db);
+            if base_gain <= 0.0 {
+                continue;
+            }
+            let (pan_l, pan_r) = pan_gains(clip.audio.pan);
+            let gain_l = base_gain * pan_l;
+            let gain_r = base_gain * pan_r;
+
+            let eff_start_s = eff_start.as_secs_f64();
+            let eff_end_s = eff_end.as_secs_f64();
+            let mut i_lo = ((eff_start_s * sr).floor() as i64 - start_frame as i64)
+                .clamp(0, frame_count as i64) as usize;
+            while i_lo < frame_count
+                && kadr_core::Time::from_secs_f64((start_frame + i_lo as u64) as f64 / sr)
+                    < eff_start
+            {
+                i_lo += 1;
+            }
+            let mut i_hi = ((eff_end_s * sr).ceil() as i64 - start_frame as i64)
+                .clamp(i_lo as i64, frame_count as i64) as usize;
+            while i_hi > i_lo
+                && kadr_core::Time::from_secs_f64((start_frame + (i_hi - 1) as u64) as f64 / sr)
+                    >= eff_end
+            {
+                i_hi -= 1;
+            }
+            if i_lo >= i_hi {
+                continue;
+            }
+
+            let src_step = clip.speed.as_f64();
+            let src_base =
+                (clip.source_in.as_secs_f64() - clip.timeline_start.as_secs_f64() * src_step) * sr;
+
+            let src_f_lo = src_base + (start_frame + i_lo as u64) as f64 * src_step;
+            let src_f_hi = src_base + (start_frame + (i_hi - 1) as u64) as f64 * src_step;
+            if src_f_hi < 0.0 {
+                continue;
+            }
+            let s_min = src_f_lo.max(0.0).floor() as u64;
+            let s_max = src_f_hi.max(0.0).floor() as u64 + 1;
+            let win_frames = (s_max - s_min + 1) as usize;
+            let needed_samples = win_frames * 2;
+            if clip_scratch.len() < needed_samples {
+                clip_scratch.resize(needed_samples, 0.0);
+            }
+            let win_buf = &mut clip_scratch[..needed_samples];
+            win_buf.fill(0.0);
+            if !fill_source_window(clip.id, clip.source, s_min, win_frames, win_buf) {
+                continue;
+            }
+
+            let left_fade = left_tr.map(|(ls, le)| {
+                let ls_s = ls.as_secs_f64() * sr;
+                let le_s = le.as_secs_f64() * sr;
+                let inv = 1.0 / (le_s - ls_s).max(1e-9);
+                (ls_s, le_s, inv)
+            });
+            let right_fade = right_tr.map(|(rs, re)| {
+                let rs_s = rs.as_secs_f64() * sr;
+                let re_s = re.as_secs_f64() * sr;
+                let inv = 1.0 / (re_s - rs_s).max(1e-9);
+                (rs_s, re_s, inv)
+            });
+
+            for i in i_lo..i_hi {
+                let sample_pos = (start_frame + i as u64) as f64;
+                let src_f = src_base + sample_pos * src_step;
+                if src_f < 0.0 {
+                    continue;
+                }
+                let s0_abs = src_f.floor() as u64;
+                if s0_abs < s_min {
+                    continue;
+                }
+                let s0 = (s0_abs - s_min) as usize;
+                if s0 >= win_frames {
+                    continue;
+                }
+                let s1 = (s0 + 1).min(win_frames - 1);
+                let frac = (src_f - s0_abs as f64) as f32;
+
+                let mut xfade = 1.0_f32;
+                if let Some((ls_s, le_s, inv_ld)) = left_fade
+                    && sample_pos >= ls_s
+                    && sample_pos < le_s
+                {
+                    let p = ((sample_pos - ls_s) * inv_ld).clamp(0.0, 1.0) as f32;
+                    xfade *= p.sqrt();
+                }
+                if let Some((rs_s, re_s, inv_rd)) = right_fade
+                    && sample_pos >= rs_s
+                    && sample_pos < re_s
+                {
+                    let p = ((sample_pos - rs_s) * inv_rd).clamp(0.0, 1.0) as f32;
+                    xfade *= (1.0 - p).sqrt();
+                }
+
+                let l = win_buf[s0 * 2] * (1.0 - frac) + win_buf[s1 * 2] * frac;
+                let r = win_buf[s0 * 2 + 1] * (1.0 - frac) + win_buf[s1 * 2 + 1] * frac;
+
+                let out_i = i * 2;
+                out_interleaved[out_i] += l * gain_l * xfade;
+                out_interleaved[out_i + 1] += r * gain_r * xfade;
+            }
+        }
+    }
+
+    for s in out_interleaved[..frame_count * 2].iter_mut() {
+        *s = soft_limit(*s);
+    }
+}

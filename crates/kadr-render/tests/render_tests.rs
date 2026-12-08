@@ -403,3 +403,84 @@ fn pipelined_yuv_readback_matches_sync_readback() {
         assert_eq!(planes.v, expected.v);
     }
 }
+
+#[test]
+fn lazy_targets_and_reused_yuv_readback_buffers() {
+    let Some(ctx) = require_gpu() else {
+        return;
+    };
+    let (w, h) = (64u32, 64u32);
+    let mut comp = Compositor::new(ctx.clone(), w, h);
+    let mut yuv_rb = YuvReadback::new(&ctx.device);
+    let frame = make_gradient_rgba8(w, h);
+
+    // Headless render_linear must NOT allocate preview or transition targets
+    comp.render_linear(
+        w,
+        h,
+        &[RenderLayer::Single(LayerClipInput {
+            frame: &frame,
+            transform: Transform::default(),
+            base_rotation_deg: 0,
+            opacity: 1.0,
+            color_adjust: (0.0, 1.0, 1.0),
+        })],
+    );
+    assert!(!comp.has_preview_target());
+    assert!(!comp.has_transition_targets());
+
+    // Rendering a transition lazily allocates transition targets
+    comp.render_linear(
+        w,
+        h,
+        &[RenderLayer::Transition {
+            left: LayerClipInput {
+                frame: &frame,
+                transform: Transform::default(),
+                base_rotation_deg: 0,
+                opacity: 1.0,
+                color_adjust: (0.0, 1.0, 1.0),
+            },
+            right: LayerClipInput {
+                frame: &frame,
+                transform: Transform::default(),
+                base_rotation_deg: 0,
+                opacity: 1.0,
+                color_adjust: (0.0, 1.0, 1.0),
+            },
+            progress: 0.5,
+            kind: TransitionKind::CrossDissolve,
+        }],
+    );
+    assert!(comp.has_transition_targets());
+    assert!(!comp.has_preview_target());
+
+    // After 120 non-transition frames, transition targets are automatically freed
+    for _ in 0..120 {
+        comp.render_linear(w, h, &[]);
+    }
+    assert!(!comp.has_transition_targets());
+
+    // collect_oldest_into reuses caller plane Vec allocations across frames
+    let mut reused = kadr_render::Yuv420pPlanes::default();
+    yuv_rb
+        .enqueue_convert(&ctx, comp.linear_view(), w, h, 0)
+        .unwrap();
+    assert_eq!(
+        yuv_rb.collect_oldest_into(&ctx, &mut reused).unwrap(),
+        Some(0)
+    );
+    let y_ptr = reused.y.as_ptr();
+    yuv_rb
+        .enqueue_convert(&ctx, comp.linear_view(), w, h, 1)
+        .unwrap();
+    assert_eq!(
+        yuv_rb.collect_oldest_into(&ctx, &mut reused).unwrap(),
+        Some(1)
+    );
+    assert_eq!(
+        reused.y.as_ptr(),
+        y_ptr,
+        "expected Y buffer reuse without realloc"
+    );
+}
