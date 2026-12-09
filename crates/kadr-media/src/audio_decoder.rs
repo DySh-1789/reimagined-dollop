@@ -290,8 +290,8 @@ impl StreamingAudioDecoder {
         if self.eof {
             return false;
         }
-        let mut pkt = ffmpeg_next::Packet::empty();
         loop {
+            let mut pkt = ffmpeg_next::Packet::empty();
             match pkt.read(&mut self.ictx) {
                 Ok(()) => {
                     if pkt.stream() != self.stream_index {

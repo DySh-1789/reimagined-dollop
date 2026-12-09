@@ -165,10 +165,10 @@ impl VideoDecoder {
 
         // 3. Decode packets until we reach target_pts (or hit EOF).
         let mut ff_frame = frame::Video::empty();
-        let mut pkt = Packet::empty();
         let mut reached_eof = false;
 
         while self.last_decoded_pts.is_none_or(|p| p < target_pts) {
+            let mut pkt = Packet::empty();
             match pkt.read(&mut self.ictx) {
                 Ok(()) => {
                     if pkt.stream() != self.stream_index {
