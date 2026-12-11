@@ -3,6 +3,14 @@ use ffmpeg_next::{ChannelLayout, codec, format, frame, software};
 use kadr_core::Time;
 use std::path::Path;
 
+fn resolve_channel_layout(layout: ChannelLayout, channels: u16) -> ChannelLayout {
+    if !layout.is_empty() && layout.channels() > 0 {
+        layout
+    } else {
+        ChannelLayout::default(channels.max(1) as i32)
+    }
+}
+
 /// Streams resampled interleaved stereo `f32` chunks at `target_rate` to `on_chunk` without
 /// buffering the entire audio file in RAM.
 pub fn decode_audio_streaming<F>(
@@ -23,11 +31,7 @@ where
         .decoder()
         .audio()?;
 
-    let in_layout = if decoder.channel_layout().channels() > 0 {
-        decoder.channel_layout()
-    } else {
-        ChannelLayout::default(decoder.channels().max(1) as i32)
-    };
+    let in_layout = resolve_channel_layout(decoder.channel_layout(), decoder.channels());
     let in_rate = decoder.rate().max(1);
 
     let mut resampler = software::resampling::Context::get(
@@ -56,6 +60,7 @@ where
             &mut in_frame,
             &mut dst_frame,
             &mut dst_cap,
+            in_layout,
             in_rate,
             target_rate,
             &mut on_chunk,
@@ -69,6 +74,7 @@ where
         &mut in_frame,
         &mut dst_frame,
         &mut dst_cap,
+        in_layout,
         in_rate,
         target_rate,
         &mut on_chunk,
@@ -135,6 +141,7 @@ fn drain_audio_frames<F>(
     in_frame: &mut frame::Audio,
     dst_frame: &mut frame::Audio,
     dst_cap: &mut usize,
+    fallback_layout: ChannelLayout,
     in_rate: u32,
     target_rate: u32,
     on_chunk: &mut F,
@@ -142,25 +149,64 @@ fn drain_audio_frames<F>(
     F: FnMut(&[f32]),
 {
     while decoder.receive_frame(in_frame).is_ok() {
-        if in_frame.channel_layout().channels() == 0 {
-            in_frame.set_channel_layout(ChannelLayout::default(in_frame.channels().max(1) as i32));
+        let frame_layout =
+            if !in_frame.channel_layout().is_empty() && in_frame.channel_layout().channels() > 0 {
+                in_frame.channel_layout()
+            } else if in_frame.channels() as i32 == fallback_layout.channels() {
+                fallback_layout
+            } else {
+                ChannelLayout::default(in_frame.channels().max(1) as i32)
+            };
+        if in_frame.channel_layout() != frame_layout {
+            in_frame.set_channel_layout(frame_layout);
+        }
+        let frame_rate = if in_frame.rate() > 0 {
+            in_frame.rate()
+        } else {
+            in_frame.set_rate(in_rate);
+            in_rate
+        };
+        let frame_fmt = in_frame.format();
+        if (resampler.input().format != frame_fmt
+            || resampler.input().channel_layout != frame_layout
+            || resampler.input().rate != frame_rate)
+            && let Ok(r) = software::resampling::Context::get(
+                frame_fmt,
+                frame_layout,
+                frame_rate,
+                format::Sample::F32(format::sample::Type::Packed),
+                ChannelLayout::STEREO,
+                target_rate,
+            )
+        {
+            *resampler = r;
         }
         let est_samples =
-            ((in_frame.samples() as u64 * target_rate as u64) / in_rate as u64 + 128) as usize;
+            ((in_frame.samples() as u64 * target_rate as u64) / frame_rate as u64 + 128) as usize;
         if *dst_cap < est_samples {
             *dst_frame = frame::Audio::new(
                 format::Sample::F32(format::sample::Type::Packed),
                 est_samples,
                 ChannelLayout::STEREO,
             );
-            dst_frame.set_rate(target_rate);
             *dst_cap = est_samples;
+        } else {
+            unsafe {
+                ffmpeg_next::ffi::av_frame_make_writable(dst_frame.as_mut_ptr());
+            }
+            dst_frame.set_samples(*dst_cap);
         }
-        if resampler.run(in_frame, dst_frame).is_ok() {
-            let n = dst_frame.samples();
-            if n > 0 {
-                let plane = dst_frame.plane::<f32>(0);
-                on_chunk(&plane[..n * 2]);
+        dst_frame.set_rate(target_rate);
+        match resampler.run(in_frame, dst_frame) {
+            Ok(_) => {
+                let n = dst_frame.samples();
+                if n > 0 {
+                    let plane = dst_frame.plane::<f32>(0);
+                    on_chunk(&plane[..n * 2]);
+                }
+            }
+            Err(e) => {
+                tracing::warn!("audio resampler.run failed: {e}");
             }
         }
     }
@@ -217,11 +263,7 @@ impl StreamingAudioDecoder {
             .decoder()
             .audio()?;
         let in_format = decoder.format();
-        let in_layout = if decoder.channel_layout().channels() > 0 {
-            decoder.channel_layout()
-        } else {
-            ChannelLayout::default(decoder.channels().max(1) as i32)
-        };
+        let in_layout = resolve_channel_layout(decoder.channel_layout(), decoder.channels());
         let in_rate = decoder.rate().max(1);
         let resampler = software::resampling::Context::get(
             in_format,
@@ -343,13 +385,44 @@ impl StreamingAudioDecoder {
                 self.buf_start_frame = frame_pos;
                 self.pts_synced = true;
             }
-            if self.in_frame.channel_layout().channels() == 0 {
-                self.in_frame.set_channel_layout(ChannelLayout::default(
-                    self.in_frame.channels().max(1) as i32,
-                ));
+            let frame_layout = if !self.in_frame.channel_layout().is_empty()
+                && self.in_frame.channel_layout().channels() > 0
+            {
+                self.in_frame.channel_layout()
+            } else if self.in_frame.channels() as i32 == self.in_layout.channels() {
+                self.in_layout
+            } else {
+                ChannelLayout::default(self.in_frame.channels().max(1) as i32)
+            };
+            if self.in_frame.channel_layout() != frame_layout {
+                self.in_frame.set_channel_layout(frame_layout);
+            }
+            let frame_rate = if self.in_frame.rate() > 0 {
+                self.in_frame.rate()
+            } else {
+                self.in_frame.set_rate(self.in_rate);
+                self.in_rate
+            };
+            let frame_fmt = self.in_frame.format();
+            if (self.resampler.input().format != frame_fmt
+                || self.resampler.input().channel_layout != frame_layout
+                || self.resampler.input().rate != frame_rate)
+                && let Ok(r) = software::resampling::Context::get(
+                    frame_fmt,
+                    frame_layout,
+                    frame_rate,
+                    format::Sample::F32(format::sample::Type::Packed),
+                    ChannelLayout::STEREO,
+                    self.target_rate,
+                )
+            {
+                self.in_format = frame_fmt;
+                self.in_layout = frame_layout;
+                self.in_rate = frame_rate;
+                self.resampler = r;
             }
             let est_samples = ((self.in_frame.samples() as u64 * self.target_rate as u64)
-                / self.in_rate as u64
+                / frame_rate as u64
                 + 128) as usize;
             if self.dst_cap < est_samples {
                 self.dst_frame = frame::Audio::new(
@@ -357,18 +430,24 @@ impl StreamingAudioDecoder {
                     est_samples,
                     ChannelLayout::STEREO,
                 );
-                self.dst_frame.set_rate(self.target_rate);
                 self.dst_cap = est_samples;
+            } else {
+                unsafe {
+                    ffmpeg_next::ffi::av_frame_make_writable(self.dst_frame.as_mut_ptr());
+                }
+                self.dst_frame.set_samples(self.dst_cap);
             }
-            if self
-                .resampler
-                .run(&self.in_frame, &mut self.dst_frame)
-                .is_ok()
-            {
-                let n = self.dst_frame.samples();
-                if n > 0 {
-                    let plane = self.dst_frame.plane::<f32>(0);
-                    self.buf.extend_from_slice(&plane[..n * 2]);
+            self.dst_frame.set_rate(self.target_rate);
+            match self.resampler.run(&self.in_frame, &mut self.dst_frame) {
+                Ok(_) => {
+                    let n = self.dst_frame.samples();
+                    if n > 0 {
+                        let plane = self.dst_frame.plane::<f32>(0);
+                        self.buf.extend_from_slice(&plane[..n * 2]);
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("streaming audio resampler.run failed: {e}");
                 }
             }
         }

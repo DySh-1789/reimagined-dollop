@@ -113,7 +113,7 @@ fn encoder_round_trip_writes_playable_mp4() {
         crf: 22,
         bitrate_kbps: None,
         preset: "ultrafast".into(),
-        encoder_preference: vec!["libx264".into()],
+        ..ExportCodecConfig::default()
     };
     let mut enc = Mp4Encoder::create(&out, &cfg).unwrap();
     let y = vec![120u8; 160 * 90];
