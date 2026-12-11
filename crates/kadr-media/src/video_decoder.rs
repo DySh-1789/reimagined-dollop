@@ -4,13 +4,14 @@ use crate::pts_index::PtsIndex;
 use crate::ts::ff_ts_to_time;
 use ffmpeg_next::{Packet, codec, color, format, frame, software};
 use kadr_core::{ColorInfo, ColorRange, ColorSpace, MediaId, PixelFormat, Plane, Time, VideoFrame};
+use parking_lot::{Condvar, Mutex, RwLock};
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
-const DEFAULT_MAX_GOP_FRAMES: usize = 96;
-const DEFAULT_MAX_GOP_BYTES: usize = 48 * 1024 * 1024;
+pub const DEFAULT_MAX_GOP_FRAMES: usize = 96;
+pub const DEFAULT_MAX_GOP_BYTES: usize = 48 * 1024 * 1024;
 pub type RepaintCallback = Arc<dyn Fn() + Send + Sync>;
 
 pub struct VideoDecoder {
@@ -391,6 +392,26 @@ impl VideoDecoderWorker {
         cache: Arc<Mutex<FrameCache>>,
         repaint: RepaintCallback,
     ) -> Self {
+        Self::spawn_with_limits(
+            media_id,
+            path,
+            stream_index,
+            cache,
+            repaint,
+            DEFAULT_MAX_GOP_FRAMES,
+            DEFAULT_MAX_GOP_BYTES,
+        )
+    }
+
+    pub fn spawn_with_limits(
+        media_id: MediaId,
+        path: PathBuf,
+        stream_index: usize,
+        cache: Arc<Mutex<FrameCache>>,
+        repaint: RepaintCallback,
+        max_gop_frames: usize,
+        max_gop_bytes: usize,
+    ) -> Self {
         let pts_index = Arc::new(RwLock::new(None));
         let pts_bg = Arc::clone(&pts_index);
         let state = Arc::new((Mutex::new(WorkerState::default()), Condvar::new()));
@@ -399,20 +420,33 @@ impl VideoDecoderWorker {
         let handle = thread::Builder::new()
             .name(format!("kadr-vdec-{}", media_id.0))
             .spawn(move || {
-                let mut decoder = match VideoDecoder::open(&path, stream_index) {
+                let pts_idx = match PtsIndex::build_or_load(&path, stream_index) {
+                    Ok(idx) => Arc::new(idx),
+                    Err(e) => {
+                        tracing::error!("failed to build pts index for {}: {e}", path.display());
+                        return;
+                    }
+                };
+                let mut decoder = match VideoDecoder::open_with_limits(
+                    &path,
+                    stream_index,
+                    Arc::clone(&pts_idx),
+                    max_gop_frames,
+                    max_gop_bytes,
+                ) {
                     Ok(d) => d,
                     Err(e) => {
                         tracing::error!("failed to open video decoder for {}: {e}", path.display());
                         return;
                     }
                 };
-                *pts_bg.write().unwrap() = Some(decoder.pts_index_arc());
+                *pts_bg.write() = Some(pts_idx);
                 (repaint)();
 
                 let (lock, cv) = &*state_bg;
                 loop {
                     let (target, is_urgent) = {
-                        let mut guard = lock.lock().unwrap();
+                        let mut guard = lock.lock();
                         loop {
                             if guard.quit {
                                 return;
@@ -423,7 +457,7 @@ impl VideoDecoderWorker {
                             if let Some(p) = guard.prefetch.pop_front() {
                                 break (p, false);
                             }
-                            guard = cv.wait(guard).unwrap();
+                            cv.wait(&mut guard);
                         }
                     };
 
@@ -434,7 +468,7 @@ impl VideoDecoderWorker {
                         .map(|e| e.pts)
                         .unwrap_or(target);
                     let already = {
-                        let mut c = cache.lock().unwrap();
+                        let mut c = cache.lock();
                         c.get_matching(media_id, target_pts, Time::from_ticks(2_000))
                             .is_some()
                     };
@@ -448,7 +482,7 @@ impl VideoDecoderWorker {
                     match decoder.decode_at(target) {
                         Ok(frame) => {
                             {
-                                let mut c = cache.lock().unwrap();
+                                let mut c = cache.lock();
                                 c.insert(media_id, frame);
                             }
                             if is_urgent {
@@ -471,7 +505,7 @@ impl VideoDecoderWorker {
     }
 
     pub fn pts_index(&self) -> Option<Arc<PtsIndex>> {
-        self.pts_index.read().unwrap().as_ref().map(Arc::clone)
+        self.pts_index.read().as_ref().map(Arc::clone)
     }
 
     pub fn request_frame(&self, t: Time) {
@@ -480,7 +514,7 @@ impl VideoDecoderWorker {
 
     pub fn request_frames(&self, times: &[Time]) {
         let (lock, cv) = &*self.state;
-        let mut guard = lock.lock().unwrap();
+        let mut guard = lock.lock();
         guard.urgent.clear();
         guard.prefetch.clear();
         for &t in times {
@@ -496,7 +530,7 @@ impl VideoDecoderWorker {
 
     pub fn request_prefetch(&self, times: &[Time]) {
         let (lock, cv) = &*self.state;
-        let mut guard = lock.lock().unwrap();
+        let mut guard = lock.lock();
         for &t in times {
             if guard.prefetch.len() >= 8 {
                 break;
@@ -513,7 +547,7 @@ impl Drop for VideoDecoderWorker {
     fn drop(&mut self) {
         {
             let (lock, cv) = &*self.state;
-            let mut guard = lock.lock().unwrap();
+            let mut guard = lock.lock();
             guard.quit = true;
             cv.notify_all();
         }

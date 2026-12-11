@@ -83,15 +83,38 @@ impl RenderTarget {
     }
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
+pub enum CompositorPrecision {
+    #[default]
+    Linear16Float,
+    /// 8-bit sRGB linear-hardware-converted render targets (`Rgba8UnormSrgb`): half the VRAM of
+    /// `Rgba16Float` for low-VRAM iGPUs (2 GB or less) and fallback adapters without float16 filtering.
+    Compact8Unorm,
+}
+
+impl CompositorPrecision {
+    pub fn texture_format(self) -> wgpu::TextureFormat {
+        match self {
+            Self::Linear16Float => wgpu::TextureFormat::Rgba16Float,
+            Self::Compact8Unorm => wgpu::TextureFormat::Rgba8UnormSrgb,
+        }
+    }
+}
+
 pub struct Compositor {
     ctx: GpuContext,
     uploader: FrameUploader,
     sampler: wgpu::Sampler,
+    precision: CompositorPrecision,
 
+    comp_shader: wgpu::ShaderModule,
+    dissolve_shader: wgpu::ShaderModule,
     comp_bgl: wgpu::BindGroupLayout,
+    comp_pl: wgpu::PipelineLayout,
     comp_pipe: wgpu::RenderPipeline,
 
     dissolve_bgl: wgpu::BindGroupLayout,
+    dissolve_pl: wgpu::PipelineLayout,
     dissolve_pipe: wgpu::RenderPipeline,
 
     present_bgl: wgpu::BindGroupLayout,
@@ -114,6 +137,28 @@ pub struct Compositor {
 
 impl Compositor {
     pub fn new(ctx: GpuContext, width: u32, height: u32) -> Self {
+        let precision = if ctx.supports_rgba16float {
+            CompositorPrecision::Linear16Float
+        } else {
+            CompositorPrecision::Compact8Unorm
+        };
+        Self::new_with_precision(ctx, width, height, precision)
+    }
+
+    pub fn new_with_precision(
+        ctx: GpuContext,
+        width: u32,
+        height: u32,
+        requested: CompositorPrecision,
+    ) -> Self {
+        let precision =
+            if requested == CompositorPrecision::Linear16Float && !ctx.supports_rgba16float {
+                CompositorPrecision::Compact8Unorm
+            } else {
+                requested
+            };
+        let target_format = precision.texture_format();
+
         let device = &ctx.device;
         let uploader = FrameUploader::new(device, &ctx.queue);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -139,7 +184,7 @@ impl Compositor {
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/present.wgsl").into()),
         });
 
-        // 1. Direct YUV/NV12/RGBA -> linear Rgba16Float composite (no intermediate decoded target)
+        // 1. Direct YUV/NV12/RGBA -> linear/sRGB composite (no intermediate decoded target)
         let comp_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("comp_bgl"),
             entries: &[
@@ -160,11 +205,11 @@ impl Compositor {
             "comp_pipe",
             &comp_pl,
             &comp_shader,
-            wgpu::TextureFormat::Rgba16Float,
+            target_format,
             wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
         );
 
-        // 2. Dissolve blend onto linear Rgba16Float
+        // 2. Dissolve blend onto canvas target
         let dissolve_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("dissolve_bgl"),
             entries: &[
@@ -184,11 +229,11 @@ impl Compositor {
             "dissolve_pipe",
             &dissolve_pl,
             &dissolve_shader,
-            wgpu::TextureFormat::Rgba16Float,
+            target_format,
             wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
         );
 
-        // 3. Present linear Rgba16Float -> gamma Rgba8Unorm (for egui.wgsl / RGBA readback)
+        // 3. Present linear canvas -> gamma Rgba8Unorm (for egui.wgsl / RGBA readback)
         let present_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("present_bgl"),
             entries: &[tex_bgl_entry(0), sampler_bgl_entry(1)],
@@ -212,23 +257,21 @@ impl Compositor {
         let linear_usage =
             wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
 
-        let canvas = RenderTarget::new(
-            device,
-            "kadr_canvas",
-            w,
-            h,
-            wgpu::TextureFormat::Rgba16Float,
-            linear_usage,
-        );
+        let canvas = RenderTarget::new(device, "kadr_canvas", w, h, target_format, linear_usage);
         let present_bg = create_present_bg(device, &present_bgl, &canvas.view, &sampler);
 
         Self {
             ctx,
             uploader,
             sampler,
+            precision,
+            comp_shader,
+            dissolve_shader,
             comp_bgl,
+            comp_pl,
             comp_pipe,
             dissolve_bgl,
+            dissolve_pl,
             dissolve_pipe,
             present_bgl,
             present_pipe,
@@ -243,6 +286,55 @@ impl Compositor {
             dissolve_ubufs: Vec::new(),
             dissolve_u_cursor: 0,
         }
+    }
+
+    pub fn precision(&self) -> CompositorPrecision {
+        self.precision
+    }
+
+    pub fn set_precision(&mut self, requested: CompositorPrecision) {
+        let effective =
+            if requested == CompositorPrecision::Linear16Float && !self.ctx.supports_rgba16float {
+                CompositorPrecision::Compact8Unorm
+            } else {
+                requested
+            };
+        if effective == self.precision {
+            return;
+        }
+        self.precision = effective;
+        let target_format = effective.texture_format();
+        let device = &self.ctx.device;
+        self.comp_pipe = create_fullscreen_pipeline(
+            device,
+            "comp_pipe",
+            &self.comp_pl,
+            &self.comp_shader,
+            target_format,
+            wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
+        );
+        self.dissolve_pipe = create_fullscreen_pipeline(
+            device,
+            "dissolve_pipe",
+            &self.dissolve_pl,
+            &self.dissolve_shader,
+            target_format,
+            wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
+        );
+        let linear_usage =
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
+        self.canvas = RenderTarget::new(
+            device,
+            "kadr_canvas",
+            self.canvas.width,
+            self.canvas.height,
+            target_format,
+            linear_usage,
+        );
+        self.present_bg =
+            create_present_bg(device, &self.present_bgl, &self.canvas.view, &self.sampler);
+        self.tr_a = None;
+        self.tr_b = None;
     }
 
     pub fn context(&self) -> &GpuContext {
@@ -280,40 +372,22 @@ impl Compositor {
     fn ensure_canvas_size(&mut self, width: u32, height: u32) -> bool {
         let w = width.max(1);
         let h = height.max(1);
+        let fmt = self.precision.texture_format();
         let linear_usage =
             wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
         let device = &self.ctx.device;
-        let canvas_resized = self.canvas.ensure_size(
-            device,
-            "kadr_canvas",
-            w,
-            h,
-            wgpu::TextureFormat::Rgba16Float,
-            linear_usage,
-        );
+        let canvas_resized =
+            self.canvas
+                .ensure_size(device, "kadr_canvas", w, h, fmt, linear_usage);
         if canvas_resized {
             self.present_bg =
                 create_present_bg(device, &self.present_bgl, &self.canvas.view, &self.sampler);
             // Resize transition scratch targets only if currently allocated.
             if let Some(a) = &mut self.tr_a {
-                a.ensure_size(
-                    device,
-                    "kadr_tr_a",
-                    w,
-                    h,
-                    wgpu::TextureFormat::Rgba16Float,
-                    linear_usage,
-                );
+                a.ensure_size(device, "kadr_tr_a", w, h, fmt, linear_usage);
             }
             if let Some(b) = &mut self.tr_b {
-                b.ensure_size(
-                    device,
-                    "kadr_tr_b",
-                    w,
-                    h,
-                    wgpu::TextureFormat::Rgba16Float,
-                    linear_usage,
-                );
+                b.ensure_size(device, "kadr_tr_b", w, h, fmt, linear_usage);
             }
         }
         canvas_resized
@@ -350,19 +424,13 @@ impl Compositor {
     }
 
     fn ensure_transition_targets(&mut self, w: u32, h: u32) {
+        let fmt = self.precision.texture_format();
         let linear_usage =
             wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
         let device = &self.ctx.device;
         match &mut self.tr_a {
             Some(a) => {
-                a.ensure_size(
-                    device,
-                    "kadr_tr_a",
-                    w,
-                    h,
-                    wgpu::TextureFormat::Rgba16Float,
-                    linear_usage,
-                );
+                a.ensure_size(device, "kadr_tr_a", w, h, fmt, linear_usage);
             }
             None => {
                 self.tr_a = Some(RenderTarget::new(
@@ -370,21 +438,14 @@ impl Compositor {
                     "kadr_tr_a",
                     w,
                     h,
-                    wgpu::TextureFormat::Rgba16Float,
+                    fmt,
                     linear_usage,
                 ));
             }
         }
         match &mut self.tr_b {
             Some(b) => {
-                b.ensure_size(
-                    device,
-                    "kadr_tr_b",
-                    w,
-                    h,
-                    wgpu::TextureFormat::Rgba16Float,
-                    linear_usage,
-                );
+                b.ensure_size(device, "kadr_tr_b", w, h, fmt, linear_usage);
             }
             None => {
                 self.tr_b = Some(RenderTarget::new(
@@ -392,7 +453,7 @@ impl Compositor {
                     "kadr_tr_b",
                     w,
                     h,
-                    wgpu::TextureFormat::Rgba16Float,
+                    fmt,
                     linear_usage,
                 ));
             }

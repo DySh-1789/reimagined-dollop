@@ -3,28 +3,30 @@ use kadr_export::{ExportHandle, ExportPreset, ExportProgress, ExportSettings, sp
 use kadr_media::available_h264_encoders;
 use std::path::PathBuf;
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExportDialogEvent {
     None,
     Started,
-    Finished,
+    Finished(Option<String>),
 }
 
 pub struct ExportDialogState {
     pub settings: ExportSettings,
     pub available_encoders: Vec<String>,
     pub selected_encoder: String,
+    pub active_encoder_name: Option<String>,
     pub active_export: Option<ExportHandle>,
     pub last_progress: Option<ExportProgress>,
     was_running: bool,
 }
 
 impl ExportDialogState {
-    pub fn new(project: &Project) -> Self {
+    pub fn new(project: &Project, compact_vram: bool) -> Self {
         let default_out = std::env::current_dir()
             .unwrap_or_else(|_| PathBuf::from("."))
             .join(format!("{}.mp4", project.name.replace(' ', "_")));
-        let settings = ExportSettings::from_project(project, default_out);
+        let mut settings = ExportSettings::from_project(project, default_out);
+        settings.compact_vram = compact_vram;
         let encoders = available_h264_encoders(&settings.encoder_preference);
         let selected_encoder = encoders
             .first()
@@ -34,6 +36,7 @@ impl ExportDialogState {
             settings,
             available_encoders: encoders,
             selected_encoder,
+            active_encoder_name: None,
             active_export: None,
             last_progress: None,
             was_running: false,
@@ -52,6 +55,9 @@ pub fn show(
 
     if let Some(handle) = &dlg.active_export {
         while let Ok(p) = handle.progress_rx.try_recv() {
+            if let Some(ref enc) = p.encoder_name {
+                dlg.active_encoder_name = Some(enc.clone());
+            }
             dlg.last_progress = Some(p);
         }
     }
@@ -60,7 +66,16 @@ pub fn show(
     let mut event = ExportDialogEvent::None;
     if dlg.was_running && !is_running {
         dlg.was_running = false;
-        event = ExportDialogEvent::Finished;
+        let had_err = dlg
+            .last_progress
+            .as_ref()
+            .and_then(|p| p.error.as_ref())
+            .is_some();
+        event = ExportDialogEvent::Finished(if had_err {
+            None
+        } else {
+            dlg.active_encoder_name.clone()
+        });
     }
     if is_running {
         ctx.request_repaint_after(std::time::Duration::from_millis(50));
@@ -72,7 +87,7 @@ pub fn show(
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .show(ctx, |ui| {
-            ui.set_min_width(420.0);
+            ui.set_min_width(430.0);
             ui.add_enabled_ui(!is_running, |ui| {
                 egui::Grid::new("export_grid")
                     .num_columns(2)
@@ -142,6 +157,13 @@ pub fn show(
                         }
                         ui.end_row();
 
+                        ui.label("GPU Target:");
+                        ui.checkbox(
+                            &mut dlg.settings.compact_vram,
+                            "8-bit sRGB compositing (lower VRAM for iGPU)",
+                        );
+                        ui.end_row();
+
                         ui.label("Output File:");
                         ui.horizontal(|ui| {
                             let mut path_str =
@@ -162,15 +184,38 @@ pub fn show(
                     });
             });
 
+            if let Some(ref enc) = dlg.active_encoder_name {
+                ui.add_space(4.0);
+                let fallback = enc != &dlg.selected_encoder || enc == "libopenh264";
+                let msg = if enc != &dlg.selected_encoder {
+                    format!(
+                        "Active encoder: {enc} (fallback from {})",
+                        dlg.selected_encoder
+                    )
+                } else {
+                    format!("Active encoder: {enc}")
+                };
+                if fallback {
+                    ui.colored_label(egui::Color32::from_rgb(250, 204, 21), msg);
+                } else {
+                    ui.small(msg);
+                }
+            }
+
             ui.separator();
             if let Some(prog) = &dlg.last_progress {
+                let enc_suffix = dlg
+                    .active_encoder_name
+                    .as_deref()
+                    .map(|e| format!(" ({e})"))
+                    .unwrap_or_default();
                 ui.add(
                     egui::ProgressBar::new(prog.fraction)
                         .show_percentage()
                         .text(if let Some(err) = &prog.error {
                             format!("Error: {err}")
                         } else if prog.done {
-                            "Export Complete!".to_string()
+                            format!("Export Complete{enc_suffix}!")
                         } else {
                             format!(
                                 "Frame {}/{} (ETA {:.1}s)",
@@ -198,6 +243,7 @@ pub fn show(
                             }
                         }
                         cfg.encoder_preference = pref;
+                        dlg.active_encoder_name = None;
                         dlg.last_progress = None;
                         dlg.active_export = Some(spawn_export(project.clone(), cfg));
                         dlg.was_running = true;

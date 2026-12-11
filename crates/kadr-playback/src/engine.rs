@@ -1,23 +1,22 @@
 use kadr_audio::{AudioSink, CpalSink, NullSink, render_timeline_audio_block_streaming};
-use kadr_core::{ActiveVideoSource, MediaId, Project, Time, Transform, TransitionKind, VideoFrame};
+use kadr_core::{
+    ActiveVideoSource, MediaId, MemoryBudget, Project, Time, Transform, TransitionKind, VideoFrame,
+};
 use kadr_media::{
-    DEFAULT_CACHE_MAX_BYTES, FrameCache, PtsIndex, RepaintCallback, StreamingAudioDecoder,
-    VideoDecoderWorker, load_image_frame_capped,
+    FrameCache, PtsIndex, RepaintCallback, StreamingAudioDecoder, VideoDecoderWorker,
+    load_image_frame_capped,
 };
 use kadr_render::{LayerClipInput, RenderLayer};
+use parking_lot::{Condvar, Mutex, RwLock};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-const MAX_ACTIVE_VIDEO_WORKERS: usize = 4;
 const IDLE_WORKER_EVICT_SECS: u64 = 15;
-const MAX_IMAGE_CACHE_BYTES: usize = 64 * 1024 * 1024;
-const MAX_AUDIO_CHUNK_CACHE_BYTES: usize = 48 * 1024 * 1024;
 const AUDIO_CHUNK_SECS: u64 = 2;
-const MAX_AUDIO_DECODERS: usize = 4;
 
 fn video_frame_bytes(vf: &VideoFrame) -> usize {
     vf.planes.iter().map(|p| p.data.len()).sum()
@@ -35,8 +34,29 @@ impl ImageCache {
         Self {
             entries: HashMap::new(),
             total_bytes: 0,
-            max_bytes,
+            max_bytes: max_bytes.max(1024 * 1024),
             tick: 0,
+        }
+    }
+
+    fn set_max_bytes(&mut self, max_bytes: usize) {
+        self.max_bytes = max_bytes.max(1024 * 1024);
+        self.evict_to_budget();
+    }
+
+    fn evict_to_budget(&mut self) {
+        while self.total_bytes > self.max_bytes && self.entries.len() > 1 {
+            let oldest = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, _, last))| *last)
+                .map(|(k, _)| *k);
+            let Some(k) = oldest else {
+                break;
+            };
+            if let Some((_, b, _)) = self.entries.remove(&k) {
+                self.total_bytes = self.total_bytes.saturating_sub(b);
+            }
         }
     }
 
@@ -60,19 +80,7 @@ impl ImageCache {
         self.tick = self.tick.wrapping_add(1);
         self.entries.insert(id, (frame, bytes, self.tick));
         self.total_bytes = self.total_bytes.saturating_add(bytes);
-        while self.total_bytes > self.max_bytes && self.entries.len() > 1 {
-            let oldest = self
-                .entries
-                .iter()
-                .min_by_key(|(_, (_, _, last))| *last)
-                .map(|(k, _)| *k);
-            let Some(k) = oldest else {
-                break;
-            };
-            if let Some((_, b, _)) = self.entries.remove(&k) {
-                self.total_bytes = self.total_bytes.saturating_sub(b);
-            }
-        }
+        self.evict_to_budget();
     }
 
     fn retain<F>(&mut self, mut keep: F)
@@ -116,8 +124,29 @@ impl AudioChunkCache {
         Self {
             entries: HashMap::new(),
             total_bytes: 0,
-            max_bytes,
+            max_bytes: max_bytes.max(1024 * 1024),
             tick: 0,
+        }
+    }
+
+    fn set_max_bytes(&mut self, max_bytes: usize) {
+        self.max_bytes = max_bytes.max(1024 * 1024);
+        self.evict_to_budget();
+    }
+
+    fn evict_to_budget(&mut self) {
+        while self.total_bytes > self.max_bytes && self.entries.len() > 1 {
+            let oldest = self
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(k, _)| *k);
+            let Some(k) = oldest else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&k) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+            }
         }
     }
 
@@ -148,19 +177,7 @@ impl AudioChunkCache {
             },
         );
         self.total_bytes = self.total_bytes.saturating_add(bytes);
-        while self.total_bytes > self.max_bytes && self.entries.len() > 1 {
-            let oldest = self
-                .entries
-                .iter()
-                .min_by_key(|(_, e)| e.last_used)
-                .map(|(k, _)| *k);
-            let Some(k) = oldest else {
-                break;
-            };
-            if let Some(removed) = self.entries.remove(&k) {
-                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
-            }
-        }
+        self.evict_to_budget();
     }
 
     fn retain_media(&mut self, keep: &HashSet<MediaId>) {
@@ -216,7 +233,7 @@ impl AudioDecQueue {
         if reqs.is_empty() {
             return;
         }
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock();
         let mut added = false;
         for req in reqs {
             if st.in_flight.insert((req.media_id, req.chunk_idx)) {
@@ -230,7 +247,7 @@ impl AudioDecQueue {
     }
 
     fn retain_media(&self, keep: HashSet<MediaId>) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock();
         st.pending.retain(|r| keep.contains(&r.media_id));
         st.in_flight.retain(|(id, _)| keep.contains(id));
         st.retain_media = Some(keep);
@@ -238,7 +255,7 @@ impl AudioDecQueue {
     }
 
     fn clear_all(&self) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock();
         st.pending.clear();
         st.in_flight.clear();
         st.clear_all = true;
@@ -246,7 +263,7 @@ impl AudioDecQueue {
     }
 
     fn quit(&self) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock();
         st.quit = true;
         self.cv.notify_all();
     }
@@ -328,7 +345,7 @@ impl ResolvedFrameSet {
 
 struct AudioSharedState {
     project: Arc<RwLock<Project>>,
-    /// Bounded 48 MiB LRU of 2-second stereo `i16` chunks decoded lazily on demand.
+    /// Bounded LRU of 2-second stereo `i16` chunks decoded lazily on demand.
     audio_chunks: Arc<Mutex<AudioChunkCache>>,
     audio_dec_queue: Arc<AudioDecQueue>,
     feed_sample: AtomicU64,
@@ -336,6 +353,7 @@ struct AudioSharedState {
     quit: AtomicBool,
     sample_rate: u32,
     chunk_frames: usize,
+    max_audio_decoders: AtomicUsize,
     /// Bumped whenever seek/scrub/shuttle resets audio position.
     reset_generation: AtomicU32,
 }
@@ -349,12 +367,13 @@ pub struct PlaybackEngine {
     last_resolved_hash: u64,
     last_idle_check: Instant,
     caches_released: bool,
+    budget: MemoryBudget,
 
     project: Arc<RwLock<Project>>,
     frame_cache: Arc<Mutex<FrameCache>>,
     image_cache: Arc<Mutex<ImageCache>>,
     loading_images: Arc<Mutex<HashSet<MediaId>>>,
-    /// Bounded LRU of active video decoder workers (`MAX_ACTIVE_VIDEO_WORKERS`).
+    /// Bounded LRU of active video decoder workers (`budget.max_active_video_workers`).
     workers: HashMap<MediaId, (VideoDecoderWorker, Instant)>,
     /// Lightweight PTS indexes retained for timeline video assets even after an idle worker is evicted.
     pts_indexes: HashMap<MediaId, Arc<PtsIndex>>,
@@ -368,6 +387,14 @@ pub struct PlaybackEngine {
 
 impl PlaybackEngine {
     pub fn with_default_audio_or_null(project: Project, repaint: RepaintCallback) -> Self {
+        Self::with_default_audio_or_null_budget(project, repaint, MemoryBudget::default())
+    }
+
+    pub fn with_default_audio_or_null_budget(
+        project: Project,
+        repaint: RepaintCallback,
+        budget: MemoryBudget,
+    ) -> Self {
         let sr = project.settings.sample_rate;
         let sink: Box<dyn AudioSink> = match CpalSink::new(sr) {
             Ok(s) => Box::new(s),
@@ -376,16 +403,25 @@ impl PlaybackEngine {
                 Box::new(NullSink::new(sr))
             }
         };
-        Self::new(project, sink, repaint)
+        Self::new_with_budget(project, sink, repaint, budget)
     }
 
-    pub fn new(project: Project, mut sink: Box<dyn AudioSink>, repaint: RepaintCallback) -> Self {
+    pub fn new(project: Project, sink: Box<dyn AudioSink>, repaint: RepaintCallback) -> Self {
+        Self::new_with_budget(project, sink, repaint, MemoryBudget::default())
+    }
+
+    pub fn new_with_budget(
+        project: Project,
+        mut sink: Box<dyn AudioSink>,
+        repaint: RepaintCallback,
+        budget: MemoryBudget,
+    ) -> Self {
         let sample_rate = sink.sample_rate().max(1);
         let chunk_frames = (sample_rate as usize) * (AUDIO_CHUNK_SECS as usize);
         let producer = sink.take_producer();
         let project_arc = Arc::new(RwLock::new(project));
         let audio_chunks = Arc::new(Mutex::new(AudioChunkCache::new(
-            MAX_AUDIO_CHUNK_CACHE_BYTES,
+            budget.audio_chunk_cache_bytes,
         )));
         let audio_dec_queue = Arc::new(AudioDecQueue::new());
 
@@ -398,6 +434,7 @@ impl PlaybackEngine {
             quit: AtomicBool::new(false),
             sample_rate,
             chunk_frames,
+            max_audio_decoders: AtomicUsize::new(budget.max_audio_decoders.max(1)),
             reset_generation: AtomicU32::new(0),
         });
 
@@ -414,7 +451,7 @@ impl PlaybackEngine {
 
                         loop {
                             let req = {
-                                let mut st = shared.audio_dec_queue.state.lock().unwrap();
+                                let mut st = shared.audio_dec_queue.state.lock();
                                 loop {
                                     if st.quit {
                                         return;
@@ -429,15 +466,15 @@ impl PlaybackEngine {
                                     if let Some(r) = st.pending.pop_front() {
                                         break r;
                                     }
-                                    st = shared.audio_dec_queue.cv.wait(st).unwrap();
+                                    shared.audio_dec_queue.cv.wait(&mut st);
                                 }
                             };
 
                             let key = (req.media_id, req.chunk_idx);
-                            let already_cached = shared.audio_chunks.lock().unwrap().contains(key);
-                            if !already_cached {
+                            let already_cached = shared.audio_chunks.lock().contains(key);
+                            if !already_cached && req.path.exists() {
                                 let still_used = {
-                                    let p = shared.project.read().unwrap();
+                                    let p = shared.project.read();
                                     p.media.get(req.media_id).is_some()
                                         && p.timeline.audio_tracks.iter().any(|t| {
                                             t.clips.iter().any(|c| c.source == req.media_id)
@@ -445,8 +482,21 @@ impl PlaybackEngine {
                                 };
                                 if still_used {
                                     dec_tick = dec_tick.wrapping_add(1);
+                                    let cap =
+                                        shared.max_audio_decoders.load(Ordering::Relaxed).max(1);
+                                    while decoders.len() > cap {
+                                        if let Some(oldest) = decoders
+                                            .iter()
+                                            .min_by_key(|(_, (_, last))| *last)
+                                            .map(|(k, _)| *k)
+                                        {
+                                            decoders.remove(&oldest);
+                                        } else {
+                                            break;
+                                        }
+                                    }
                                     if !decoders.contains_key(&req.media_id) {
-                                        if decoders.len() >= MAX_AUDIO_DECODERS
+                                        if decoders.len() >= cap
                                             && let Some(oldest) = decoders
                                                 .iter()
                                                 .min_by_key(|(_, (_, last))| *last)
@@ -467,31 +517,21 @@ impl PlaybackEngine {
                                         let pcm = dec
                                             .decode_chunk_i16(req.chunk_idx, shared.chunk_frames);
                                         let still_valid = {
-                                            let p = shared.project.read().unwrap();
+                                            let p = shared.project.read();
                                             p.media.get(req.media_id).is_some()
                                                 && p.timeline.audio_tracks.iter().any(|t| {
                                                     t.clips.iter().any(|c| c.source == req.media_id)
                                                 })
                                         };
                                         if still_valid {
-                                            shared
-                                                .audio_chunks
-                                                .lock()
-                                                .unwrap()
-                                                .insert(key, Arc::new(pcm));
+                                            shared.audio_chunks.lock().insert(key, Arc::new(pcm));
                                             (dec_repaint)();
                                         }
                                     }
                                 }
                             }
 
-                            shared
-                                .audio_dec_queue
-                                .state
-                                .lock()
-                                .unwrap()
-                                .in_flight
-                                .remove(&key);
+                            shared.audio_dec_queue.state.lock().in_flight.remove(&key);
                         }
                     })
                     .expect("spawn audio decoder thread"),
@@ -524,9 +564,9 @@ impl PlaybackEngine {
                         missing_keys.clear();
                         to_enqueue.clear();
                         {
-                            let proj = shared.project.read().unwrap();
+                            let proj = shared.project.read();
                             {
-                                let mut chunks = shared.audio_chunks.lock().unwrap();
+                                let mut chunks = shared.audio_chunks.lock();
                                 render_timeline_audio_block_streaming(
                                     &proj.timeline,
                                     shared.sample_rate,
@@ -588,6 +628,7 @@ impl PlaybackEngine {
                             for &(media_id, chunk_idx) in &missing_keys {
                                 if let Some(asset) = proj.media.get(media_id)
                                     && let Some(a) = &asset.audio
+                                    && asset.path.exists()
                                 {
                                     to_enqueue.push(AudioChunkReq {
                                         media_id,
@@ -644,9 +685,10 @@ impl PlaybackEngine {
             last_resolved_hash: 0,
             last_idle_check: Instant::now(),
             caches_released: false,
+            budget,
             project: project_arc,
-            frame_cache: Arc::new(Mutex::new(FrameCache::new(DEFAULT_CACHE_MAX_BYTES))),
-            image_cache: Arc::new(Mutex::new(ImageCache::new(MAX_IMAGE_CACHE_BYTES))),
+            frame_cache: Arc::new(Mutex::new(FrameCache::new(budget.frame_cache_bytes))),
+            image_cache: Arc::new(Mutex::new(ImageCache::new(budget.image_cache_bytes))),
             loading_images: Arc::new(Mutex::new(HashSet::new())),
             workers: HashMap::new(),
             pts_indexes: HashMap::new(),
@@ -656,10 +698,55 @@ impl PlaybackEngine {
             audio_thread,
             audio_dec_thread,
         };
-        let initial_proj = engine.project.read().unwrap().clone();
+        let initial_proj = engine.project.read().clone();
         engine.sync_workers_with_project(&initial_proj);
         engine.schedule_decodes(Time::ZERO, false);
         engine
+    }
+
+    pub fn memory_budget(&self) -> MemoryBudget {
+        self.budget
+    }
+
+    pub fn set_memory_budget(&mut self, budget: MemoryBudget) {
+        let gop_changed = self.budget.max_gop_frames != budget.max_gop_frames
+            || self.budget.max_gop_bytes != budget.max_gop_bytes;
+        self.budget = budget;
+        self.frame_cache
+            .lock()
+            .set_max_bytes(budget.frame_cache_bytes);
+        self.image_cache
+            .lock()
+            .set_max_bytes(budget.image_cache_bytes);
+        self.audio_shared
+            .audio_chunks
+            .lock()
+            .set_max_bytes(budget.audio_chunk_cache_bytes);
+        self.audio_shared
+            .max_audio_decoders
+            .store(budget.max_audio_decoders.max(1), Ordering::Release);
+
+        if gop_changed {
+            self.workers.clear();
+        } else {
+            let cap = budget.max_active_video_workers.max(1);
+            while self.workers.len() > cap {
+                let oldest = self
+                    .workers
+                    .iter()
+                    .min_by_key(|(_, (_, last))| *last)
+                    .map(|(id, _)| *id);
+                if let Some(id) = oldest {
+                    if let Some((w, _)) = self.workers.remove(&id)
+                        && let Some(idx) = w.pts_index()
+                    {
+                        self.pts_indexes.insert(id, idx);
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
     }
 
     pub fn state(&self) -> PlaybackState {
@@ -679,11 +766,11 @@ impl PlaybackEngine {
     }
 
     pub fn image_cache_bytes(&self) -> usize {
-        self.image_cache.lock().unwrap().total_bytes()
+        self.image_cache.lock().total_bytes()
     }
 
     pub fn audio_cache_bytes(&self) -> usize {
-        self.audio_shared.audio_chunks.lock().unwrap().total_bytes()
+        self.audio_shared.audio_chunks.lock().total_bytes()
     }
 
     /// Pauses playback and releases decoded frame/image/audio caches and decoder workers
@@ -692,9 +779,9 @@ impl PlaybackEngine {
         self.pause();
         self.workers.clear();
         self.pts_indexes.clear();
-        self.frame_cache.lock().unwrap().clear();
-        self.image_cache.lock().unwrap().clear();
-        self.audio_shared.audio_chunks.lock().unwrap().clear();
+        self.frame_cache.lock().clear();
+        self.image_cache.lock().clear();
+        self.audio_shared.audio_chunks.lock().clear();
         self.audio_shared.audio_dec_queue.clear_all();
         self.caches_released = true;
     }
@@ -702,7 +789,7 @@ impl PlaybackEngine {
     fn ensure_active(&mut self) {
         if self.caches_released {
             self.caches_released = false;
-            let proj = self.project.read().unwrap().clone();
+            let proj = self.project.read().clone();
             self.sync_workers_with_project(&proj);
         }
     }
@@ -710,7 +797,7 @@ impl PlaybackEngine {
     pub fn sync_project(&mut self, project: &Project) {
         self.caches_released = false;
         {
-            let mut guard = self.project.write().unwrap();
+            let mut guard = self.project.write();
             *guard = project.clone();
         }
         self.sync_workers_with_project(project);
@@ -753,13 +840,11 @@ impl PlaybackEngine {
         self.pts_indexes.retain(|id, _| used_video.contains(id));
         self.image_cache
             .lock()
-            .unwrap()
             .retain(|id| used_images.contains(id));
-        self.frame_cache.lock().unwrap().retain_media(&used_video);
+        self.frame_cache.lock().retain_media(&used_video);
         self.audio_shared
             .audio_chunks
             .lock()
-            .unwrap()
             .retain_media(&used_audio);
         self.audio_shared.audio_dec_queue.retain_media(used_audio);
     }
@@ -784,9 +869,13 @@ impl PlaybackEngine {
         let Some(v) = &asset.video else {
             return false;
         };
+        if !asset.path.exists() {
+            return false;
+        }
 
         // Enforce LRU worker pool cap by evicting the least recently used non-active worker.
-        while self.workers.len() >= MAX_ACTIVE_VIDEO_WORKERS {
+        let worker_cap = self.budget.max_active_video_workers.max(1);
+        while self.workers.len() >= worker_cap {
             let victim = self
                 .workers
                 .iter()
@@ -803,12 +892,14 @@ impl PlaybackEngine {
             }
         }
 
-        let worker = VideoDecoderWorker::spawn(
+        let worker = VideoDecoderWorker::spawn_with_limits(
             asset.id,
             asset.path.clone(),
             v.stream_index.0,
             Arc::clone(&self.frame_cache),
             Arc::clone(&self.repaint),
+            self.budget.max_gop_frames,
+            self.budget.max_gop_bytes,
         );
         self.workers.insert(media_id, (worker, now));
         true
@@ -823,7 +914,7 @@ impl PlaybackEngine {
             return;
         }
         let active: HashSet<MediaId> = {
-            let proj = self.project.read().unwrap();
+            let proj = self.project.read();
             let mut set = HashSet::new();
             for layer in proj.timeline.active_video_layers_at(self.playhead) {
                 match layer.source {
@@ -863,12 +954,17 @@ impl PlaybackEngine {
         let Some(asset) = proj.media.get(media_id) else {
             return;
         };
-        if !asset.is_image || self.image_cache.lock().unwrap().contains_key(&media_id) {
+        if !asset.is_image
+            || !asset.path.exists()
+            || self.image_cache.lock().contains_key(&media_id)
+        {
             return;
         }
-        let mut loading = self.loading_images.lock().unwrap();
-        if !loading.insert(media_id) {
-            return;
+        {
+            let mut loading = self.loading_images.lock();
+            if !loading.insert(media_id) {
+                return;
+            }
         }
         let image_cache = Arc::clone(&self.image_cache);
         let loading_images = Arc::clone(&self.loading_images);
@@ -880,7 +976,7 @@ impl PlaybackEngine {
         rayon::spawn(move || {
             if let Ok(vf) = load_image_frame_capped(&path, max_w, max_h) {
                 let still_used = {
-                    let p = proj_arc.read().unwrap();
+                    let p = proj_arc.read();
                     p.media.get(media_id).is_some()
                         && p.timeline
                             .video_tracks
@@ -888,11 +984,11 @@ impl PlaybackEngine {
                             .any(|t| t.clips.iter().any(|c| c.source == media_id))
                 };
                 if still_used {
-                    image_cache.lock().unwrap().insert(media_id, vf);
+                    image_cache.lock().insert(media_id, vf);
                     (repaint)();
                 }
             }
-            loading_images.lock().unwrap().remove(&media_id);
+            loading_images.lock().remove(&media_id);
         });
     }
 
@@ -901,7 +997,7 @@ impl PlaybackEngine {
         let chunk_frames = self.audio_shared.chunk_frames as u64;
         let win_end = t + Time::from_secs_f64(AUDIO_CHUNK_SECS as f64 * 2.0);
         let mut reqs = Vec::new();
-        let chunks = self.audio_shared.audio_chunks.lock().unwrap();
+        let chunks = self.audio_shared.audio_chunks.lock();
 
         for trk in proj.timeline.audible_audio_tracks() {
             for (idx, clip) in trk.clips.iter().enumerate() {
@@ -931,6 +1027,9 @@ impl PlaybackEngine {
                 let Some(a) = &asset.audio else {
                     continue;
                 };
+                if !asset.path.exists() {
+                    continue;
+                }
                 let probe_t = t.max(eff_start);
                 let src_t = clip.timeline_to_source(probe_t).max(Time::ZERO);
                 let src_frame = (src_t.as_secs_f64() * sr).floor().max(0.0) as u64;
@@ -980,7 +1079,7 @@ impl PlaybackEngine {
             return;
         }
         self.ensure_active();
-        let dur = self.project.read().unwrap().timeline.duration();
+        let dur = self.project.read().timeline.duration();
         if rate > 0.0 && self.playhead >= dur && dur > Time::ZERO {
             self.playhead = Time::ZERO;
         }
@@ -1016,7 +1115,7 @@ impl PlaybackEngine {
 
     pub fn seek(&mut self, t: Time) {
         self.ensure_active();
-        let dur = self.project.read().unwrap().timeline.duration();
+        let dur = self.project.read().timeline.duration();
         let clamped = Time(t.0.clamp(0, dur.0.max(0)));
         self.playhead = clamped;
         self.play_origin_time = clamped;
@@ -1043,7 +1142,7 @@ impl PlaybackEngine {
 
     pub fn step_frames(&mut self, delta: i64) {
         self.pause();
-        let fps = self.project.read().unwrap().settings.fps;
+        let fps = self.project.read().settings.fps;
         let step = Time::from_frames(delta, fps);
         self.seek(self.playhead + step);
     }
@@ -1082,7 +1181,7 @@ impl PlaybackEngine {
                     .unwrap_or(0.0)
             };
             let next_t = self.play_origin_time + Time::from_secs_f64(delta_secs);
-            let dur = self.project.read().unwrap().timeline.duration();
+            let dur = self.project.read().timeline.duration();
 
             if rate > 0.0 && next_t >= dur && dur > Time::ZERO {
                 self.playhead = dur;
@@ -1108,7 +1207,7 @@ impl PlaybackEngine {
     }
 
     fn schedule_decodes(&mut self, t: Time, prefetch: bool) {
-        let proj = self.project.read().unwrap().clone();
+        let proj = self.project.read().clone();
         let fps = proj.settings.fps;
         let step = Time::frame_duration(fps);
         let rate = match self.state {
@@ -1178,9 +1277,9 @@ impl PlaybackEngine {
 
     /// Snapshots `Arc<VideoFrame>`s for the current playhead without holding locks during GPU passes.
     pub fn snapshot_layers(&self) -> ResolvedFrameSet {
-        let proj = self.project.read().unwrap();
-        let mut fc = self.frame_cache.lock().unwrap();
-        let mut img_cache = self.image_cache.lock().unwrap();
+        let proj = self.project.read();
+        let mut fc = self.frame_cache.lock();
+        let mut img_cache = self.image_cache.lock();
         let mut layers = Vec::new();
         let mut hash: u64 = self.playhead.0 as u64;
 

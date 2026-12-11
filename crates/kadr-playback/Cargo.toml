@@ -10,6 +10,7 @@ kadr-audio.workspace = true
 kadr-core.workspace = true
 kadr-media.workspace = true
 kadr-render.workspace = true
+parking_lot.workspace = true
 rayon.workspace = true
 rtrb.workspace = true
 tracing.workspace = true

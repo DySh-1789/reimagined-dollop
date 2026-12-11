@@ -20,6 +20,7 @@ pub enum PoolTab {
 #[derive(Debug)]
 pub enum AppAction {
     OpenImportDialog,
+    RelocateAsset(MediaId),
     AddAssetToTimeline {
         asset_id: MediaId,
         target_track: Option<TrackId>,

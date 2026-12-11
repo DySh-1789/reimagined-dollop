@@ -136,8 +136,6 @@ jobs:
           name: kadr-windows-x64
           path: dist/kadr-windows-x64.zip
       - name: Generate FFmpeg fixtures
-        continue-on-error: true
         run: cargo xtask fixtures
       - name: Run full workspace tests
-        continue-on-error: true
         run: cargo test --workspace

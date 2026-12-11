@@ -8,7 +8,7 @@ use kadr_core::{
     TrackId, TrackKind, TransitionId, TrimClip, TrimEdge,
 };
 use kadr_playback::PlaybackEngine;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 const HEADER_W: f32 = 138.0;
 const RULER_H: f32 = 28.0;
@@ -207,6 +207,7 @@ pub fn show(
     playback: &mut PlaybackEngine,
     thumbnails: &HashMap<MediaId, egui::TextureHandle>,
     waveforms: &WaveformCache,
+    missing_media: &HashSet<MediaId>,
     selected_clip: Option<ClipId>,
     selected_transition: Option<(TrackId, TransitionId)>,
     state: &mut TimelineViewState,
@@ -498,7 +499,10 @@ pub fn show(
             }
 
             let is_selected = selected_clip == Some(clip.id);
-            let fill = if trk.kind == TrackKind::Video {
+            let is_missing = missing_media.contains(&clip.source);
+            let fill = if is_missing {
+                Color32::from_rgb(122, 34, 38)
+            } else if trk.kind == TrackKind::Video {
                 Color32::from_rgb(38, 71, 117)
             } else {
                 Color32::from_rgb(28, 92, 78)
@@ -565,17 +569,26 @@ pub fn show(
                 .get(clip.source)
                 .map(|a| a.name.as_str())
                 .unwrap_or("clip");
-            let label = if clip.link.is_some() {
+            let base_label = if clip.link.is_some() {
                 format!("<> {asset_name}")
             } else {
                 asset_name.to_string()
+            };
+            let label = if is_missing {
+                format!("! Offline: {base_label}")
+            } else {
+                base_label
             };
             clip_painter.text(
                 Pos2::new(clip_rect.left() + 5.0, clip_rect.top() + 1.0),
                 egui::Align2::LEFT_TOP,
                 label,
                 FontId::proportional(10.5),
-                Color32::from_rgb(235, 240, 248),
+                if is_missing {
+                    Color32::from_rgb(254, 202, 202)
+                } else {
+                    Color32::from_rgb(235, 240, 248)
+                },
             );
 
             // Border
@@ -1390,6 +1403,7 @@ mod tests {
         );
         let thumbs = HashMap::new();
         let waveforms = WaveformCache::default();
+        let missing_media = HashSet::new();
         let mut tl_state = TimelineViewState::default();
         let ctx = egui::Context::default();
         ctx.global_style_mut(|s| s.interaction.resize_grab_radius_side = 6.0);
@@ -1442,6 +1456,7 @@ mod tests {
                             pb,
                             &thumbs,
                             &waveforms,
+                            &missing_media,
                             None,
                             None,
                             st,

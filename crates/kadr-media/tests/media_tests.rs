@@ -275,3 +275,29 @@ fn streaming_audio_decoder_and_capped_image_loading() {
     assert_eq!(vf.height, 180);
     let _ = std::fs::remove_file(&tmp_img);
 }
+
+#[test]
+fn bmp_import_and_thumbnail_and_bitrate_scaling() {
+    let tmp_bmp = std::env::temp_dir().join("kadr_test_bmp_import.bmp");
+    let img = image::RgbImage::from_pixel(160, 90, image::Rgb([40, 180, 90]));
+    img.save(&tmp_bmp).unwrap();
+
+    let asset = probe(&tmp_bmp).unwrap();
+    assert!(asset.is_image);
+    let v = asset.video.as_ref().unwrap();
+    assert_eq!((v.width, v.height), (160, 90));
+
+    let vf = load_image_frame(&tmp_bmp).unwrap();
+    assert_eq!((vf.width, vf.height), (160, 90));
+    let thumb = load_or_generate_thumbnail(&asset).unwrap();
+    assert_eq!(thumb.width, THUMB_WIDTH);
+    assert_eq!(thumb.height, THUMB_HEIGHT);
+    let _ = std::fs::remove_file(&tmp_bmp);
+
+    let b_1080_30 = recommended_bitrate_bps(1920, 1080, kadr_core::Rational::fps(30, 1));
+    let b_1080_60 = recommended_bitrate_bps(1920, 1080, kadr_core::Rational::fps(60, 1));
+    let b_4k_30 = recommended_bitrate_bps(3840, 2160, kadr_core::Rational::fps(30, 1));
+    assert!((7_000_000..=11_000_000).contains(&b_1080_30));
+    assert!(b_1080_60 > b_1080_30);
+    assert!(b_4k_30 >= 30_000_000);
+}

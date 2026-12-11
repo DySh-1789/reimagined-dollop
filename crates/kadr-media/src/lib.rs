@@ -26,13 +26,18 @@ pub use audio_decoder::{
     StreamingAudioDecoder, decode_audio_full, decode_audio_full_i16, decode_audio_streaming,
     slice_stereo_range,
 };
-pub use encoder::{ExportCodecConfig, Mp4Encoder, available_h264_encoders};
+pub use encoder::{
+    ExportCodecConfig, Mp4Encoder, available_h264_encoders, recommended_bitrate_bps,
+};
 pub use frame_cache::{DEFAULT_CACHE_MAX_BYTES, FrameCache};
 pub use image_source::{load_image_frame, load_image_frame_capped};
 pub use probe::{MediaError, is_image_extension, probe};
 pub use pts_index::{PtsEntry, PtsIndex};
 pub use thumbnails::{THUMB_HEIGHT, THUMB_WIDTH, Thumbnail, load_or_generate_thumbnail};
-pub use video_decoder::{RepaintCallback, VideoDecoder, VideoDecoderWorker};
+pub use video_decoder::{
+    DEFAULT_MAX_GOP_BYTES, DEFAULT_MAX_GOP_FRAMES, RepaintCallback, VideoDecoder,
+    VideoDecoderWorker,
+};
 pub use waveform_extract::load_or_generate_waveform;
 
 /// Pre-generates thumbnails in parallel on `rayon`.

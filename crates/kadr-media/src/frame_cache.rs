@@ -35,22 +35,18 @@ impl FrameCache {
         self.total_bytes
     }
 
-    pub fn insert(&mut self, media_id: MediaId, frame: Arc<VideoFrame>) {
-        let pts_ticks = frame.pts.0;
-        let bytes = frame.byte_len();
-        self.next_gen = self.next_gen.wrapping_add(1);
-        let entry_gen = self.next_gen;
+    pub fn max_bytes(&self) -> usize {
+        self.max_bytes
+    }
 
-        let map = self.by_media.entry(media_id).or_default();
-        if let Some((old, _)) = map.insert(pts_ticks, (Arc::clone(&frame), entry_gen)) {
-            self.total_bytes = self.total_bytes.saturating_sub(old.byte_len());
-        } else {
-            self.entry_count += 1;
-        }
-        self.total_bytes += bytes;
-        self.lru.push_back((media_id, pts_ticks, entry_gen));
+    pub fn set_max_bytes(&mut self, max_bytes: usize) {
+        self.max_bytes = max_bytes.max(1024 * 1024);
+        self.evict_to_budget();
+        self.compact_lru_if_needed();
+    }
 
-        while self.total_bytes > self.max_bytes {
+    fn evict_to_budget(&mut self) {
+        while self.total_bytes > self.max_bytes && self.entry_count > 1 {
             let Some((ev_id, ev_pts, ev_gen)) = self.lru.pop_front() else {
                 break;
             };
@@ -67,6 +63,24 @@ impl FrameCache {
                 self.by_media.remove(&ev_id);
             }
         }
+    }
+
+    pub fn insert(&mut self, media_id: MediaId, frame: Arc<VideoFrame>) {
+        let pts_ticks = frame.pts.0;
+        let bytes = frame.byte_len();
+        self.next_gen = self.next_gen.wrapping_add(1);
+        let entry_gen = self.next_gen;
+
+        let map = self.by_media.entry(media_id).or_default();
+        if let Some((old, _)) = map.insert(pts_ticks, (Arc::clone(&frame), entry_gen)) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.byte_len());
+        } else {
+            self.entry_count += 1;
+        }
+        self.total_bytes += bytes;
+        self.lru.push_back((media_id, pts_ticks, entry_gen));
+
+        self.evict_to_budget();
         self.compact_lru_if_needed();
     }
 

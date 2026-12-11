@@ -54,6 +54,39 @@ pub fn write_autosave(project: &Project, project_path: Option<&Path>) -> Result<
     Ok(dest)
 }
 
+pub fn remove_autosave(project_path: Option<&Path>) {
+    let dest = autosave_path(project_path);
+    if let Err(e) = std::fs::remove_file(&dest)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        let _ = e;
+    }
+}
+
+/// Returns the `.autosave` path when a recoverable autosave exists that is newer than
+/// `project_path` (or any untitled autosave when `project_path` is `None`).
+pub fn has_newer_autosave(project_path: Option<&Path>) -> Option<PathBuf> {
+    let auto = autosave_path(project_path);
+    let auto_meta = std::fs::metadata(&auto).ok()?;
+    if !auto_meta.is_file() || auto_meta.len() == 0 {
+        return None;
+    }
+    match project_path {
+        Some(main_path) => {
+            let auto_mtime = auto_meta.modified().ok();
+            let main_mtime = std::fs::metadata(main_path)
+                .ok()
+                .and_then(|m| m.modified().ok());
+            match (auto_mtime, main_mtime) {
+                (Some(am), Some(mm)) if am > mm => Some(auto),
+                (Some(_), None) => Some(auto),
+                _ => None,
+            }
+        }
+        None => Some(auto),
+    }
+}
+
 pub fn migrate_ron(input: &str) -> Result<Project, IoError> {
     // Attempt v1 direct parse first; if schema v0 existed without `version`, migrate it.
     match ron::from_str::<Project>(input) {
@@ -90,7 +123,9 @@ fn atomic_write(dest: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
     {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = dest.with_extension("kadr.tmp");
+    let mut tmp_os = dest.as_os_str().to_os_string();
+    tmp_os.push(".tmp");
+    let tmp = PathBuf::from(tmp_os);
     std::fs::write(&tmp, bytes)?;
     std::fs::rename(&tmp, dest)?;
     Ok(())

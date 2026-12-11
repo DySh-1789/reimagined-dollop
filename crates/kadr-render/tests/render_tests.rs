@@ -484,3 +484,75 @@ fn lazy_targets_and_reused_yuv_readback_buffers() {
         "expected Y buffer reuse without realloc"
     );
 }
+
+#[test]
+fn compact_8unorm_compositor_mode_preserves_colors_and_switches_cleanly() {
+    let Some(ctx) = require_gpu() else {
+        return;
+    };
+    let mut comp =
+        Compositor::new_with_precision(ctx.clone(), 64, 64, CompositorPrecision::Compact8Unorm);
+    assert_eq!(comp.precision(), CompositorPrecision::Compact8Unorm);
+
+    let red = VideoFrame {
+        width: 64,
+        height: 64,
+        pts: Time::ZERO,
+        format: PixelFormat::Rgba8,
+        color: ColorInfo::default(),
+        planes: vec![Plane {
+            data: [255u8, 0, 0, 255].repeat(64 * 64),
+            stride: 64 * 4,
+        }],
+    };
+    let blue = VideoFrame {
+        width: 64,
+        height: 64,
+        pts: Time::ZERO,
+        format: PixelFormat::Rgba8,
+        color: ColorInfo::default(),
+        planes: vec![Plane {
+            data: [0u8, 0, 255, 255].repeat(64 * 64),
+            stride: 64 * 4,
+        }],
+    };
+
+    comp.render_to_preview(
+        64,
+        64,
+        &[RenderLayer::Transition {
+            left: LayerClipInput {
+                frame: &red,
+                transform: Transform::default(),
+                base_rotation_deg: 0,
+                opacity: 1.0,
+                color_adjust: (0.0, 1.0, 1.0),
+            },
+            right: LayerClipInput {
+                frame: &blue,
+                transform: Transform::default(),
+                base_rotation_deg: 0,
+                opacity: 1.0,
+                color_adjust: (0.0, 1.0, 1.0),
+            },
+            progress: 0.5,
+            kind: TransitionKind::CrossDissolve,
+        }],
+    );
+
+    let px = readback_rgba8(&ctx, comp.preview_texture(), 64, 64).unwrap();
+    let idx = (32 * 64 + 32) * 4;
+    assert!(
+        (px[idx] as i32 - 188).abs() <= 6
+            && px[idx + 1] <= 3
+            && (px[idx + 2] as i32 - 188).abs() <= 6,
+        "compact 8unorm dissolve 50% got {:?}",
+        &px[idx..idx + 4]
+    );
+
+    if ctx.supports_rgba16float {
+        comp.set_precision(CompositorPrecision::Linear16Float);
+        assert_eq!(comp.precision(), CompositorPrecision::Linear16Float);
+        comp.render_to_preview(64, 64, &[]);
+    }
+}

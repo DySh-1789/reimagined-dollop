@@ -47,12 +47,20 @@ pub fn available_h264_encoders(preference: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// Computes a resolution- and FPS-scaled default video bitrate in bits/sec (~9 Mbps for 1080p30,
+/// ~18 Mbps for 1080p60, ~37 Mbps for 4K30) for encoders that do not use CRF/CQ.
+pub fn recommended_bitrate_bps(width: u32, height: u32, fps: Rational) -> usize {
+    let pixels_per_sec = (width.max(2) as f64) * (height.max(2) as f64) * fps.as_f64().max(1.0);
+    ((pixels_per_sec * 0.15).round() as usize).clamp(2_000_000, 80_000_000)
+}
+
 pub struct Mp4Encoder {
     octx: format::context::Output,
     v_stream_idx: usize,
     v_encoder: encoder::Video,
     v_enc_tb: ffmpeg_next::Rational,
     v_ost_tb: ffmpeg_next::Rational,
+    v_pix_fmt: format::Pixel,
     v_frame: frame::Video,
     a_stream_idx: usize,
     a_encoder: encoder::Audio,
@@ -75,7 +83,7 @@ impl Mp4Encoder {
         let global_header = octx.format().flags().contains(format::Flags::GLOBAL_HEADER);
 
         // 1. Open video encoder using preference chain
-        let (v_codec, v_opened, encoder_name) = open_video_encoder(cfg, global_header)?;
+        let (v_codec, v_opened, v_pix_fmt, encoder_name) = open_video_encoder(cfg, global_header)?;
         let mut v_ost = octx.add_stream(v_codec)?;
         let v_stream_idx = v_ost.index();
         v_ost.set_parameters(&v_opened);
@@ -110,7 +118,7 @@ impl Mp4Encoder {
 
         let v_ost_tb = octx.stream(v_stream_idx).unwrap().time_base();
         let a_ost_tb = octx.stream(a_stream_idx).unwrap().time_base();
-        let v_frame = frame::Video::new(format::Pixel::YUV420P, cfg.width, cfg.height);
+        let v_frame = frame::Video::new(v_pix_fmt, cfg.width, cfg.height);
         let mut a_frame = frame::Audio::new(
             format::Sample::F32(format::sample::Type::Planar),
             a_frame_size,
@@ -124,6 +132,7 @@ impl Mp4Encoder {
             v_encoder: v_opened,
             v_enc_tb,
             v_ost_tb,
+            v_pix_fmt,
             v_frame,
             a_stream_idx,
             a_encoder: a_opened,
@@ -166,8 +175,19 @@ impl Mp4Encoder {
         );
         let cw = self.width.div_ceil(2) as usize;
         let ch = self.height.div_ceil(2) as usize;
-        copy_into_ff_plane(u, cw, ch, self.v_frame.stride(1), self.v_frame.data_mut(1));
-        copy_into_ff_plane(v, cw, ch, self.v_frame.stride(2), self.v_frame.data_mut(2));
+        if self.v_pix_fmt == format::Pixel::NV12 {
+            pack_uv_into_nv12(
+                u,
+                v,
+                cw,
+                ch,
+                self.v_frame.stride(1),
+                self.v_frame.data_mut(1),
+            );
+        } else {
+            copy_into_ff_plane(u, cw, ch, self.v_frame.stride(1), self.v_frame.data_mut(1));
+            copy_into_ff_plane(v, cw, ch, self.v_frame.stride(2), self.v_frame.data_mut(2));
+        }
         self.v_frame.set_pts(Some(frame_index));
 
         self.v_encoder.send_frame(&self.v_frame)?;
@@ -325,60 +345,112 @@ fn copy_into_ff_plane(
     }
 }
 
+fn pack_uv_into_nv12(u: &[u8], v: &[u8], cw: usize, ch: usize, dst_stride: usize, dst: &mut [u8]) {
+    for r in 0..ch {
+        let s0 = r * cw;
+        let d0 = r * dst_stride;
+        if s0 + cw > u.len() || s0 + cw > v.len() || d0 + cw * 2 > dst.len() {
+            continue;
+        }
+        let u_row = &u[s0..s0 + cw];
+        let v_row = &v[s0..s0 + cw];
+        let dst_row = &mut dst[d0..d0 + cw * 2];
+        for i in 0..cw {
+            dst_row[i * 2] = u_row[i];
+            dst_row[i * 2 + 1] = v_row[i];
+        }
+    }
+}
+
+fn candidate_pixel_formats(codec: &ffmpeg_next::Codec, name: &str) -> Vec<format::Pixel> {
+    let hw_prefers_nv12 = matches!(
+        name,
+        "h264_mf" | "h264_qsv" | "h264_videotoolbox" | "h264_nvenc" | "h264_vaapi"
+    );
+    let order = if hw_prefers_nv12 {
+        [format::Pixel::NV12, format::Pixel::YUV420P]
+    } else {
+        [format::Pixel::YUV420P, format::Pixel::NV12]
+    };
+
+    if let Ok(v) = codec.video()
+        && let Some(formats) = v.formats()
+    {
+        let supported: Vec<format::Pixel> = formats.collect();
+        let filtered: Vec<format::Pixel> = order
+            .iter()
+            .copied()
+            .filter(|f| supported.contains(f))
+            .collect();
+        if !filtered.is_empty() {
+            return filtered;
+        }
+        // Codecs like h264_vaapi may advertise only hardware surface formats (e.g. VAAPI)
+        // when opened without a hw_frames_ctx; still allow NV12/YUV420P fallback or fail fast.
+        if name == "h264_vaapi" && !supported.is_empty() {
+            return Vec::new();
+        }
+    }
+    order.to_vec()
+}
+
 fn open_video_encoder(
     cfg: &ExportCodecConfig,
     global_header: bool,
-) -> Result<(ffmpeg_next::Codec, encoder::Video, String), MediaError> {
+) -> Result<(ffmpeg_next::Codec, encoder::Video, format::Pixel, String), MediaError> {
     let mut last_err = None;
     for name in &cfg.encoder_preference {
         let Some(c) = encoder::find_by_name(name) else {
             continue;
         };
-        let ctx = codec::context::Context::new_with_codec(c);
-        let Ok(mut enc) = ctx.encoder().video() else {
-            continue;
-        };
-        enc.set_width(cfg.width);
-        enc.set_height(cfg.height);
-        enc.set_format(format::Pixel::YUV420P);
-        let fps_rat = ffmpeg_next::Rational(cfg.fps.num as i32, cfg.fps.den as i32);
-        enc.set_frame_rate(Some(fps_rat));
-        enc.set_time_base(ffmpeg_next::Rational(
-            cfg.fps.den as i32,
-            cfg.fps.num as i32,
-        ));
-        enc.set_gop((cfg.fps.as_f64().round() as u32).max(1) * 2);
-        enc.set_colorspace(color::Space::BT709);
-        enc.set_color_range(color::Range::MPEG);
-        enc.set_color_primaries(color::Primaries::BT709);
-        enc.set_color_transfer_characteristic(color::TransferCharacteristic::BT709);
-        if let Some(kbps) = cfg.bitrate_kbps {
-            enc.set_bit_rate((kbps as usize) * 1000);
-        } else if name != "libx264" && name != "h264_nvenc" {
-            enc.set_bit_rate(6_000_000);
-        }
-        if global_header {
-            enc.set_flags(codec::Flags::GLOBAL_HEADER);
-        }
-
-        let mut opts = Dictionary::new();
-        if name == "libx264" {
-            opts.set("preset", &cfg.preset);
-            if cfg.bitrate_kbps.is_none() {
-                opts.set("crf", &cfg.crf.to_string());
+        let pix_candidates = candidate_pixel_formats(&c, name);
+        for pix_fmt in pix_candidates {
+            let ctx = codec::context::Context::new_with_codec(c);
+            let Ok(mut enc) = ctx.encoder().video() else {
+                continue;
+            };
+            enc.set_width(cfg.width);
+            enc.set_height(cfg.height);
+            enc.set_format(pix_fmt);
+            let fps_rat = ffmpeg_next::Rational(cfg.fps.num as i32, cfg.fps.den as i32);
+            enc.set_frame_rate(Some(fps_rat));
+            enc.set_time_base(ffmpeg_next::Rational(
+                cfg.fps.den as i32,
+                cfg.fps.num as i32,
+            ));
+            enc.set_gop((cfg.fps.as_f64().round() as u32).max(1) * 2);
+            enc.set_colorspace(color::Space::BT709);
+            enc.set_color_range(color::Range::MPEG);
+            enc.set_color_primaries(color::Primaries::BT709);
+            enc.set_color_transfer_characteristic(color::TransferCharacteristic::BT709);
+            if let Some(kbps) = cfg.bitrate_kbps {
+                enc.set_bit_rate((kbps as usize) * 1000);
+            } else if name != "libx264" && name != "h264_nvenc" {
+                enc.set_bit_rate(recommended_bitrate_bps(cfg.width, cfg.height, cfg.fps));
             }
-        } else if name == "h264_nvenc" {
-            opts.set("preset", "p4");
-            if cfg.bitrate_kbps.is_none() {
-                opts.set("cq", &cfg.crf.to_string());
+            if global_header {
+                enc.set_flags(codec::Flags::GLOBAL_HEADER);
             }
-        }
 
-        match enc.open_with(opts) {
-            Ok(opened) => return Ok((c, opened, name.clone())),
-            Err(e) => {
-                tracing::debug!("encoder candidate {name} failed to open: {e}");
-                last_err = Some(e);
+            let mut opts = Dictionary::new();
+            if name == "libx264" {
+                opts.set("preset", &cfg.preset);
+                if cfg.bitrate_kbps.is_none() {
+                    opts.set("crf", &cfg.crf.to_string());
+                }
+            } else if name == "h264_nvenc" {
+                opts.set("preset", "p4");
+                if cfg.bitrate_kbps.is_none() {
+                    opts.set("cq", &cfg.crf.to_string());
+                }
+            }
+
+            match enc.open_with(opts) {
+                Ok(opened) => return Ok((c, opened, pix_fmt, name.clone())),
+                Err(e) => {
+                    tracing::debug!("encoder candidate {name} ({pix_fmt:?}) failed to open: {e}");
+                    last_err = Some(e);
+                }
             }
         }
     }

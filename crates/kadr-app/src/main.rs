@@ -5,6 +5,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 mod app;
 mod dialogs;
+mod media_workers;
 mod panels;
 mod shortcuts;
 

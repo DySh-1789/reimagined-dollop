@@ -21,11 +21,36 @@ pub enum RenderError {
 pub struct GpuContext {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
+    pub supports_rgba16float: bool,
+}
+
+pub fn adapter_supports_rgba16float(adapter: &wgpu::Adapter) -> bool {
+    let f = adapter.get_texture_format_features(wgpu::TextureFormat::Rgba16Float);
+    f.allowed_usages
+        .contains(wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING)
+        && f.flags
+            .contains(wgpu::TextureFormatFeatureFlags::FILTERABLE)
 }
 
 impl GpuContext {
     pub fn from_shared(device: wgpu::Device, queue: wgpu::Queue) -> Self {
-        Self { device, queue }
+        Self {
+            device,
+            queue,
+            supports_rgba16float: true,
+        }
+    }
+
+    pub fn from_shared_with_adapter(
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        adapter: &wgpu::Adapter,
+    ) -> Self {
+        Self {
+            device,
+            queue,
+            supports_rgba16float: adapter_supports_rgba16float(adapter),
+        }
     }
 
     pub fn new_headless() -> Result<Self, RenderError> {
@@ -48,8 +73,30 @@ impl GpuContext {
                 }
             };
 
+        let supports_rgba16float = adapter_supports_rgba16float(&adapter);
+        let adapter_limits = adapter.limits();
+        let adaptive_limits = wgpu::Limits::default().or_worse_values_from(&adapter_limits);
         let (device, queue) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))?;
-        Ok(Self { device, queue })
+            match pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some("kadr_headless_device"),
+                required_limits: adaptive_limits,
+                ..Default::default()
+            })) {
+                Ok(pair) => pair,
+                Err(_) => {
+                    let dl =
+                        wgpu::Limits::downlevel_defaults().or_worse_values_from(&adapter_limits);
+                    pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                        label: Some("kadr_headless_downlevel_device"),
+                        required_limits: dl,
+                        ..Default::default()
+                    }))?
+                }
+            };
+        Ok(Self {
+            device,
+            queue,
+            supports_rgba16float,
+        })
     }
 }

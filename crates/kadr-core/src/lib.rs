@@ -1,3 +1,4 @@
+pub mod budget;
 pub mod clip;
 pub mod command;
 pub mod frame;
@@ -8,6 +9,7 @@ pub mod time;
 pub mod timeline;
 pub mod transition;
 
+pub use budget::{MemoryBudget, MemoryBudgetPreset};
 pub use clip::{Clip, ClipAudio, ClipId, EffectId, EffectInstance, EffectKind, LinkId, Transform};
 pub use command::{
     AddClips, AddTrack, AddTransition, ClipMove, ClipPropsSnapshot, Command, EditError, History,
@@ -15,7 +17,10 @@ pub use command::{
     SetClipProps, SetTrackFlags, SetTransitionDuration, SplitAt, TrimClip, TrimEdge, UnlinkClips,
 };
 pub use frame::{PixelFormat, Plane, VideoFrame};
-pub use io::{IoError, autosave_path, load_project, migrate_ron, save_project, write_autosave};
+pub use io::{
+    IoError, autosave_path, has_newer_autosave, load_project, migrate_ron, remove_autosave,
+    save_project, write_autosave,
+};
 pub use media::{
     AudioStreamInfo, ColorInfo, ColorRange, ColorSpace, MediaAsset, MediaId, MediaPool,
     StreamIndex, VideoStreamInfo,

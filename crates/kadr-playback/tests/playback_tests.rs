@@ -178,10 +178,10 @@ fn same_file_transition_and_media_removal_purges_frame_cache() {
     );
 
     // Removing the asset from project must purge its decoded frames from FrameCache
-    assert!(engine.frame_cache().lock().unwrap().total_bytes() > 0);
+    assert!(engine.frame_cache().lock().total_bytes() > 0);
     let empty_proj = Project::new("empty");
     engine.sync_project(&empty_proj);
-    assert_eq!(engine.frame_cache().lock().unwrap().total_bytes(), 0);
+    assert_eq!(engine.frame_cache().lock().total_bytes(), 0);
 }
 
 #[test]
@@ -223,7 +223,7 @@ fn unused_pool_assets_spawn_no_workers_and_export_release_recovers() {
     // Release caches for export -> drops workers & frame cache cleanly
     engine.release_caches_for_export();
     assert_eq!(engine.active_worker_count(), 0);
-    assert_eq!(engine.frame_cache().lock().unwrap().total_bytes(), 0);
+    assert_eq!(engine.frame_cache().lock().total_bytes(), 0);
 
     // Seeking afterward automatically restores workers
     engine.seek(Time::from_secs_f64(0.2));
@@ -301,4 +301,68 @@ fn distant_timeline_clips_do_not_eagerly_spawn_workers_and_audio_chunks_load_laz
     // Release clears audio chunk cache cleanly
     engine.release_caches_for_export();
     assert_eq!(engine.audio_cache_bytes(), 0);
+}
+
+#[test]
+fn memory_budget_and_missing_media_resilience() {
+    let mut proj = Project::new("budget_missing");
+    let v1 = proj.timeline.video_tracks[0].id;
+    let fake_id = MediaId::new();
+    proj.media.insert(MediaAsset {
+        id: fake_id,
+        name: "deleted.mp4".into(),
+        path: PathBuf::from("/nonexistent/path/deleted.mp4"),
+        duration: Time::from_secs_f64(2.0),
+        is_image: false,
+        video: Some(VideoStreamInfo {
+            stream_index: StreamIndex(0),
+            width: 320,
+            height: 180,
+            fps: Rational::fps(30, 1),
+            is_vfr: false,
+            color: ColorInfo::default(),
+            rotation_deg: 0,
+        }),
+        audio: None,
+    });
+    let mut hist = History::new();
+    hist.execute(
+        &mut proj,
+        Box::new(AddClips::new(vec![(
+            v1,
+            Clip::new(
+                fake_id,
+                StreamIndex(0),
+                Time::ZERO,
+                Time::ZERO,
+                Time::from_secs_f64(2.0),
+            ),
+        )])),
+    )
+    .unwrap();
+
+    let mut engine = PlaybackEngine::new_with_budget(
+        proj,
+        Box::new(NullSink::new(48_000)),
+        Arc::new(|| {}),
+        MemoryBudgetPreset::Low.budget(),
+    );
+    assert_eq!(engine.active_worker_count(), 0);
+    assert_eq!(
+        engine.memory_budget().frame_cache_bytes,
+        MemoryBudgetPreset::Low.budget().frame_cache_bytes
+    );
+    engine.seek(Time::from_secs_f64(0.5));
+    engine.tick();
+    assert_eq!(engine.active_worker_count(), 0);
+
+    engine.set_memory_budget(MemoryBudgetPreset::High.budget());
+    assert_eq!(
+        engine.memory_budget().max_active_video_workers,
+        MemoryBudgetPreset::High.budget().max_active_video_workers
+    );
+    assert_eq!(
+        engine.frame_cache().lock().max_bytes(),
+        MemoryBudgetPreset::High.budget().frame_cache_bytes
+    );
 }

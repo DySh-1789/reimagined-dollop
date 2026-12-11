@@ -6,7 +6,8 @@ use kadr_media::{
     load_image_frame_capped,
 };
 use kadr_render::{
-    Compositor, GpuContext, LayerClipInput, RenderError, RenderLayer, Yuv420pPlanes, YuvReadback,
+    Compositor, CompositorPrecision, GpuContext, LayerClipInput, RenderError, RenderLayer,
+    Yuv420pPlanes, YuvReadback,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -24,6 +25,8 @@ pub enum ExportError {
     Render(#[from] RenderError),
     #[error("export cancelled by user")]
     Cancelled,
+    #[error("missing media file '{name}' at {path}")]
+    MissingMedia { name: String, path: String },
     #[error("i/o error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -89,6 +92,7 @@ pub struct ExportSettings {
     pub bitrate_kbps: Option<u32>,
     pub video_preset: String,
     pub encoder_preference: Vec<String>,
+    pub compact_vram: bool,
 }
 
 impl ExportSettings {
@@ -110,6 +114,7 @@ impl ExportSettings {
             bitrate_kbps: def.bitrate_kbps,
             video_preset: def.preset,
             encoder_preference: def.encoder_preference,
+            compact_vram: false,
         }
     }
 
@@ -129,6 +134,7 @@ pub struct ExportProgress {
     pub total_frames: u64,
     pub fraction: f32,
     pub eta_secs: f64,
+    pub encoder_name: Option<String>,
     pub done: bool,
     pub error: Option<String>,
 }
@@ -171,6 +177,7 @@ pub fn spawn_export(project: Project, settings: ExportSettings) -> ExportHandle 
                     total_frames: 1,
                     fraction: 0.0,
                     eta_secs: 0.0,
+                    encoder_name: None,
                     done: true,
                     error: Some(e.to_string()),
                 });
@@ -192,6 +199,24 @@ pub fn export_project_sync(
     cancel: &AtomicBool,
     progress_tx: Option<&Sender<ExportProgress>>,
 ) -> Result<(), ExportError> {
+    // Verify all referenced timeline media files exist before starting GPU/encoder setup.
+    for trk in project
+        .timeline
+        .visible_video_tracks()
+        .chain(project.timeline.audible_audio_tracks())
+    {
+        for clip in &trk.clips {
+            if let Some(asset) = project.media.get(clip.source)
+                && !asset.path.exists()
+            {
+                return Err(ExportError::MissingMedia {
+                    name: asset.name.clone(),
+                    path: asset.path.display().to_string(),
+                });
+            }
+        }
+    }
+
     if let Some(parent) = settings.output_path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -202,7 +227,13 @@ pub fn export_project_sync(
     let total_frames = dur.to_frame_round(settings.fps).max(1) as u64;
 
     let gpu = GpuContext::new_headless()?;
-    let mut compositor = Compositor::new(gpu.clone(), settings.width, settings.height);
+    let precision = if settings.compact_vram {
+        CompositorPrecision::Compact8Unorm
+    } else {
+        CompositorPrecision::Linear16Float
+    };
+    let mut compositor =
+        Compositor::new_with_precision(gpu.clone(), settings.width, settings.height, precision);
     let mut yuv_rb = YuvReadback::new(&gpu.device);
 
     let codec_cfg = ExportCodecConfig {
@@ -216,13 +247,25 @@ pub fn export_project_sync(
         encoder_preference: settings.encoder_preference.clone(),
     };
     let mut encoder = Mp4Encoder::create(&settings.output_path, &codec_cfg)?;
+    let opened_encoder = encoder.encoder_name().to_string();
     tracing::info!(
         "starting export {}x{}@{} using {}",
         settings.width,
         settings.height,
         settings.fps.as_f64(),
-        encoder.encoder_name()
+        opened_encoder
     );
+    if let Some(tx) = progress_tx {
+        let _ = tx.send(ExportProgress {
+            current_frame: 0,
+            total_frames,
+            fraction: 0.0,
+            eta_secs: 0.0,
+            encoder_name: Some(opened_encoder.clone()),
+            done: false,
+            error: None,
+        });
+    }
 
     // Compute effective end times for visible video clips, images, and audible audio clips so
     // decoders & decoded images are opened lazily and dropped as soon as their last clip finishes.
@@ -369,6 +412,7 @@ pub fn export_project_sync(
                 total_frames,
                 fraction: frac,
                 eta_secs: eta,
+                encoder_name: Some(opened_encoder.clone()),
                 done: false,
                 error: None,
             });
@@ -610,6 +654,7 @@ pub fn export_project_sync(
             total_frames,
             fraction: 1.0,
             eta_secs: 0.0,
+            encoder_name: Some(opened_encoder),
             done: true,
             error: None,
         });

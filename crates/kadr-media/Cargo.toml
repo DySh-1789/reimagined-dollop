@@ -10,6 +10,7 @@ ffmpeg-next.workspace = true
 image.workspace = true
 kadr-audio.workspace = true
 kadr-core.workspace = true
+parking_lot.workspace = true
 rayon.workspace = true
 ron.workspace = true
 serde.workspace = true

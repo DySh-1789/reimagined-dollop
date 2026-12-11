@@ -1,19 +1,21 @@
 use crate::dialogs::export::{self, ExportDialogEvent, ExportDialogState};
-use crate::panels::{self, AppAction, PoolTab, timeline::TimelineViewState};
+use crate::media_workers::MediaWorkerPool;
+use crate::panels::{
+    self, AppAction, PoolTab, preview::PreviewQuality, timeline::TimelineViewState,
+};
 use crate::shortcuts::{self, ShortcutAction};
-use crossbeam_channel::{Receiver, Sender, unbounded};
 use eframe::egui_wgpu;
 use egui::{Color32, ColorImage, TextureHandle, TextureOptions};
-use kadr_audio::{WaveformCache, WaveformPeaks};
+use kadr_audio::WaveformCache;
 use kadr_core::{
-    AddClips, Clip, ClipId, Command, History, LinkId, MediaAsset, MediaId, Project, Rational,
-    RemoveClips, RemoveTransition, SplitAt, Time, Track, TrackId, TrackKind, TransitionId,
-    autosave_path, load_project, save_project, write_autosave,
+    AddClips, Clip, ClipId, Command, History, LinkId, MediaId, MemoryBudgetPreset, Project,
+    Rational, RemoveClips, RemoveTransition, SplitAt, Time, Track, TrackId, TrackKind,
+    TransitionId, has_newer_autosave, load_project, remove_autosave, save_project, write_autosave,
 };
-use kadr_media::{Thumbnail, load_or_generate_thumbnail, load_or_generate_waveform, probe};
+use kadr_media::probe;
 use kadr_playback::{PlaybackEngine, PlaybackState};
-use kadr_render::{Compositor, GpuContext, wgpu};
-use std::collections::HashMap;
+use kadr_render::{Compositor, CompositorPrecision, GpuContext, wgpu};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -32,6 +34,11 @@ struct ScreenshotRunner {
     done: Arc<AtomicBool>,
 }
 
+struct RecoveryPrompt {
+    main_path: Option<PathBuf>,
+    autosave_path: PathBuf,
+}
+
 pub struct KadrApp {
     project: Project,
     project_path: Option<PathBuf>,
@@ -42,24 +49,25 @@ pub struct KadrApp {
     preview_tex_id: egui::TextureId,
     preview_dims: (u32, u32),
     preview_target_dims: (u32, u32),
+    preview_quality: PreviewQuality,
+    memory_preset: MemoryBudgetPreset,
+    compact_vram: bool,
 
     thumbnails: HashMap<MediaId, TextureHandle>,
-    thumb_tx: Sender<(MediaId, Thumbnail)>,
-    thumb_rx: Receiver<(MediaId, Thumbnail)>,
-
     waveforms: WaveformCache,
-    wave_tx: Sender<(MediaId, WaveformPeaks)>,
-    wave_rx: Receiver<(MediaId, WaveformPeaks)>,
-    import_tx: Sender<Result<MediaAsset, (PathBuf, String)>>,
-    import_rx: Receiver<Result<MediaAsset, (PathBuf, String)>>,
+    missing_media: HashSet<MediaId>,
+    media_workers: MediaWorkerPool,
 
     pool_tab: PoolTab,
     selected_clip: Option<ClipId>,
     selected_transition: Option<(TrackId, TransitionId)>,
     timeline_state: TimelineViewState,
     export_dialog: Option<ExportDialogState>,
+    recovery_prompt: Option<RecoveryPrompt>,
 
     status_msg: Option<(String, Instant)>,
+    autosave_dirty: bool,
+    autosave_in_flight: Arc<AtomicBool>,
     last_autosave: Instant,
     last_rendered_hash: u64,
     last_rendered_rev: u64,
@@ -69,6 +77,22 @@ pub struct KadrApp {
 impl KadrApp {
     pub fn new(cc: &eframe::CreationContext<'_>, cli: CliOptions) -> Self {
         configure_dark_theme(&cc.egui_ctx);
+
+        let memory_preset = cc
+            .storage
+            .and_then(|s| s.get_string("kadr_ram_preset"))
+            .and_then(|v| MemoryBudgetPreset::from_key(&v))
+            .unwrap_or_default();
+        let compact_vram_pref = cc
+            .storage
+            .and_then(|s| s.get_string("kadr_compact_vram"))
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or_else(|| memory_preset.budget().compact_vram);
+        let preview_quality = cc
+            .storage
+            .and_then(|s| s.get_string("kadr_preview_quality"))
+            .and_then(|v| PreviewQuality::from_key(&v))
+            .unwrap_or_default();
 
         let render_state = cc
             .wgpu_render_state
@@ -91,14 +115,26 @@ impl KadrApp {
             project = Project::new(project.name);
         }
 
-        let gpu = GpuContext::from_shared(render_state.device.clone(), render_state.queue.clone());
+        let gpu = GpuContext::from_shared_with_adapter(
+            render_state.device.clone(),
+            render_state.queue.clone(),
+            &render_state.adapter,
+        );
+        let compact_vram = compact_vram_pref || !gpu.supports_rgba16float;
+        let precision = if compact_vram {
+            CompositorPrecision::Compact8Unorm
+        } else {
+            CompositorPrecision::Linear16Float
+        };
         let init_dims = panels::preview::compute_preview_target_dims(
             project.settings.width,
             project.settings.height,
             960,
             540,
+            preview_quality.scale(),
         );
-        let mut compositor = Compositor::new(gpu, init_dims.0, init_dims.1);
+        let mut compositor =
+            Compositor::new_with_precision(gpu, init_dims.0, init_dims.1, precision);
         compositor.render_to_preview(init_dims.0, init_dims.1, &[]);
 
         let preview_tex_id = render_state.renderer.write().register_native_texture(
@@ -110,17 +146,17 @@ impl KadrApp {
 
         let ctx_clone = cc.egui_ctx.clone();
         let repaint = Arc::new(move || ctx_clone.request_repaint());
-        let mut playback = PlaybackEngine::with_default_audio_or_null(project.clone(), repaint);
+        let mut playback = PlaybackEngine::with_default_audio_or_null_budget(
+            project.clone(),
+            repaint,
+            memory_preset.budget(),
+        );
 
         if let Some(seek_s) = cli.seek_secs {
             playback.seek(Time::from_secs_f64(seek_s));
         } else if project.timeline.duration() > Time::ZERO {
             playback.seek(Time::ZERO);
         }
-
-        let (thumb_tx, thumb_rx) = unbounded();
-        let (wave_tx, wave_rx) = unbounded();
-        let (import_tx, import_rx) = unbounded();
 
         let initial_clip = if cli.open_project.is_some() {
             project
@@ -133,7 +169,16 @@ impl KadrApp {
             None
         };
 
-        let app = Self {
+        let recovery_prompt = if cli.screenshot_path.is_none() {
+            has_newer_autosave(cli.open_project.as_deref()).map(|autosave| RecoveryPrompt {
+                main_path: cli.open_project.clone(),
+                autosave_path: autosave,
+            })
+        } else {
+            None
+        };
+
+        let mut app = Self {
             project,
             project_path: cli.open_project,
             history: History::new(),
@@ -143,20 +188,22 @@ impl KadrApp {
             preview_tex_id,
             preview_dims,
             preview_target_dims: init_dims,
+            preview_quality,
+            memory_preset,
+            compact_vram,
             thumbnails: HashMap::new(),
-            thumb_tx,
-            thumb_rx,
             waveforms: WaveformCache::default(),
-            wave_tx,
-            wave_rx,
-            import_tx,
-            import_rx,
+            missing_media: HashSet::new(),
+            media_workers: MediaWorkerPool::new(),
             pool_tab: PoolTab::Media,
             selected_clip: initial_clip,
             selected_transition: None,
             timeline_state: TimelineViewState::default(),
             export_dialog: None,
+            recovery_prompt,
             status_msg: None,
+            autosave_dirty: false,
+            autosave_in_flight: Arc::new(AtomicBool::new(false)),
             last_autosave: Instant::now(),
             last_rendered_hash: u64::MAX,
             last_rendered_rev: u64::MAX,
@@ -168,7 +215,9 @@ impl KadrApp {
             }),
         };
 
-        // Trigger background thumbnail/waveform generation for any pre-loaded project assets
+        app.refresh_missing_media();
+
+        // Trigger bounded background thumbnail/waveform generation for any pre-loaded project assets
         for asset in app
             .project
             .media
@@ -177,7 +226,9 @@ impl KadrApp {
             .cloned()
             .collect::<Vec<_>>()
         {
-            app.spawn_asset_analysis(cc.egui_ctx.clone(), asset);
+            if !app.missing_media.contains(&asset.id) {
+                app.spawn_asset_analysis(cc.egui_ctx.clone(), asset);
+            }
         }
         app
     }
@@ -186,12 +237,30 @@ impl KadrApp {
         self.status_msg = Some((msg.into(), Instant::now()));
     }
 
+    fn refresh_missing_media(&mut self) {
+        self.missing_media.clear();
+        for asset in self.project.media.assets.values() {
+            if !asset.path.exists() {
+                self.missing_media.insert(asset.id);
+            }
+        }
+        if !self.missing_media.is_empty() {
+            self.set_status(format!(
+                "{} media file(s) missing — see Media Pool to relocate",
+                self.missing_media.len()
+            ));
+        }
+    }
+
     fn sync_after_project_change(&mut self) {
         self.thumbnails
             .retain(|id, _| self.project.media.assets.contains_key(id));
         self.waveforms
             .entries
             .retain(|id, _| self.project.media.assets.contains_key(id));
+        self.missing_media
+            .retain(|id| self.project.media.assets.contains_key(id));
+        self.autosave_dirty = true;
         self.playback.sync_project(&self.project);
     }
 
@@ -207,27 +276,9 @@ impl KadrApp {
         }
     }
 
-    fn spawn_asset_analysis(&self, ctx: egui::Context, asset: MediaAsset) {
-        let t_tx = self.thumb_tx.clone();
-        let t_asset = asset.clone();
-        let t_ctx = ctx.clone();
-        rayon::spawn(move || {
-            if let Ok(thumb) = load_or_generate_thumbnail(&t_asset) {
-                let _ = t_tx.send((t_asset.id, thumb));
-                t_ctx.request_repaint();
-            }
-        });
-
-        if asset.audio.is_some() {
-            let w_tx = self.wave_tx.clone();
-            let sr = self.project.settings.sample_rate;
-            rayon::spawn(move || {
-                if let Ok(peaks) = load_or_generate_waveform(&asset, sr) {
-                    let _ = w_tx.send((asset.id, peaks));
-                    ctx.request_repaint();
-                }
-            });
-        }
+    fn spawn_asset_analysis(&self, ctx: egui::Context, asset: kadr_core::MediaAsset) {
+        self.media_workers
+            .enqueue_analysis(ctx, asset, self.project.settings.sample_rate);
     }
 
     fn import_paths(&mut self, ctx: &egui::Context, paths: &[PathBuf]) {
@@ -236,13 +287,7 @@ impl KadrApp {
         }
         self.set_status(format!("Importing {} file(s)...", paths.len()));
         for path in paths.iter().cloned() {
-            let tx = self.import_tx.clone();
-            let cb_ctx = ctx.clone();
-            rayon::spawn(move || {
-                let res = probe(&path).map_err(|e| (path, e.to_string()));
-                let _ = tx.send(res);
-                cb_ctx.request_repaint();
-            });
+            self.media_workers.enqueue_import(ctx.clone(), path);
         }
     }
 
@@ -416,9 +461,13 @@ impl KadrApp {
             self.project_path.clone()
         };
         if let Some(path) = dest {
+            let prev_path = self.project_path.clone();
             match save_project(&self.project, &path) {
                 Ok(()) => {
                     self.project_path = Some(path.clone());
+                    self.autosave_dirty = false;
+                    remove_autosave(prev_path.as_deref());
+                    remove_autosave(Some(&path));
                     self.set_status(format!("Saved {}", path.display()));
                 }
                 Err(e) => self.set_status(format!("Save error: {e}")),
@@ -432,6 +481,7 @@ impl KadrApp {
         project: Project,
         path: Option<PathBuf>,
     ) {
+        self.media_workers.cancel_pending_analyses();
         self.project = project;
         self.project_path = path;
         self.history.clear();
@@ -440,6 +490,9 @@ impl KadrApp {
         self.timeline_state = TimelineViewState::default();
         self.thumbnails.clear();
         self.waveforms.entries.clear();
+        self.autosave_dirty = false;
+        self.last_autosave = Instant::now();
+        self.refresh_missing_media();
         self.playback.pause();
         self.playback.sync_project(&self.project);
         self.playback.seek(Time::ZERO);
@@ -451,7 +504,9 @@ impl KadrApp {
             .cloned()
             .collect::<Vec<_>>()
         {
-            self.spawn_asset_analysis(ctx.clone(), asset);
+            if !self.missing_media.contains(&asset.id) {
+                self.spawn_asset_analysis(ctx.clone(), asset);
+            }
         }
     }
 
@@ -460,12 +515,25 @@ impl KadrApp {
             .add_filter("Kadr Project", &["kadr"])
             .pick_file()
         {
-            match load_project(&path) {
-                Ok(proj) => {
-                    self.reset_project_state(ctx, proj, Some(path.clone()));
-                    self.set_status(format!("Loaded {}", path.display()));
+            if let Some(auto) = has_newer_autosave(Some(&path)) {
+                match load_project(&path) {
+                    Ok(proj) => {
+                        self.reset_project_state(ctx, proj, Some(path.clone()));
+                        self.recovery_prompt = Some(RecoveryPrompt {
+                            main_path: Some(path),
+                            autosave_path: auto,
+                        });
+                    }
+                    Err(e) => self.set_status(format!("Open failed: {e}")),
                 }
-                Err(e) => self.set_status(format!("Open failed: {e}")),
+            } else {
+                match load_project(&path) {
+                    Ok(proj) => {
+                        self.reset_project_state(ctx, proj, Some(path.clone()));
+                        self.set_status(format!("Loaded {}", path.display()));
+                    }
+                    Err(e) => self.set_status(format!("Open failed: {e}")),
+                }
             }
         }
     }
@@ -476,13 +544,59 @@ impl KadrApp {
                 "Media Files",
                 &[
                     "mp4", "mov", "mkv", "webm", "avi", "wav", "mp3", "aac", "flac", "png", "jpg",
-                    "jpeg", "webp",
+                    "jpeg", "webp", "bmp",
                 ],
             )
             .pick_files()
         {
             self.import_paths(ctx, &files);
         }
+    }
+
+    fn relocate_asset(&mut self, ctx: &egui::Context, media_id: MediaId) {
+        let Some(existing_name) = self.project.media.get(media_id).map(|a| a.name.clone()) else {
+            return;
+        };
+        if let Some(new_path) = rfd::FileDialog::new()
+            .set_title(format!("Locate missing file: {existing_name}"))
+            .pick_file()
+        {
+            match probe(&new_path) {
+                Ok(probed) => {
+                    if let Some(asset) = self.project.media.assets.get_mut(&media_id) {
+                        asset.path = new_path;
+                        asset.name = probed.name;
+                    }
+                    self.refresh_missing_media();
+                    self.sync_after_project_change();
+                    if let Some(asset) = self.project.media.get(media_id).cloned() {
+                        self.spawn_asset_analysis(ctx.clone(), asset);
+                    }
+                    self.set_status(format!("Relocated {existing_name}"));
+                }
+                Err(e) => self.set_status(format!("Relocate failed: {e}")),
+            }
+        }
+    }
+
+    fn apply_memory_preset(&mut self, preset: MemoryBudgetPreset) {
+        self.memory_preset = preset;
+        let budget = preset.budget();
+        self.playback.set_memory_budget(budget);
+        self.set_compact_vram(budget.compact_vram);
+        self.set_status(format!("Memory preset: {}", preset.label()));
+    }
+
+    fn set_compact_vram(&mut self, compact: bool) {
+        let effective = compact || !self.compositor.context().supports_rgba16float;
+        self.compact_vram = effective;
+        let precision = if effective {
+            CompositorPrecision::Compact8Unorm
+        } else {
+            CompositorPrecision::Linear16Float
+        };
+        self.compositor.set_precision(precision);
+        self.last_rendered_hash = u64::MAX;
     }
 
     fn ensure_preview_updated(&mut self) {
@@ -551,7 +665,7 @@ impl KadrApp {
             ShortcutAction::Save => self.save_current_project(false),
             ShortcutAction::Open => self.open_project_dialog(ctx),
             ShortcutAction::Export => {
-                self.export_dialog = Some(ExportDialogState::new(&self.project));
+                self.export_dialog = Some(ExportDialogState::new(&self.project, self.compact_vram));
             }
             ShortcutAction::Import => self.open_import_dialog(ctx),
         }
@@ -562,8 +676,8 @@ impl eframe::App for KadrApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
 
-        // Drain async thumbnail / waveform completions (ignore assets already removed/undone)
-        while let Ok((id, thumb)) = self.thumb_rx.try_recv() {
+        // Drain bounded async thumbnail / waveform / import completions
+        while let Ok((id, thumb)) = self.media_workers.thumb_rx.try_recv() {
             if self.project.media.assets.contains_key(&id) {
                 let img = ColorImage::from_rgba_unmultiplied(
                     [thumb.width as usize, thumb.height as usize],
@@ -573,12 +687,12 @@ impl eframe::App for KadrApp {
                 self.thumbnails.insert(id, tex);
             }
         }
-        while let Ok((id, peaks)) = self.wave_rx.try_recv() {
+        while let Ok((id, peaks)) = self.media_workers.wave_rx.try_recv() {
             if self.project.media.assets.contains_key(&id) {
                 self.waveforms.entries.insert(id, peaks);
             }
         }
-        while let Ok(res) = self.import_rx.try_recv() {
+        while let Ok(res) = self.media_workers.import_rx.try_recv() {
             match res {
                 Ok(asset) => {
                     let name = asset.name.clone();
@@ -618,10 +732,25 @@ impl eframe::App for KadrApp {
             ctx.request_repaint_after(interval);
         }
 
-        // 60-second periodic autosave
-        if self.last_autosave.elapsed() >= Duration::from_secs(60) {
-            let _ = write_autosave(&self.project, self.project_path.as_deref());
+        // 60-second non-blocking periodic autosave (only when dirty and not already running)
+        if self.autosave_dirty
+            && self.last_autosave.elapsed() >= Duration::from_secs(60)
+            && self
+                .autosave_in_flight
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            self.autosave_dirty = false;
             self.last_autosave = Instant::now();
+            let proj_snapshot = self.project.clone();
+            let path_snapshot = self.project_path.clone();
+            let flag = Arc::clone(&self.autosave_in_flight);
+            rayon::spawn(move || {
+                if let Err(e) = write_autosave(&proj_snapshot, path_snapshot.as_deref()) {
+                    tracing::warn!("background autosave failed: {e}");
+                }
+                flag.store(false, Ordering::Release);
+            });
         }
 
         // Update GPU preview texture only when dirty
@@ -640,6 +769,7 @@ impl eframe::App for KadrApp {
                     ui.strong(egui::RichText::new("KADR").color(Color32::from_rgb(56, 189, 248)));
                     ui.separator();
                     if ui.button("New").clicked() {
+                        remove_autosave(self.project_path.as_deref());
                         self.reset_project_state(&ctx, Project::new("Untitled"), None);
                         self.set_status("New project created");
                     }
@@ -690,6 +820,7 @@ impl eframe::App for KadrApp {
                             for (label, w, h, fps) in [
                                 ("1080p 30fps", 1920, 1080, Rational::fps(30, 1)),
                                 ("1080p 60fps", 1920, 1080, Rational::fps(60, 1)),
+                                ("4K 30fps", 3840, 2160, Rational::fps(30, 1)),
                                 ("720p 30fps", 1280, 720, Rational::fps(30, 1)),
                                 (
                                     "Vertical 9:16 (1080x1920)",
@@ -702,17 +833,51 @@ impl eframe::App for KadrApp {
                                     self.project.settings.width = w;
                                     self.project.settings.height = h;
                                     self.project.settings.fps = fps;
+                                    self.autosave_dirty = true;
                                     self.playback.sync_project(&self.project);
                                 }
                             }
                         });
+
+                    let mut chosen_preset = self.memory_preset;
+                    egui::ComboBox::from_id_salt("ram_budget")
+                        .width(110.0)
+                        .selected_text(format!("RAM: {}", self.memory_preset.short_label()))
+                        .show_ui(ui, |ui| {
+                            for p in MemoryBudgetPreset::all() {
+                                ui.selectable_value(&mut chosen_preset, p, p.label());
+                            }
+                        })
+                        .response
+                        .on_hover_text("Cache & decoder worker memory budget");
+                    if chosen_preset != self.memory_preset {
+                        self.apply_memory_preset(chosen_preset);
+                    }
+
+                    let mut vram_8bit = self.compact_vram;
+                    let supports_16f = self.compositor.context().supports_rgba16float;
+                    if ui
+                        .add_enabled(
+                            supports_16f,
+                            egui::Checkbox::new(&mut vram_8bit, "8-bit VRAM"),
+                        )
+                        .on_hover_text(if supports_16f {
+                            "Use Rgba8UnormSrgb render targets (halves VRAM for <=2 GB iGPUs)"
+                        } else {
+                            "Adapter lacks float16 filtering; 8-bit VRAM mode active"
+                        })
+                        .changed()
+                    {
+                        self.set_compact_vram(vram_8bit);
+                    }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
                             .button(egui::RichText::new("Export MP4").strong())
                             .clicked()
                         {
-                            self.export_dialog = Some(ExportDialogState::new(&self.project));
+                            self.export_dialog =
+                                Some(ExportDialogState::new(&self.project, self.compact_vram));
                         }
                         if let Some((msg, when)) = &self.status_msg {
                             if when.elapsed() < Duration::from_secs(5) {
@@ -745,6 +910,7 @@ impl eframe::App for KadrApp {
                     &mut self.playback,
                     &self.thumbnails,
                     &self.waveforms,
+                    &self.missing_media,
                     self.selected_clip,
                     self.selected_transition,
                     &mut self.timeline_state,
@@ -779,6 +945,7 @@ impl eframe::App for KadrApp {
                     ui,
                     &self.project,
                     &self.thumbnails,
+                    &self.missing_media,
                     &mut self.pool_tab,
                     &mut actions,
                 );
@@ -815,6 +982,7 @@ impl eframe::App for KadrApp {
                     &self.project,
                     &mut self.playback,
                     self.preview_tex_id,
+                    &mut self.preview_quality,
                 );
             });
         if desired_preview_dims != self.preview_target_dims {
@@ -858,6 +1026,7 @@ impl eframe::App for KadrApp {
         for action in actions {
             match action {
                 AppAction::OpenImportDialog => self.open_import_dialog(&ctx),
+                AppAction::RelocateAsset(media_id) => self.relocate_asset(&ctx, media_id),
                 AppAction::AddAssetToTimeline {
                     asset_id,
                     target_track,
@@ -879,8 +1048,54 @@ impl eframe::App for KadrApp {
         // Export modal (flush playback caches while exporting so RAM does not double)
         match export::show(&ctx, &self.project, &mut self.export_dialog) {
             ExportDialogEvent::Started => self.playback.release_caches_for_export(),
-            ExportDialogEvent::Finished => self.playback.sync_project(&self.project),
+            ExportDialogEvent::Finished(enc_name) => {
+                self.playback.sync_project(&self.project);
+                if let Some(enc) = enc_name {
+                    self.set_status(format!("Export finished (encoder: {enc})"));
+                }
+            }
             ExportDialogEvent::None => {}
+        }
+
+        // Autosave recovery modal (on launch or opening a project with a newer .autosave)
+        if let Some(prompt) = self.recovery_prompt.take() {
+            let mut decision: Option<bool> = None;
+            egui::Window::new("Recover Autosave")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(&ctx, |ui| {
+                    ui.set_min_width(360.0);
+                    ui.label("A newer autosave file was found:");
+                    ui.monospace(prompt.autosave_path.display().to_string());
+                    ui.add_space(6.0);
+                    ui.label("Restore unsaved edits or discard the autosave?");
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Recover Autosave").clicked() {
+                            decision = Some(true);
+                        }
+                        if ui.button("Discard").clicked() {
+                            decision = Some(false);
+                        }
+                    });
+                });
+            match decision {
+                Some(true) => match load_project(&prompt.autosave_path) {
+                    Ok(proj) => {
+                        self.reset_project_state(&ctx, proj, prompt.main_path);
+                        self.autosave_dirty = true;
+                        self.set_status("Recovered autosave — save project to keep changes");
+                    }
+                    Err(e) => self.set_status(format!("Autosave load failed: {e}")),
+                },
+                Some(false) => {
+                    remove_autosave(prompt.main_path.as_deref());
+                }
+                None => {
+                    self.recovery_prompt = Some(prompt);
+                }
+            }
         }
 
         // Automated headless screenshot capture (for visual verification)
@@ -913,9 +1128,20 @@ impl eframe::App for KadrApp {
         }
     }
 
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        storage.set_string("kadr_ram_preset", self.memory_preset.as_key().to_string());
+        storage.set_string(
+            "kadr_compact_vram",
+            if self.compact_vram { "1" } else { "0" }.to_string(),
+        );
+        storage.set_string(
+            "kadr_preview_quality",
+            self.preview_quality.as_key().to_string(),
+        );
+    }
+
     fn on_exit(&mut self) {
-        let _ = write_autosave(&self.project, self.project_path.as_deref());
-        let _ = autosave_path(self.project_path.as_deref());
+        remove_autosave(self.project_path.as_deref());
     }
 }
 
