@@ -22,6 +22,11 @@ pub trait AudioSink: Send {
     fn set_playing(&mut self, playing: bool);
     fn reset_clock(&mut self, sample_pos: u64);
     fn take_producer(&mut self) -> Option<Producer<f32>>;
+    /// Optional `(seek_gen, ack_gen)` pair: while `seek_gen != ack_gen`, the audio feeder
+    /// must wait for the RT callback to finish draining stale samples before writing new audio.
+    fn flush_gate(&self) -> Option<(Arc<AtomicU64>, Arc<AtomicU64>)> {
+        None
+    }
     /// Advances software clock and drains queued samples (used by `NullSink`).
     fn advance(&mut self) {}
 }
@@ -31,7 +36,9 @@ pub struct CpalSink {
     sample_rate: u32,
     played_samples: Arc<AtomicU64>,
     playing: Arc<AtomicBool>,
-    flush_requested: Arc<AtomicBool>,
+    seek_gen: Arc<AtomicU64>,
+    ack_gen: Arc<AtomicU64>,
+    pending_clock_pos: Arc<AtomicU64>,
     producer: Option<Producer<f32>>,
 }
 
@@ -51,7 +58,9 @@ impl CpalSink {
         let (producer, consumer): (Producer<f32>, Consumer<f32>) = RingBuffer::new(ring_samples);
         let played_samples = Arc::new(AtomicU64::new(0));
         let playing = Arc::new(AtomicBool::new(false));
-        let flush_requested = Arc::new(AtomicBool::new(false));
+        let seek_gen = Arc::new(AtomicU64::new(0));
+        let ack_gen = Arc::new(AtomicU64::new(0));
+        let pending_clock_pos = Arc::new(AtomicU64::new(0));
 
         let stream = match sample_format {
             cpal::SampleFormat::F32 => build_stream_for_format::<f32>(
@@ -61,7 +70,9 @@ impl CpalSink {
                 consumer,
                 Arc::clone(&played_samples),
                 Arc::clone(&playing),
-                Arc::clone(&flush_requested),
+                Arc::clone(&seek_gen),
+                Arc::clone(&ack_gen),
+                Arc::clone(&pending_clock_pos),
             )?,
             cpal::SampleFormat::I16 => build_stream_for_format::<i16>(
                 &device,
@@ -70,7 +81,9 @@ impl CpalSink {
                 consumer,
                 Arc::clone(&played_samples),
                 Arc::clone(&playing),
-                Arc::clone(&flush_requested),
+                Arc::clone(&seek_gen),
+                Arc::clone(&ack_gen),
+                Arc::clone(&pending_clock_pos),
             )?,
             cpal::SampleFormat::U16 => build_stream_for_format::<u16>(
                 &device,
@@ -79,7 +92,9 @@ impl CpalSink {
                 consumer,
                 Arc::clone(&played_samples),
                 Arc::clone(&playing),
-                Arc::clone(&flush_requested),
+                Arc::clone(&seek_gen),
+                Arc::clone(&ack_gen),
+                Arc::clone(&pending_clock_pos),
             )?,
             cpal::SampleFormat::I32 => build_stream_for_format::<i32>(
                 &device,
@@ -88,7 +103,9 @@ impl CpalSink {
                 consumer,
                 Arc::clone(&played_samples),
                 Arc::clone(&playing),
-                Arc::clone(&flush_requested),
+                Arc::clone(&seek_gen),
+                Arc::clone(&ack_gen),
+                Arc::clone(&pending_clock_pos),
             )?,
             cpal::SampleFormat::F64 => build_stream_for_format::<f64>(
                 &device,
@@ -97,7 +114,9 @@ impl CpalSink {
                 consumer,
                 Arc::clone(&played_samples),
                 Arc::clone(&playing),
-                Arc::clone(&flush_requested),
+                Arc::clone(&seek_gen),
+                Arc::clone(&ack_gen),
+                Arc::clone(&pending_clock_pos),
             )?,
             _ => build_stream_for_format::<f32>(
                 &device,
@@ -106,7 +125,9 @@ impl CpalSink {
                 consumer,
                 Arc::clone(&played_samples),
                 Arc::clone(&playing),
-                Arc::clone(&flush_requested),
+                Arc::clone(&seek_gen),
+                Arc::clone(&ack_gen),
+                Arc::clone(&pending_clock_pos),
             )?,
         };
         stream.play()?;
@@ -116,7 +137,9 @@ impl CpalSink {
             sample_rate,
             played_samples,
             playing,
-            flush_requested,
+            seek_gen,
+            ack_gen,
+            pending_clock_pos,
             producer: Some(producer),
         })
     }
@@ -133,6 +156,7 @@ fn next_ring_sample(s1: &[f32], s2: &[f32], cursor: &mut usize) -> f32 {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_stream_for_format<T>(
     device: &cpal::Device,
     config: &cpal::StreamConfig,
@@ -140,21 +164,28 @@ fn build_stream_for_format<T>(
     mut consumer: Consumer<f32>,
     played_cb: Arc<AtomicU64>,
     playing_cb: Arc<AtomicBool>,
-    flush_cb: Arc<AtomicBool>,
+    seek_gen_cb: Arc<AtomicU64>,
+    ack_gen_cb: Arc<AtomicU64>,
+    pending_clock_cb: Arc<AtomicU64>,
 ) -> Result<cpal::Stream, AudioError>
 where
     T: cpal::SizedSample + cpal::FromSample<f32>,
 {
+    let mut local_ack = 0u64;
     let stream = device.build_output_stream(
         *config,
         move |data: &mut [T], _| {
-            if flush_cb.swap(false, Ordering::AcqRel) {
+            let target_gen = seek_gen_cb.load(Ordering::Acquire);
+            if target_gen != local_ack {
                 let avail = consumer.slots();
                 if avail > 0
                     && let Ok(chunk) = consumer.read_chunk(avail)
                 {
                     chunk.commit_all();
                 }
+                played_cb.store(pending_clock_cb.load(Ordering::Acquire), Ordering::Release);
+                local_ack = target_gen;
+                ack_gen_cb.store(target_gen, Ordering::Release);
             }
             if !playing_cb.load(Ordering::Acquire) {
                 data.fill(T::EQUILIBRIUM);
@@ -186,7 +217,7 @@ where
                 chunk.commit_all();
             }
             data[avail_frames * channels..].fill(T::EQUILIBRIUM);
-            if avail_frames > 0 {
+            if avail_frames > 0 && seek_gen_cb.load(Ordering::Acquire) == local_ack {
                 played_cb.fetch_add(avail_frames as u64, Ordering::Release);
             }
         },
@@ -204,6 +235,10 @@ impl AudioSink for CpalSink {
     }
 
     fn played_samples(&self) -> u64 {
+        let sg = self.seek_gen.load(Ordering::Acquire);
+        if self.ack_gen.load(Ordering::Acquire) != sg {
+            return self.pending_clock_pos.load(Ordering::Acquire);
+        }
         self.played_samples.load(Ordering::Acquire)
     }
 
@@ -215,12 +250,17 @@ impl AudioSink for CpalSink {
     }
 
     fn reset_clock(&mut self, sample_pos: u64) {
+        self.pending_clock_pos.store(sample_pos, Ordering::Release);
         self.played_samples.store(sample_pos, Ordering::Release);
-        self.flush_requested.store(true, Ordering::Release);
+        self.seek_gen.fetch_add(1, Ordering::AcqRel);
     }
 
     fn take_producer(&mut self) -> Option<Producer<f32>> {
         self.producer.take()
+    }
+
+    fn flush_gate(&self) -> Option<(Arc<AtomicU64>, Arc<AtomicU64>)> {
+        Some((Arc::clone(&self.seek_gen), Arc::clone(&self.ack_gen)))
     }
 }
 

@@ -12,10 +12,65 @@ use kadr_render::{
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use thiserror::Error;
+
+static EXPORT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct TempFileGuard {
+    path: PathBuf,
+    active: bool,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, active: true }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn temp_export_path(output: &std::path::Path) -> PathBuf {
+    let seq = EXPORT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let stem = output
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("export");
+    let ext = output.extension().and_then(|e| e.to_str()).unwrap_or("mp4");
+    let file_name = format!(".{stem}.{pid}.{seq}.part.{ext}");
+    match output.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.join(file_name),
+        _ => PathBuf::from(file_name),
+    }
+}
+
+fn rename_with_retry(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+    let mut last_err = None;
+    for attempt in 0..5 {
+        match std::fs::rename(src, dst) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && attempt < 4 => {
+                last_err = Some(e);
+                thread::sleep(Duration::from_millis(25 * (attempt as u64 + 1)));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("rename failed")))
+}
 
 #[derive(Debug, Error)]
 pub enum ExportError {
@@ -199,16 +254,20 @@ pub fn export_project_sync(
     cancel: &AtomicBool,
     progress_tx: Option<&Sender<ExportProgress>>,
 ) -> Result<(), ExportError> {
-    // Verify all referenced timeline media files exist before starting GPU/encoder setup.
+    // Verify all referenced timeline media assets and files exist before starting GPU/encoder setup.
     for trk in project
         .timeline
         .visible_video_tracks()
         .chain(project.timeline.audible_audio_tracks())
     {
         for clip in &trk.clips {
-            if let Some(asset) = project.media.get(clip.source)
-                && !asset.path.exists()
-            {
+            let Some(asset) = project.media.get(clip.source) else {
+                return Err(ExportError::MissingMedia {
+                    name: format!("{:?}", clip.source),
+                    path: "<unregistered media asset>".into(),
+                });
+            };
+            if !asset.path.is_file() {
                 return Err(ExportError::MissingMedia {
                     name: asset.name.clone(),
                     path: asset.path.display().to_string(),
@@ -246,7 +305,12 @@ pub fn export_project_sync(
         preset: settings.video_preset.clone(),
         encoder_preference: settings.encoder_preference.clone(),
     };
-    let mut encoder = Mp4Encoder::create(&settings.output_path, &codec_cfg)?;
+    // Stage into a unique temporary file in the target directory so cancelling or failing never
+    // leaves a corrupted output or overwrites an existing file. Declared before `encoder` so
+    // LIFO drop order closes the encoder file handle before `TempFileGuard` removes it.
+    let temp_path = temp_export_path(&settings.output_path);
+    let mut temp_guard = TempFileGuard::new(temp_path.clone());
+    let mut encoder = Mp4Encoder::create(&temp_path, &codec_cfg)?;
     let opened_encoder = encoder.encoder_name().to_string();
     tracing::info!(
         "starting export {}x{}@{} using {}",
@@ -424,7 +488,6 @@ pub fn export_project_sync(
         if cancel.load(Ordering::Acquire) {
             yuv_rb.discard_pending(&gpu);
             drop(encoder);
-            let _ = std::fs::remove_file(&settings.output_path);
             return Err(ExportError::Cancelled);
         }
 
@@ -509,7 +572,11 @@ pub fn export_project_sync(
                     v.insert(opened)
                 }
             };
-            Ok(dec.decode_at(src_t).ok().map(|vf| (vf, base_rot)))
+            match dec.decode_at(src_t) {
+                Ok(vf) => Ok(Some((vf, base_rot))),
+                Err(MediaError::FrameNotFound) => Ok(None),
+                Err(e) => Err(ExportError::Media(e)),
+            }
         };
 
         let mut owned_layers = Vec::with_capacity(active_layers.len());
@@ -534,24 +601,45 @@ pub fn export_project_sync(
                     progress,
                     kind,
                 } => {
-                    if let (Some((lf, lr)), Some((rf, rr))) = (
+                    match (
                         fetch_frame(left_clip, left_source_time)?,
                         fetch_frame(right_clip, right_source_time)?,
                     ) {
-                        owned_layers.push(DecodedLayerMeta::Transition {
-                            left_frame: lf,
-                            left_transform: left_clip.transform,
-                            left_rot: lr,
-                            left_opacity: left_clip.opacity,
-                            left_color: left_clip.color_adjust(),
-                            right_frame: rf,
-                            right_transform: right_clip.transform,
-                            right_rot: rr,
-                            right_opacity: right_clip.opacity,
-                            right_color: right_clip.color_adjust(),
-                            progress,
-                            kind,
-                        });
+                        (Some((lf, lr)), Some((rf, rr))) => {
+                            owned_layers.push(DecodedLayerMeta::Transition {
+                                left_frame: lf,
+                                left_transform: left_clip.transform,
+                                left_rot: lr,
+                                left_opacity: left_clip.opacity,
+                                left_color: left_clip.color_adjust(),
+                                right_frame: rf,
+                                right_transform: right_clip.transform,
+                                right_rot: rr,
+                                right_opacity: right_clip.opacity,
+                                right_color: right_clip.color_adjust(),
+                                progress,
+                                kind,
+                            });
+                        }
+                        (Some((lf, lr)), None) => {
+                            owned_layers.push(DecodedLayerMeta::Single {
+                                frame: lf,
+                                transform: left_clip.transform,
+                                base_rot: lr,
+                                opacity: left_clip.opacity,
+                                color_adjust: left_clip.color_adjust(),
+                            });
+                        }
+                        (None, Some((rf, rr))) => {
+                            owned_layers.push(DecodedLayerMeta::Single {
+                                frame: rf,
+                                transform: right_clip.transform,
+                                base_rot: rr,
+                                opacity: right_clip.opacity,
+                                color_adjust: right_clip.color_adjust(),
+                            });
+                        }
+                        (None, None) => {}
                     }
                 }
             }
@@ -624,7 +712,6 @@ pub fn export_project_sync(
         if cancel.load(Ordering::Acquire) {
             yuv_rb.discard_pending(&gpu);
             drop(encoder);
-            let _ = std::fs::remove_file(&settings.output_path);
             return Err(ExportError::Cancelled);
         }
         if let Some(done_idx) = yuv_rb.collect_oldest_into(&gpu, &mut yuv_planes)? {
@@ -642,11 +729,12 @@ pub fn export_project_sync(
 
     if cancel.load(Ordering::Acquire) {
         drop(encoder);
-        let _ = std::fs::remove_file(&settings.output_path);
         return Err(ExportError::Cancelled);
     }
 
     encoder.finish()?;
+    rename_with_retry(&temp_path, &settings.output_path)?;
+    temp_guard.disarm();
 
     if let Some(tx) = progress_tx {
         let _ = tx.send(ExportProgress {

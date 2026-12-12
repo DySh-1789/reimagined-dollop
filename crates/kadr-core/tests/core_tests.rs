@@ -550,3 +550,121 @@ fn history_caps_undo_stack_at_max_history() {
     }
     assert_eq!(undone, MAX_HISTORY);
 }
+
+#[test]
+fn command_invariants_lock_checks_multi_link_move_partial_split_and_relocate() {
+    let mut proj = Project::new("inv");
+    let mut hist = History::new();
+    let asset = sample_video_audio_asset("clip", 10.0);
+    hist.execute(&mut proj, Box::new(ImportMedia::new(asset.clone())))
+        .unwrap();
+
+    // 1. AddClips pre-validates all target tracks before mutating any track
+    let v1 = proj.timeline.video_tracks[0].id;
+    let a1 = proj.timeline.audio_tracks[0].id;
+    hist.execute(
+        &mut proj,
+        Box::new(SetTrackFlags::new(a1, None, Some(true), None)),
+    )
+    .unwrap();
+    let vc = Clip::new(
+        asset.id,
+        StreamIndex(0),
+        Time::ZERO,
+        Time::ZERO,
+        Time::from_secs_f64(2.0),
+    );
+    let ac = Clip::new(
+        asset.id,
+        StreamIndex(1),
+        Time::ZERO,
+        Time::ZERO,
+        Time::from_secs_f64(2.0),
+    );
+    let err = hist
+        .execute(&mut proj, Box::new(AddClips::new(vec![(v1, vc), (a1, ac)])))
+        .unwrap_err();
+    assert!(matches!(err, EditError::TrackLocked(_)));
+    assert!(proj.timeline.video_tracks[0].clips.is_empty());
+
+    // RemoveTrack rejects locked track even when another track exists
+    hist.execute(&mut proj, Box::new(AddTrack::new(TrackKind::Audio, "A2")))
+        .unwrap();
+    let rm_err = hist
+        .execute(&mut proj, Box::new(RemoveTrack::new(a1)))
+        .unwrap_err();
+    assert!(matches!(rm_err, EditError::TrackLocked(_)));
+
+    // Unlock a1 for subsequent tests
+    hist.execute(
+        &mut proj,
+        Box::new(SetTrackFlags::new(a1, None, Some(false), None)),
+    )
+    .unwrap();
+
+    // 2. MoveClips with two distinct linked groups applies each group's own delta
+    let (v_a, a_a, _) = setup_linked_pair(&mut proj, &mut hist, &asset, 0.0, 0.0, 2.0);
+    let (v_b, a_b, _) = setup_linked_pair(&mut proj, &mut hist, &asset, 3.0, 3.0, 2.0);
+    hist.execute(
+        &mut proj,
+        Box::new(MoveClips::new(
+            vec![
+                ClipMove {
+                    clip_id: v_a,
+                    new_track: v1,
+                    new_start: Time::from_secs_f64(0.5), // +0.5s
+                },
+                ClipMove {
+                    clip_id: v_b,
+                    new_track: v1,
+                    new_start: Time::from_secs_f64(5.0), // +2.0s
+                },
+            ],
+            false,
+        )),
+    )
+    .unwrap();
+    assert_eq!(
+        proj.timeline.find_clip(a_a).unwrap().1.timeline_start,
+        Time::from_secs_f64(0.5)
+    );
+    assert_eq!(
+        proj.timeline.find_clip(a_b).unwrap().1.timeline_start,
+        Time::from_secs_f64(5.0)
+    );
+
+    // 3. SplitAt when only video clip crosses `at` keeps original link on left and unlinks right
+    hist.execute(
+        &mut proj,
+        Box::new(MoveClips::new(
+            vec![ClipMove {
+                clip_id: v_b,
+                new_track: v1,
+                new_start: Time::from_secs_f64(6.0),
+            }],
+            true,
+        )),
+    )
+    .unwrap();
+    let orig_link = proj.timeline.find_clip(v_b).unwrap().1.link;
+    assert_eq!(proj.timeline.find_clip(a_b).unwrap().1.link, orig_link);
+    // Split v_b at 7.5s (a_b ends at 7.0s, so a_b does NOT cross 7.5s)
+    hist.execute(
+        &mut proj,
+        Box::new(SplitAt::new(v_b, Time::from_secs_f64(7.5), false)),
+    )
+    .unwrap();
+    let left_link = proj.timeline.find_clip(v_b).unwrap().1.link;
+    assert_eq!(left_link, orig_link);
+    assert_eq!(proj.timeline.find_clip(a_b).unwrap().1.link, orig_link);
+
+    // 4. RelocateMedia updates asset metadata and reverts cleanly
+    let mut relocated = asset.clone();
+    relocated.name = "relocated.mp4".into();
+    relocated.path = std::path::PathBuf::from("/tmp/relocated.mp4");
+    hist.execute(&mut proj, Box::new(RelocateMedia::new(asset.id, relocated)))
+        .unwrap();
+    assert_eq!(proj.media.get(asset.id).unwrap().name, "relocated.mp4");
+    assert!(hist.undo(&mut proj));
+    assert_eq!(proj.media.get(asset.id).unwrap().name, "clip");
+}

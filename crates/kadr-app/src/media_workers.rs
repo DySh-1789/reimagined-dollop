@@ -1,4 +1,4 @@
-use crossbeam_channel::{Receiver, Sender, bounded};
+use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded};
 use kadr_audio::WaveformPeaks;
 use kadr_core::{MediaAsset, MediaId};
 use kadr_media::{Thumbnail, load_or_generate_thumbnail, load_or_generate_waveform, probe};
@@ -11,6 +11,13 @@ use std::thread::{self, JoinHandle};
 enum MediaTask {
     Import {
         path: PathBuf,
+        gen_id: u64,
+        ctx: egui::Context,
+    },
+    Relocate {
+        media_id: MediaId,
+        path: PathBuf,
+        gen_id: u64,
         ctx: egui::Context,
     },
     Analyze {
@@ -28,15 +35,18 @@ struct QueueState {
     quit: bool,
 }
 
-/// Bounded 2-thread background media pool for import probing, thumbnail generation, and
+pub type RelocateResult = Result<(MediaId, MediaAsset), (MediaId, PathBuf, String)>;
+
+/// Bounded 2-thread background media pool for import/relocate probing, thumbnail generation, and
 /// waveform extraction so bulk imports never flood CPU/disk or starve playback.
 pub struct MediaWorkerPool {
     state: Arc<(Mutex<QueueState>, Condvar)>,
     generation: Arc<AtomicU64>,
     handles: Vec<JoinHandle<()>>,
-    pub thumb_rx: Receiver<(MediaId, Thumbnail)>,
-    pub wave_rx: Receiver<(MediaId, WaveformPeaks)>,
-    pub import_rx: Receiver<Result<MediaAsset, (PathBuf, String)>>,
+    thumb_rx: Option<Receiver<(MediaId, Thumbnail)>>,
+    wave_rx: Option<Receiver<(MediaId, WaveformPeaks)>>,
+    import_rx: Option<Receiver<Result<MediaAsset, (PathBuf, String)>>>,
+    relocate_rx: Option<Receiver<RelocateResult>>,
 }
 
 impl MediaWorkerPool {
@@ -44,6 +54,7 @@ impl MediaWorkerPool {
         let (thumb_tx, thumb_rx) = bounded(256);
         let (wave_tx, wave_rx) = bounded(256);
         let (import_tx, import_rx) = bounded(256);
+        let (relocate_tx, relocate_rx) = bounded(64);
         let state = Arc::new((Mutex::new(QueueState::default()), Condvar::new()));
         let generation = Arc::new(AtomicU64::new(1));
 
@@ -54,9 +65,10 @@ impl MediaWorkerPool {
             let t_tx: Sender<(MediaId, Thumbnail)> = thumb_tx.clone();
             let w_tx: Sender<(MediaId, WaveformPeaks)> = wave_tx.clone();
             let i_tx: Sender<Result<MediaAsset, (PathBuf, String)>> = import_tx.clone();
+            let r_tx: Sender<RelocateResult> = relocate_tx.clone();
             if let Ok(h) = thread::Builder::new()
                 .name(format!("kadr-media-bg-{idx}"))
-                .spawn(move || Self::worker_loop(st, gen_arc, t_tx, w_tx, i_tx))
+                .spawn(move || Self::worker_loop(st, gen_arc, t_tx, w_tx, i_tx, r_tx))
             {
                 handles.push(h);
             }
@@ -66,10 +78,39 @@ impl MediaWorkerPool {
             state,
             generation,
             handles,
-            thumb_rx,
-            wave_rx,
-            import_rx,
+            thumb_rx: Some(thumb_rx),
+            wave_rx: Some(wave_rx),
+            import_rx: Some(import_rx),
+            relocate_rx: Some(relocate_rx),
         }
+    }
+
+    pub fn try_recv_thumb(&self) -> Result<(MediaId, Thumbnail), TryRecvError> {
+        self.thumb_rx
+            .as_ref()
+            .ok_or(TryRecvError::Disconnected)?
+            .try_recv()
+    }
+
+    pub fn try_recv_wave(&self) -> Result<(MediaId, WaveformPeaks), TryRecvError> {
+        self.wave_rx
+            .as_ref()
+            .ok_or(TryRecvError::Disconnected)?
+            .try_recv()
+    }
+
+    pub fn try_recv_import(&self) -> Result<Result<MediaAsset, (PathBuf, String)>, TryRecvError> {
+        self.import_rx
+            .as_ref()
+            .ok_or(TryRecvError::Disconnected)?
+            .try_recv()
+    }
+
+    pub fn try_recv_relocate(&self) -> Result<RelocateResult, TryRecvError> {
+        self.relocate_rx
+            .as_ref()
+            .ok_or(TryRecvError::Disconnected)?
+            .try_recv()
     }
 
     fn worker_loop(
@@ -78,6 +119,7 @@ impl MediaWorkerPool {
         thumb_tx: Sender<(MediaId, Thumbnail)>,
         wave_tx: Sender<(MediaId, WaveformPeaks)>,
         import_tx: Sender<Result<MediaAsset, (PathBuf, String)>>,
+        relocate_tx: Sender<RelocateResult>,
     ) {
         let (lock, cv) = &*state;
         loop {
@@ -98,9 +140,41 @@ impl MediaWorkerPool {
             };
 
             match task {
-                MediaTask::Import { path, ctx } => {
+                MediaTask::Import { path, gen_id, ctx } => {
+                    if generation.load(Ordering::Acquire) != gen_id {
+                        continue;
+                    }
                     let res = probe(&path).map_err(|e| (path, e.to_string()));
-                    let _ = import_tx.send(res);
+                    if generation.load(Ordering::Acquire) != gen_id {
+                        continue;
+                    }
+                    if import_tx.send(res).is_err() {
+                        return;
+                    }
+                    ctx.request_repaint();
+                }
+                MediaTask::Relocate {
+                    media_id,
+                    path,
+                    gen_id,
+                    ctx,
+                } => {
+                    if generation.load(Ordering::Acquire) != gen_id {
+                        continue;
+                    }
+                    let res = match probe(&path) {
+                        Ok(mut probed) => {
+                            probed.id = media_id;
+                            Ok((media_id, probed))
+                        }
+                        Err(e) => Err((media_id, path, e.to_string())),
+                    };
+                    if generation.load(Ordering::Acquire) != gen_id {
+                        continue;
+                    }
+                    if relocate_tx.send(res).is_err() {
+                        return;
+                    }
                     ctx.request_repaint();
                 }
                 MediaTask::Analyze {
@@ -116,7 +190,9 @@ impl MediaWorkerPool {
                         if generation.load(Ordering::Acquire) != gen_id {
                             continue;
                         }
-                        let _ = thumb_tx.send((asset.id, thumb));
+                        if thumb_tx.send((asset.id, thumb)).is_err() {
+                            return;
+                        }
                         ctx.request_repaint();
                     }
                     if asset.audio.is_some()
@@ -124,7 +200,9 @@ impl MediaWorkerPool {
                         && let Ok(peaks) = load_or_generate_waveform(&asset, sample_rate)
                         && generation.load(Ordering::Acquire) == gen_id
                     {
-                        let _ = wave_tx.send((asset.id, peaks));
+                        if wave_tx.send((asset.id, peaks)).is_err() {
+                            return;
+                        }
                         ctx.request_repaint();
                     }
                 }
@@ -133,9 +211,25 @@ impl MediaWorkerPool {
     }
 
     pub fn enqueue_import(&self, ctx: egui::Context, path: PathBuf) {
+        let gen_id = self.generation.load(Ordering::Acquire);
         let (lock, cv) = &*self.state;
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        guard.imports.push_back(MediaTask::Import { path, ctx });
+        guard
+            .imports
+            .push_back(MediaTask::Import { path, gen_id, ctx });
+        cv.notify_one();
+    }
+
+    pub fn enqueue_relocate(&self, ctx: egui::Context, media_id: MediaId, path: PathBuf) {
+        let gen_id = self.generation.load(Ordering::Acquire);
+        let (lock, cv) = &*self.state;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.imports.push_back(MediaTask::Relocate {
+            media_id,
+            path,
+            gen_id,
+            ctx,
+        });
         cv.notify_one();
     }
 
@@ -152,16 +246,18 @@ impl MediaWorkerPool {
         cv.notify_one();
     }
 
-    pub fn cancel_pending_analyses(&self) {
+    pub fn cancel_pending_tasks(&self) {
         self.generation.fetch_add(1, Ordering::AcqRel);
         let (lock, _) = &*self.state;
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.imports.clear();
         guard.analyses.clear();
     }
 }
 
 impl Drop for MediaWorkerPool {
     fn drop(&mut self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
         {
             let (lock, cv) = &*self.state;
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -170,8 +266,38 @@ impl Drop for MediaWorkerPool {
             guard.analyses.clear();
             cv.notify_all();
         }
+        // Drop receivers BEFORE joining workers so any thread blocked on a full bounded
+        // channel immediately wakes with `SendError` instead of deadlocking on exit.
+        self.thumb_rx.take();
+        self.wave_rx.take();
+        self.import_rx.take();
+        self.relocate_rx.take();
         for h in self.handles.drain(..) {
             let _ = h.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn drop_does_not_deadlock_with_pending_work() {
+        let pool = MediaWorkerPool::new();
+        let ctx = egui::Context::default();
+        for i in 0..32 {
+            pool.enqueue_import(
+                ctx.clone(),
+                PathBuf::from(format!("/nonexistent/kadr_drop_test_{i}.mp4")),
+            );
+        }
+        let start = Instant::now();
+        drop(pool);
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "MediaWorkerPool::drop took too long"
+        );
     }
 }

@@ -42,6 +42,20 @@ impl ExportDialogState {
             was_running: false,
         }
     }
+
+    pub fn is_running(&self) -> bool {
+        self.active_export
+            .as_ref()
+            .is_some_and(|h| !h.is_finished())
+    }
+
+    pub fn cancel_and_join(&mut self) {
+        if let Some(handle) = self.active_export.take() {
+            handle.request_cancel();
+            let _ = handle.join();
+        }
+        self.was_running = false;
+    }
 }
 
 pub fn show(

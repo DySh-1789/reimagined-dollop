@@ -428,7 +428,11 @@ pub fn show(
         });
 
     let tracks_clip_rect = tracks_area.inner_rect;
-    let painter = ui.painter().with_clip_rect(tracks_clip_rect);
+    let visible_canvas_rect = Rect::from_min_max(
+        Pos2::new(canvas_left, tracks_clip_rect.top()),
+        Pos2::new(canvas_right, tracks_clip_rect.bottom()),
+    );
+    let painter = ui.painter().with_clip_rect(visible_canvas_rect);
 
     // 3. Paint track backgrounds, clips, waveforms, thumbnails, and transitions
     let mut active_snap_secs: Option<f64> = match &state.active_drag {
@@ -494,7 +498,13 @@ pub fn show(
                 Pos2::new(x0, target_rect.top() + 3.0),
                 Pos2::new(x1.max(x0 + 6.0), target_rect.bottom() - 3.0),
             );
-            if clip_rect.right() < canvas_left || clip_rect.left() > canvas_right {
+            let is_dragged_clip = match &state.active_drag {
+                Some(ActiveTimelineDrag::Move { clip_id, .. })
+                | Some(ActiveTimelineDrag::Trim { clip_id, .. }) => *clip_id == clip.id,
+                None => false,
+            };
+            let clip_visible = clip_rect.intersect(visible_canvas_rect);
+            if !clip_visible.is_positive() && !is_dragged_clip {
                 continue;
             }
 
@@ -509,13 +519,17 @@ pub fn show(
             };
             painter.rect_filled(clip_rect, CornerRadius::same(4), fill);
 
-            // Paint thumbnail strip or waveform inside clip bounds
-            let clip_painter = painter.with_clip_rect(clip_rect.intersect(tracks_clip_rect));
+            // Paint thumbnail strip or waveform inside visible clip bounds only
+            let clip_painter = painter.with_clip_rect(clip_visible);
+            let vis_left = clip_rect.left().max(canvas_left);
+            let vis_right = clip_rect.right().min(canvas_right);
             if trk.kind == TrackKind::Video {
                 if let Some(tex) = thumbnails.get(&clip.source) {
                     let thumb_w = (clip_rect.height() * 16.0 / 9.0).max(28.0);
-                    let mut tx = clip_rect.left();
-                    while tx < clip_rect.right() {
+                    let step = thumb_w + 1.0;
+                    let first_idx = ((vis_left - clip_rect.left()) / step).floor().max(0.0);
+                    let mut tx = clip_rect.left() + first_idx * step;
+                    while tx < vis_right {
                         let r = Rect::from_min_max(
                             Pos2::new(tx, clip_rect.top() + 14.0),
                             Pos2::new(
@@ -529,25 +543,35 @@ pub fn show(
                             Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                             Color32::from_rgba_unmultiplied(255, 255, 255, 190),
                         );
-                        tx += thumb_w + 1.0;
+                        tx += step;
                     }
                 }
             } else if let Some(peaks) = waveforms.entries.get(&clip.source) {
-                let bins = (clip_rect.width() / 2.0).clamp(4.0, 300.0) as usize;
-                let s0 = clip.source_in.as_secs_f64();
-                let s1 = clip.source_end().as_secs_f64();
-                let cols = peaks.query_range(s0, s1, project.settings.sample_rate, bins);
-                let cy = clip_rect.center().y + 5.0;
-                let half_h = (clip_rect.height() - 18.0).max(6.0) * 0.45;
-                let dx = clip_rect.width() / bins.max(1) as f32;
-                for (bi, &(mn, mx)) in cols.iter().enumerate() {
-                    let bx = clip_rect.left() + (bi as f32 + 0.5) * dx;
-                    let y_top = cy - mx.abs().min(1.0) * half_h;
-                    let y_bot = cy + mn.abs().min(1.0) * half_h;
-                    clip_painter.line_segment(
-                        [Pos2::new(bx, y_top), Pos2::new(bx, y_bot.max(y_top + 1.0))],
-                        Stroke::new(1.5, Color32::from_rgb(134, 239, 172)),
-                    );
+                let vis_w = (vis_right - vis_left).max(0.0);
+                if vis_w >= 1.0 && clip_rect.width() > 0.0 {
+                    let bins = (vis_w / 2.0).clamp(4.0, 300.0) as usize;
+                    let clip_s0 = clip.source_in.as_secs_f64();
+                    let clip_s1 = clip.source_end().as_secs_f64();
+                    let span = (clip_s1 - clip_s0).max(0.0);
+                    let frac0 =
+                        ((vis_left - clip_rect.left()) / clip_rect.width()).clamp(0.0, 1.0) as f64;
+                    let frac1 =
+                        ((vis_right - clip_rect.left()) / clip_rect.width()).clamp(0.0, 1.0) as f64;
+                    let s0 = clip_s0 + span * frac0;
+                    let s1 = clip_s0 + span * frac1;
+                    let cols = peaks.query_range(s0, s1, project.settings.sample_rate, bins);
+                    let cy = clip_rect.center().y + 5.0;
+                    let half_h = (clip_rect.height() - 18.0).max(6.0) * 0.45;
+                    let dx = vis_w / bins.max(1) as f32;
+                    for (bi, &(mn, mx)) in cols.iter().enumerate() {
+                        let bx = vis_left + (bi as f32 + 0.5) * dx;
+                        let y_top = cy - mx.abs().min(1.0) * half_h;
+                        let y_bot = cy + mn.abs().min(1.0) * half_h;
+                        clip_painter.line_segment(
+                            [Pos2::new(bx, y_top), Pos2::new(bx, y_bot.max(y_top + 1.0))],
+                            Stroke::new(1.5, Color32::from_rgb(134, 239, 172)),
+                        );
+                    }
                 }
             }
 
@@ -604,7 +628,7 @@ pub fn show(
                 egui::StrokeKind::Inside,
             );
 
-            // Clip interactions (select, trim left/right, move)
+            // Clip interactions (select, trim left/right, move), clamped to visible canvas
             if clip_rect.width() >= 6.0 && !trk.locked {
                 let left_edge_r = Rect::from_min_max(
                     clip_rect.min,
@@ -621,51 +645,65 @@ pub fn show(
                     clip_rect.max,
                 );
 
-                let l_resp = ui.interact(
-                    left_edge_r,
-                    ui.make_persistent_id(("trim_l", clip.id)),
-                    Sense::drag(),
-                );
-                if (l_resp.hovered() || l_resp.dragged_by(PointerButton::Primary))
-                    && state.pan_drag.is_none()
-                    && state.hscroll_drag.is_none()
-                {
-                    ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+                let left_edge_vis = left_edge_r.intersect(visible_canvas_rect);
+                if left_edge_vis.is_positive() || is_dragged_clip {
+                    let l_resp = ui.interact(
+                        if left_edge_vis.is_positive() {
+                            left_edge_vis
+                        } else {
+                            Rect::NOTHING
+                        },
+                        ui.make_persistent_id(("trim_l", clip.id)),
+                        Sense::drag(),
+                    );
+                    if (l_resp.hovered() || l_resp.dragged_by(PointerButton::Primary))
+                        && state.pan_drag.is_none()
+                        && state.hscroll_drag.is_none()
+                    {
+                        ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+                    }
+                    handle_trim_drag(
+                        ui,
+                        &l_resp,
+                        clip,
+                        TrimEdge::Left,
+                        canvas_left,
+                        playback.playhead(),
+                        project,
+                        state,
+                        actions,
+                    );
                 }
-                handle_trim_drag(
-                    ui,
-                    &l_resp,
-                    clip,
-                    TrimEdge::Left,
-                    canvas_left,
-                    playback.playhead(),
-                    project,
-                    state,
-                    actions,
-                );
 
-                let r_resp = ui.interact(
-                    right_edge_r,
-                    ui.make_persistent_id(("trim_r", clip.id)),
-                    Sense::drag(),
-                );
-                if (r_resp.hovered() || r_resp.dragged_by(PointerButton::Primary))
-                    && state.pan_drag.is_none()
-                    && state.hscroll_drag.is_none()
-                {
-                    ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+                let right_edge_vis = right_edge_r.intersect(visible_canvas_rect);
+                if right_edge_vis.is_positive() || is_dragged_clip {
+                    let r_resp = ui.interact(
+                        if right_edge_vis.is_positive() {
+                            right_edge_vis
+                        } else {
+                            Rect::NOTHING
+                        },
+                        ui.make_persistent_id(("trim_r", clip.id)),
+                        Sense::drag(),
+                    );
+                    if (r_resp.hovered() || r_resp.dragged_by(PointerButton::Primary))
+                        && state.pan_drag.is_none()
+                        && state.hscroll_drag.is_none()
+                    {
+                        ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+                    }
+                    handle_trim_drag(
+                        ui,
+                        &r_resp,
+                        clip,
+                        TrimEdge::Right,
+                        canvas_left,
+                        playback.playhead(),
+                        project,
+                        state,
+                        actions,
+                    );
                 }
-                handle_trim_drag(
-                    ui,
-                    &r_resp,
-                    clip,
-                    TrimEdge::Right,
-                    canvas_left,
-                    playback.playhead(),
-                    project,
-                    state,
-                    actions,
-                );
 
                 let body_r = Rect::from_min_max(
                     Pos2::new(left_edge_r.right(), clip_rect.top()),
@@ -674,87 +712,94 @@ pub fn show(
                         clip_rect.bottom(),
                     ),
                 );
-                let b_resp = ui.interact(
-                    body_r,
-                    ui.make_persistent_id(("clip_body", clip.id)),
-                    Sense::click_and_drag(),
-                );
-                if b_resp.clicked_by(PointerButton::Primary) {
-                    actions.push(AppAction::SelectClip(Some(clip.id)));
-                }
-                if b_resp.drag_started_by(PointerButton::Primary)
-                    && state.pan_drag.is_none()
-                    && state.hscroll_drag.is_none()
-                {
-                    actions.push(AppAction::SelectClip(Some(clip.id)));
-                    let grab_x = b_resp.interact_pointer_pos().map(|p| p.x).unwrap_or(x0);
-                    state.active_drag = Some(ActiveTimelineDrag::Move {
-                        clip_id: clip.id,
-                        orig_track: slot.id,
-                        orig_start: clip.timeline_start,
-                        grab_offset_secs: (grab_x - x0) / state.px_per_sec,
-                        preview_track: slot.id,
-                        preview_start: clip.timeline_start,
-                        snap_secs: None,
-                    });
-                }
-                let px_per_sec = state.px_per_sec;
-                let scroll_secs = state.scroll_secs;
-                if b_resp.dragged_by(PointerButton::Primary)
-                    && let Some(ActiveTimelineDrag::Move {
-                        clip_id,
-                        grab_offset_secs,
-                        preview_track,
-                        preview_start,
-                        snap_secs,
-                        ..
-                    }) = &mut state.active_drag
-                    && *clip_id == clip.id
-                    && let Some(ptr) = ui.ctx().pointer_interact_pos()
-                {
-                    let raw_x_secs =
-                        ((ptr.x - canvas_left) / px_per_sec + scroll_secs).max(0.0) as f64;
-                    let raw_s = (raw_x_secs - *grab_offset_secs as f64).max(0.0);
-                    let (snapped, snap_line) = snap_time(
-                        raw_s,
-                        playback.playhead().as_secs_f64(),
-                        project,
-                        Some(clip.id),
-                        px_per_sec,
+                let body_vis = body_r.intersect(visible_canvas_rect);
+                if body_vis.is_positive() || is_dragged_clip {
+                    let b_resp = ui.interact(
+                        if body_vis.is_positive() {
+                            body_vis
+                        } else {
+                            Rect::NOTHING
+                        },
+                        ui.make_persistent_id(("clip_body", clip.id)),
+                        Sense::click_and_drag(),
                     );
-                    *preview_start = Time::from_secs_f64(snapped);
-                    *snap_secs = snap_line;
-                    if let Some(target_slot) = track_slots.iter().find(|s| {
-                        s.kind == trk.kind && !s.locked && s.rect.y_range().contains(ptr.y)
-                    }) {
-                        *preview_track = target_slot.id;
+                    if b_resp.clicked_by(PointerButton::Primary) {
+                        actions.push(AppAction::SelectClip(Some(clip.id)));
                     }
-                }
-                if b_resp.drag_stopped_by(PointerButton::Primary)
-                    && let Some(ActiveTimelineDrag::Move {
-                        clip_id,
-                        orig_track,
-                        orig_start,
-                        preview_track,
-                        preview_start,
-                        ..
-                    }) = state.active_drag.take()
-                    && (preview_track != orig_track || preview_start != orig_start)
-                {
-                    let unlinked = ui.input(|i| i.modifiers.alt);
-                    actions.push(AppAction::ExecuteCommand(Box::new(MoveClips::new(
-                        vec![ClipMove {
+                    if b_resp.drag_started_by(PointerButton::Primary)
+                        && state.pan_drag.is_none()
+                        && state.hscroll_drag.is_none()
+                    {
+                        actions.push(AppAction::SelectClip(Some(clip.id)));
+                        let grab_x = b_resp.interact_pointer_pos().map(|p| p.x).unwrap_or(x0);
+                        state.active_drag = Some(ActiveTimelineDrag::Move {
+                            clip_id: clip.id,
+                            orig_track: slot.id,
+                            orig_start: clip.timeline_start,
+                            grab_offset_secs: (grab_x - x0) / state.px_per_sec,
+                            preview_track: slot.id,
+                            preview_start: clip.timeline_start,
+                            snap_secs: None,
+                        });
+                    }
+                    let px_per_sec = state.px_per_sec;
+                    let scroll_secs = state.scroll_secs;
+                    if b_resp.dragged_by(PointerButton::Primary)
+                        && let Some(ActiveTimelineDrag::Move {
                             clip_id,
-                            new_track: preview_track,
-                            new_start: preview_start,
-                        }],
-                        unlinked,
-                    ))));
+                            grab_offset_secs,
+                            preview_track,
+                            preview_start,
+                            snap_secs,
+                            ..
+                        }) = &mut state.active_drag
+                        && *clip_id == clip.id
+                        && let Some(ptr) = ui.ctx().pointer_interact_pos()
+                    {
+                        let raw_x_secs =
+                            ((ptr.x - canvas_left) / px_per_sec + scroll_secs).max(0.0) as f64;
+                        let raw_s = (raw_x_secs - *grab_offset_secs as f64).max(0.0);
+                        let (snapped, snap_line) = snap_time(
+                            raw_s,
+                            playback.playhead().as_secs_f64(),
+                            project,
+                            Some(clip.id),
+                            px_per_sec,
+                        );
+                        *preview_start = Time::from_secs_f64(snapped);
+                        *snap_secs = snap_line;
+                        if let Some(target_slot) = track_slots.iter().find(|s| {
+                            s.kind == trk.kind && !s.locked && s.rect.y_range().contains(ptr.y)
+                        }) {
+                            *preview_track = target_slot.id;
+                        }
+                    }
+                    if b_resp.drag_stopped_by(PointerButton::Primary)
+                        && let Some(ActiveTimelineDrag::Move {
+                            clip_id,
+                            orig_track,
+                            orig_start,
+                            preview_track,
+                            preview_start,
+                            ..
+                        }) = state.active_drag.take()
+                        && (preview_track != orig_track || preview_start != orig_start)
+                    {
+                        let unlinked = ui.input(|i| i.modifiers.alt);
+                        actions.push(AppAction::ExecuteCommand(Box::new(MoveClips::new(
+                            vec![ClipMove {
+                                clip_id,
+                                new_track: preview_track,
+                                new_start: preview_start,
+                            }],
+                            unlinked,
+                        ))));
+                    }
                 }
             }
         }
 
-        // Paint transition overlays on this track
+        // Paint transition overlays on this track (culled & clamped to visible canvas)
         for tr in &trk.transitions {
             if let Some(left) = trk.find_clip(tr.left) {
                 let (t0, t1) = tr.span_at_junction(left.timeline_end());
@@ -764,6 +809,10 @@ pub fn show(
                     Pos2::new(x0, slot.rect.top() + 6.0),
                     Pos2::new(x1.max(x0 + 12.0), slot.rect.bottom() - 6.0),
                 );
+                let tr_vis = tr_rect.intersect(visible_canvas_rect);
+                if !tr_vis.is_positive() {
+                    continue;
+                }
                 let sel = selected_transition == Some((slot.id, tr.id));
                 let bg = if sel {
                     Color32::from_rgba_unmultiplied(251, 191, 36, 175)
@@ -785,7 +834,7 @@ pub fn show(
                     Color32::WHITE,
                 );
                 let tr_resp = ui.interact(
-                    tr_rect,
+                    tr_vis,
                     ui.make_persistent_id(("tr_sel", tr.id)),
                     Sense::click(),
                 );

@@ -191,8 +191,10 @@ fn drain_audio_frames<F>(
             );
             *dst_cap = est_samples;
         } else {
-            unsafe {
-                ffmpeg_next::ffi::av_frame_make_writable(dst_frame.as_mut_ptr());
+            let rc = unsafe { ffmpeg_next::ffi::av_frame_make_writable(dst_frame.as_mut_ptr()) };
+            if rc < 0 {
+                tracing::warn!("av_frame_make_writable failed in drain_audio_frames: {rc}");
+                continue;
             }
             dst_frame.set_samples(*dst_cap);
         }
@@ -246,7 +248,7 @@ pub struct StreamingAudioDecoder {
     /// Interleaved stereo `f32` samples starting at `buf_start_frame` (in `target_rate` frames).
     buf: Vec<f32>,
     buf_offset: usize,
-    buf_start_frame: u64,
+    buf_start_frame: i64,
     pts_synced: bool,
     eof: bool,
 }
@@ -290,18 +292,18 @@ impl StreamingAudioDecoder {
             buf: Vec::new(),
             buf_offset: 0,
             buf_start_frame: 0,
-            pts_synced: true, // fresh open starts at frame 0
+            pts_synced: false, // sync from first decoded frame PTS (handles priming & non-zero start)
             eof: false,
         })
     }
 
     #[inline]
-    fn buffered_frames(&self) -> u64 {
-        ((self.buf.len().saturating_sub(self.buf_offset)) / 2) as u64
+    fn buffered_frames(&self) -> i64 {
+        ((self.buf.len().saturating_sub(self.buf_offset)) / 2) as i64
     }
 
     #[inline]
-    fn buf_end_frame(&self) -> u64 {
+    fn buf_end_frame(&self) -> i64 {
         self.buf_start_frame + self.buffered_frames()
     }
 
@@ -323,8 +325,8 @@ impl StreamingAudioDecoder {
         }
         self.buf.clear();
         self.buf_offset = 0;
-        self.buf_start_frame = if seek_us == 0 { 0 } else { target_frame };
-        self.pts_synced = seek_us == 0;
+        self.buf_start_frame = if seek_us == 0 { 0 } else { target_frame as i64 };
+        self.pts_synced = false;
         self.eof = false;
     }
 
@@ -366,6 +368,9 @@ impl StreamingAudioDecoder {
                             Err(_) => break,
                         }
                     }
+                    if self.pts_synced && self.buf_start_frame < 0 {
+                        self.trim_before(0);
+                    }
                     return false;
                 }
             }
@@ -381,7 +386,7 @@ impl StreamingAudioDecoder {
                     .or_else(|| self.in_frame.pts())
                     .unwrap_or(0);
                 let t = crate::ts::ff_ts_to_time(raw_pts, self.time_base);
-                let frame_pos = (t.as_secs_f64() * self.target_rate as f64).round().max(0.0) as u64;
+                let frame_pos = (t.as_secs_f64() * self.target_rate as f64).round() as i64;
                 self.buf_start_frame = frame_pos;
                 self.pts_synced = true;
             }
@@ -432,8 +437,12 @@ impl StreamingAudioDecoder {
                 );
                 self.dst_cap = est_samples;
             } else {
-                unsafe {
-                    ffmpeg_next::ffi::av_frame_make_writable(self.dst_frame.as_mut_ptr());
+                let rc = unsafe {
+                    ffmpeg_next::ffi::av_frame_make_writable(self.dst_frame.as_mut_ptr())
+                };
+                if rc < 0 {
+                    tracing::warn!("av_frame_make_writable failed in StreamingAudioDecoder: {rc}");
+                    continue;
                 }
                 self.dst_frame.set_samples(self.dst_cap);
             }
@@ -451,9 +460,12 @@ impl StreamingAudioDecoder {
                 }
             }
         }
+        if self.pts_synced && self.buf_start_frame < 0 {
+            self.trim_before(0);
+        }
     }
 
-    fn trim_before(&mut self, keep_from_frame: u64) {
+    fn trim_before(&mut self, keep_from_frame: i64) {
         if keep_from_frame <= self.buf_start_frame {
             return;
         }
@@ -481,36 +493,34 @@ impl StreamingAudioDecoder {
             return;
         }
 
-        let end_frame = start_frame + frame_count as u64;
-        let max_forward_skip = (self.target_rate as u64) * 4;
-        if start_frame < self.buf_start_frame
-            || start_frame > self.buf_end_frame() + max_forward_skip
-        {
+        let start = start_frame as i64;
+        let end = start + frame_count as i64;
+        let max_forward_skip = (self.target_rate as i64) * 4;
+        if start < self.buf_start_frame || start > self.buf_end_frame() + max_forward_skip {
             self.seek_before(start_frame);
         }
 
         // Trim aggressively while advancing so memory stays bounded to a small sliding window.
-        let keep_behind = (self.target_rate as u64) / 4; // 0.25 s lookbehind for interpolation
-        while !self.eof && (!self.pts_synced || self.buf_end_frame() < end_frame) {
+        let keep_behind = (self.target_rate as i64) / 4; // 0.25 s lookbehind for interpolation
+        while !self.eof && (!self.pts_synced || self.buf_end_frame() < end) {
             self.decode_one_packet();
-            if self.pts_synced && start_frame > keep_behind {
-                self.trim_before(start_frame - keep_behind);
+            if self.pts_synced && start > keep_behind {
+                self.trim_before(start - keep_behind);
             }
         }
 
-        if self.pts_synced && end_frame > self.buf_start_frame && start_frame < self.buf_end_frame()
-        {
-            let copy_start = start_frame.max(self.buf_start_frame);
-            let copy_end = end_frame.min(self.buf_end_frame());
+        if self.pts_synced && end > self.buf_start_frame && start < self.buf_end_frame() {
+            let copy_start = start.max(self.buf_start_frame);
+            let copy_end = end.min(self.buf_end_frame());
             let copy_frames = (copy_end - copy_start) as usize;
             let src_idx = self.buf_offset + ((copy_start - self.buf_start_frame) as usize) * 2;
-            let dst_idx = ((copy_start - start_frame) as usize) * 2;
+            let dst_idx = ((copy_start - start) as usize) * 2;
             out[dst_idx..dst_idx + copy_frames * 2]
                 .copy_from_slice(&self.buf[src_idx..src_idx + copy_frames * 2]);
         }
 
-        if self.pts_synced && start_frame > keep_behind {
-            self.trim_before(start_frame - keep_behind);
+        if self.pts_synced && start > keep_behind {
+            self.trim_before(start - keep_behind);
         }
     }
 

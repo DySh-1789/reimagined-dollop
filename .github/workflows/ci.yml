@@ -73,7 +73,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Install FFmpeg via Homebrew
-        run: brew install ffmpeg pkg-config
+        run: |
+          brew install ffmpeg pkg-config
+          echo "PKG_CONFIG_PATH=$(brew --prefix)/lib/pkgconfig:$(brew --prefix ffmpeg)/lib/pkgconfig" >> "$GITHUB_ENV"
       - run: cargo xtask fixtures
       - run: cargo test --workspace
 
@@ -111,6 +113,10 @@ jobs:
             choco install llvm -y --no-progress
           }
           echo "LIBCLANG_PATH=C:\Program Files\LLVM\bin" >> $env:GITHUB_ENV
+      - name: Generate FFmpeg fixtures
+        run: cargo xtask fixtures
+      - name: Run full workspace tests
+        run: cargo test --workspace
       - name: Build release kadr.exe
         run: cargo build --release -p kadr-app
       - name: Package Windows bundle
@@ -135,7 +141,3 @@ jobs:
         with:
           name: kadr-windows-x64
           path: dist/kadr-windows-x64.zip
-      - name: Generate FFmpeg fixtures
-        run: cargo xtask fixtures
-      - name: Run full workspace tests
-        run: cargo test --workspace

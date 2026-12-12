@@ -25,6 +25,10 @@ pub enum MediaError {
     NoEncoder,
     #[error("failed to decode frame at requested timestamp")]
     FrameNotFound,
+    #[error("invalid video dimensions {0}x{1} (must be even and >= 2)")]
+    InvalidDimensions(u32, u32),
+    #[error("invalid frame buffer size")]
+    InvalidFrameBuffer,
 }
 
 const DEFAULT_IMAGE_DURATION_SECS: f64 = 5.0;

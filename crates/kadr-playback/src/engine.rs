@@ -343,11 +343,48 @@ impl ResolvedFrameSet {
     }
 }
 
+fn is_opaque_fullscreen_clip(
+    clip: &kadr_core::Clip,
+    asset: &kadr_core::MediaAsset,
+    settings: &kadr_core::SequenceSettings,
+) -> bool {
+    if clip.opacity < 1.0 - 1e-4 || asset.is_image {
+        return false;
+    }
+    if clip.transform.rotation_deg.abs() > 1e-3 {
+        return false;
+    }
+    let Some(v) = &asset.video else {
+        return false;
+    };
+    let sw = v.width.max(1) as f32;
+    let sh = v.height.max(1) as f32;
+    let cw = settings.width.max(1) as f32;
+    let ch = settings.height.max(1) as f32;
+
+    let base_rad = (v.rotation_deg as f32).to_radians();
+    let cos_b = base_rad.cos().abs();
+    let sin_b = base_rad.sin().abs();
+    let base_w = sw * cos_b + sh * sin_b;
+    let base_h = sw * sin_b + sh * cos_b;
+    let fit = (cw / base_w.max(1.0)).min(ch / base_h.max(1.0));
+
+    let half_ndc_x = (base_w * fit * clip.transform.scale_x.abs()) / cw;
+    let half_ndc_y = (base_h * fit * clip.transform.scale_y.abs()) / ch;
+    half_ndc_x - clip.transform.x.abs() >= 1.0 - 1e-4
+        && half_ndc_y - clip.transform.y.abs() >= 1.0 - 1e-4
+}
+
 struct AudioSharedState {
     project: Arc<RwLock<Project>>,
     /// Bounded LRU of 2-second stereo `i16` chunks decoded lazily on demand.
     audio_chunks: Arc<Mutex<AudioChunkCache>>,
     audio_dec_queue: Arc<AudioDecQueue>,
+    /// Active audio media IDs around the playhead that must not be evicted by `kadr-audio-dec`.
+    protected_audio: RwLock<HashSet<MediaId>>,
+    /// Lock-free flush barrier `(seek_gen, ack_gen)` shared with `CpalSink` so `kadr-audio-feed`
+    /// never pushes new audio into the ring buffer while the RT callback is still draining old samples.
+    flush_gate: Option<(Arc<AtomicU64>, Arc<AtomicU64>)>,
     feed_sample: AtomicU64,
     playing_unity: AtomicBool,
     quit: AtomicBool,
@@ -419,6 +456,7 @@ impl PlaybackEngine {
         let sample_rate = sink.sample_rate().max(1);
         let chunk_frames = (sample_rate as usize) * (AUDIO_CHUNK_SECS as usize);
         let producer = sink.take_producer();
+        let flush_gate = sink.flush_gate();
         let project_arc = Arc::new(RwLock::new(project));
         let audio_chunks = Arc::new(Mutex::new(AudioChunkCache::new(
             budget.audio_chunk_cache_bytes,
@@ -429,6 +467,8 @@ impl PlaybackEngine {
             project: Arc::clone(&project_arc),
             audio_chunks: Arc::clone(&audio_chunks),
             audio_dec_queue: Arc::clone(&audio_dec_queue),
+            protected_audio: RwLock::new(HashSet::new()),
+            flush_gate,
             feed_sample: AtomicU64::new(0),
             playing_unity: AtomicBool::new(false),
             quit: AtomicBool::new(false),
@@ -484,25 +524,34 @@ impl PlaybackEngine {
                                     dec_tick = dec_tick.wrapping_add(1);
                                     let cap =
                                         shared.max_audio_decoders.load(Ordering::Relaxed).max(1);
-                                    while decoders.len() > cap {
-                                        if let Some(oldest) = decoders
-                                            .iter()
-                                            .min_by_key(|(_, (_, last))| *last)
-                                            .map(|(k, _)| *k)
-                                        {
-                                            decoders.remove(&oldest);
-                                        } else {
-                                            break;
+                                    {
+                                        let protected = shared.protected_audio.read();
+                                        while decoders.len() > cap {
+                                            let oldest = decoders
+                                                .iter()
+                                                .filter(|(id, _)| {
+                                                    **id != req.media_id && !protected.contains(id)
+                                                })
+                                                .min_by_key(|(_, (_, last))| *last)
+                                                .map(|(k, _)| *k);
+                                            if let Some(oldest) = oldest {
+                                                decoders.remove(&oldest);
+                                            } else {
+                                                break;
+                                            }
                                         }
                                     }
                                     if !decoders.contains_key(&req.media_id) {
-                                        if decoders.len() >= cap
-                                            && let Some(oldest) = decoders
+                                        if decoders.len() >= cap {
+                                            let protected = shared.protected_audio.read();
+                                            if let Some(oldest) = decoders
                                                 .iter()
+                                                .filter(|(id, _)| !protected.contains(id))
                                                 .min_by_key(|(_, (_, last))| *last)
                                                 .map(|(k, _)| *k)
-                                        {
-                                            decoders.remove(&oldest);
+                                            {
+                                                decoders.remove(&oldest);
+                                            }
                                         }
                                         if let Ok(d) = StreamingAudioDecoder::open(
                                             &req.path,
@@ -553,6 +602,12 @@ impl PlaybackEngine {
                     while !shared.quit.load(Ordering::Acquire) {
                         if !shared.playing_unity.load(Ordering::Acquire) {
                             thread::sleep(Duration::from_millis(8));
+                            continue;
+                        }
+                        if let Some((seek_gen, ack_gen)) = &shared.flush_gate
+                            && seek_gen.load(Ordering::Acquire) != ack_gen.load(Ordering::Acquire)
+                        {
+                            thread::sleep(Duration::from_millis(2));
                             continue;
                         }
                         if prod.slots() < BLOCK_FRAMES * 2 {
@@ -644,9 +699,14 @@ impl PlaybackEngine {
                                 .audio_dec_queue
                                 .enqueue_many(std::mem::take(&mut to_enqueue));
                         }
-                        // Discard block if seek/shuttle bumped reset_generation while mixing.
+                        // Discard block if seek/shuttle bumped reset_generation or flush is pending.
                         if shared.reset_generation.load(Ordering::Acquire) != gen_before
                             || !shared.playing_unity.load(Ordering::Acquire)
+                        {
+                            continue;
+                        }
+                        if let Some((seek_gen, ack_gen)) = &shared.flush_gate
+                            && seek_gen.load(Ordering::Acquire) != ack_gen.load(Ordering::Acquire)
                         {
                             continue;
                         }
@@ -729,11 +789,42 @@ impl PlaybackEngine {
         if gop_changed {
             self.workers.clear();
         } else {
+            let active: HashSet<MediaId> = {
+                let proj = self.project.read();
+                let mut set = HashSet::new();
+                for layer in proj
+                    .timeline
+                    .active_video_layers_at(self.playhead)
+                    .into_iter()
+                    .rev()
+                {
+                    match layer.source {
+                        ActiveVideoSource::Single { clip, .. } => {
+                            set.insert(clip.source);
+                            if let Some(asset) = proj.media.get(clip.source)
+                                && is_opaque_fullscreen_clip(clip, asset, &proj.settings)
+                            {
+                                break;
+                            }
+                        }
+                        ActiveVideoSource::Transition {
+                            left_clip,
+                            right_clip,
+                            ..
+                        } => {
+                            set.insert(left_clip.source);
+                            set.insert(right_clip.source);
+                        }
+                    }
+                }
+                set
+            };
             let cap = budget.max_active_video_workers.max(1);
             while self.workers.len() > cap {
                 let oldest = self
                     .workers
                     .iter()
+                    .filter(|(id, _)| !active.contains(id))
                     .min_by_key(|(_, (_, last))| *last)
                     .map(|(id, _)| *id);
                 if let Some(id) = oldest {
@@ -916,10 +1007,20 @@ impl PlaybackEngine {
         let active: HashSet<MediaId> = {
             let proj = self.project.read();
             let mut set = HashSet::new();
-            for layer in proj.timeline.active_video_layers_at(self.playhead) {
+            for layer in proj
+                .timeline
+                .active_video_layers_at(self.playhead)
+                .into_iter()
+                .rev()
+            {
                 match layer.source {
                     ActiveVideoSource::Single { clip, .. } => {
                         set.insert(clip.source);
+                        if let Some(asset) = proj.media.get(clip.source)
+                            && is_opaque_fullscreen_clip(clip, asset, &proj.settings)
+                        {
+                            break;
+                        }
                     }
                     ActiveVideoSource::Transition {
                         left_clip,
@@ -997,6 +1098,7 @@ impl PlaybackEngine {
         let chunk_frames = self.audio_shared.chunk_frames as u64;
         let win_end = t + Time::from_secs_f64(AUDIO_CHUNK_SECS as f64 * 2.0);
         let mut reqs = Vec::new();
+        let mut active_audio = HashSet::new();
         let chunks = self.audio_shared.audio_chunks.lock();
 
         for trk in proj.timeline.audible_audio_tracks() {
@@ -1030,6 +1132,7 @@ impl PlaybackEngine {
                 if !asset.path.exists() {
                     continue;
                 }
+                active_audio.insert(asset.id);
                 let probe_t = t.max(eff_start);
                 let src_t = clip.timeline_to_source(probe_t).max(Time::ZERO);
                 let src_frame = (src_t.as_secs_f64() * sr).floor().max(0.0) as u64;
@@ -1048,6 +1151,7 @@ impl PlaybackEngine {
             }
         }
         drop(chunks);
+        *self.audio_shared.protected_audio.write() = active_audio;
         if !reqs.is_empty() {
             self.audio_shared.audio_dec_queue.enqueue_many(reqs);
         }
@@ -1214,11 +1318,18 @@ impl PlaybackEngine {
             PlaybackState::Playing { rate } => rate,
             _ => 1.0,
         };
+        let prefetch_depth: i64 = if self.budget.frame_cache_bytes <= 128 * 1024 * 1024 {
+            1
+        } else if self.budget.frame_cache_bytes <= 256 * 1024 * 1024 {
+            2
+        } else {
+            4
+        };
 
         let mut urgent_by_media: HashMap<MediaId, Vec<Time>> = HashMap::new();
         let mut prefetch_by_media: HashMap<MediaId, Vec<Time>> = HashMap::new();
 
-        for layer in proj.timeline.active_video_layers_at(t) {
+        for layer in proj.timeline.active_video_layers_at(t).into_iter().rev() {
             match layer.source {
                 ActiveVideoSource::Single { clip, source_time } => {
                     urgent_by_media
@@ -1227,10 +1338,15 @@ impl PlaybackEngine {
                         .push(source_time);
                     if prefetch {
                         let pref_list = prefetch_by_media.entry(clip.source).or_default();
-                        for k in 1..=4 {
+                        for k in 1..=prefetch_depth {
                             let dt = Time((step.0 as f64 * k as f64 * rate as f64) as i64);
                             pref_list.push(clip.timeline_to_source(t + dt).max(Time::ZERO));
                         }
+                    }
+                    if let Some(asset) = proj.media.get(clip.source)
+                        && is_opaque_fullscreen_clip(clip, asset, &proj.settings)
+                    {
+                        break;
                     }
                 }
                 ActiveVideoSource::Transition {
@@ -1308,13 +1424,24 @@ impl PlaybackEngine {
             })
         };
 
-        for layer in proj.timeline.active_video_layers_at(self.playhead) {
+        // Iterate top-to-bottom so an already-resolved opaque fullscreen clip culls all lower layers.
+        for layer in proj
+            .timeline
+            .active_video_layers_at(self.playhead)
+            .into_iter()
+            .rev()
+        {
             match layer.source {
                 ActiveVideoSource::Single { clip, source_time } => {
                     if let Some(rc) = resolve_clip(clip, source_time) {
                         hash = hash.wrapping_mul(1315423911) ^ (rc.frame.pts.0 as u64);
                         hash = hash.rotate_left(7) ^ (Arc::as_ptr(&rc.frame) as usize as u64);
                         layers.push(ResolvedLayer::Single(rc));
+                        if let Some(asset) = proj.media.get(clip.source)
+                            && is_opaque_fullscreen_clip(clip, asset, &proj.settings)
+                        {
+                            break;
+                        }
                     }
                 }
                 ActiveVideoSource::Transition {
@@ -1361,6 +1488,8 @@ impl PlaybackEngine {
                 }
             }
         }
+        // Restore bottom-to-top compositing order for the GPU renderer.
+        layers.reverse();
 
         ResolvedFrameSet {
             layers,

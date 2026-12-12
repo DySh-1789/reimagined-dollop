@@ -249,9 +249,11 @@ impl AddClips {
 
 impl Command for AddClips {
     fn apply(&mut self, project: &mut Project) -> Result<(), EditError> {
+        for (track_id, _) in &self.placements {
+            ensure_unlocked(&project.timeline, *track_id)?;
+        }
         let backup = project.timeline.clone();
         for (track_id, clip) in &self.placements {
-            ensure_unlocked(&project.timeline, *track_id)?;
             let trk = project
                 .timeline
                 .find_track_mut(*track_id)
@@ -382,6 +384,7 @@ impl Command for MoveClips {
 
         // Build complete map of ClipId -> (target_track, new_start)
         let mut plan: HashMap<ClipId, (TrackId, Time)> = HashMap::new();
+        let mut delta_by_link: HashMap<LinkId, Time> = HashMap::new();
         let mut primary_delta = Time::ZERO;
         if let Some(first) = self.moves.first() {
             let (_, c) = project
@@ -392,7 +395,7 @@ impl Command for MoveClips {
         }
 
         for mv in &self.moves {
-            let (src_trk, _) = project
+            let (src_trk, src_clip) = project
                 .timeline
                 .find_clip(mv.clip_id)
                 .ok_or(EditError::ClipNotFound(mv.clip_id))?;
@@ -409,6 +412,11 @@ impl Command for MoveClips {
             if dst_trk.locked {
                 return Err(EditError::TrackLocked(dst_trk.id));
             }
+            if let Some(link) = src_clip.link {
+                delta_by_link
+                    .entry(link)
+                    .or_insert(mv.new_start - src_clip.timeline_start);
+            }
             plan.insert(mv.clip_id, (mv.new_track, mv.new_start));
         }
 
@@ -423,7 +431,11 @@ impl Command for MoveClips {
                     if trk.locked {
                         return Err(EditError::TrackLocked(trk.id));
                     }
-                    let new_start = clip.timeline_start + primary_delta;
+                    let delta = clip
+                        .link
+                        .and_then(|l| delta_by_link.get(&l).copied())
+                        .unwrap_or(primary_delta);
+                    let new_start = clip.timeline_start + delta;
                     entry.insert((trk.id, new_start));
                 }
             }
@@ -622,9 +634,17 @@ impl Command for SplitAt {
             }
         }
         let backup = project.timeline.clone();
-        let multi = targets.len() > 1;
-        let left_link = multi.then(LinkId::new);
-        let right_link = multi.then(LinkId::new);
+        let splittable_count = project
+            .timeline
+            .all_tracks()
+            .flat_map(|t| t.clips.iter())
+            .filter(|c| {
+                targets.contains(&c.id) && self.at > c.timeline_start && self.at < c.timeline_end()
+            })
+            .count();
+        let multi_split = splittable_count > 1;
+        let left_link = multi_split.then(LinkId::new);
+        let right_link = multi_split.then(LinkId::new);
 
         for target_id in targets {
             for trk in project.timeline.all_tracks_mut() {
@@ -640,7 +660,7 @@ impl Command for SplitAt {
 
                     let mut left = clip.clone();
                     left.duration = left_dur;
-                    if multi {
+                    if multi_split {
                         left.link = left_link;
                     }
 
@@ -649,9 +669,7 @@ impl Command for SplitAt {
                     right.timeline_start = self.at;
                     right.source_in = right_source_in;
                     right.duration = right_dur;
-                    if multi {
-                        right.link = right_link;
-                    }
+                    right.link = if multi_split { right_link } else { None };
 
                     let right_id = right.id;
                     trk.clips[idx] = left;
@@ -1109,6 +1127,9 @@ impl Command for RemoveTrack {
             .iter()
             .position(|t| t.id == self.track_id)
         {
+            if project.timeline.video_tracks[idx].locked {
+                return Err(EditError::TrackLocked(self.track_id));
+            }
             if project.timeline.video_tracks.len() <= 1 {
                 return Err(EditError::CannotRemoveLastTrack);
             }
@@ -1122,6 +1143,9 @@ impl Command for RemoveTrack {
             .iter()
             .position(|t| t.id == self.track_id)
         {
+            if project.timeline.audio_tracks[idx].locked {
+                return Err(EditError::TrackLocked(self.track_id));
+            }
             if project.timeline.audio_tracks.len() <= 1 {
                 return Err(EditError::CannotRemoveLastTrack);
             }
@@ -1241,8 +1265,12 @@ impl Command for LinkClips {
     fn apply(&mut self, project: &mut Project) -> Result<(), EditError> {
         self.prev_links.clear();
         for &id in &self.clip_ids {
-            if project.timeline.find_clip(id).is_none() {
-                return Err(EditError::ClipNotFound(id));
+            let (trk, _) = project
+                .timeline
+                .find_clip(id)
+                .ok_or(EditError::ClipNotFound(id))?;
+            if trk.locked {
+                return Err(EditError::TrackLocked(trk.id));
             }
         }
         for trk in project.timeline.all_tracks_mut() {
@@ -1301,6 +1329,11 @@ impl Command for UnlinkClips {
         let expanded: BTreeSet<ClipId> = expand_linked(&project.timeline, &self.clip_ids, false)?
             .into_iter()
             .collect();
+        for trk in project.timeline.all_tracks() {
+            if trk.locked && trk.clips.iter().any(|c| expanded.contains(&c.id)) {
+                return Err(EditError::TrackLocked(trk.id));
+            }
+        }
         for trk in project.timeline.all_tracks_mut() {
             for c in &mut trk.clips {
                 if expanded.contains(&c.id) {
@@ -1324,6 +1357,60 @@ impl Command for UnlinkClips {
 
     fn label(&self) -> &str {
         "Unlink Clips"
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RelocateMedia
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+pub struct RelocateMedia {
+    pub media_id: crate::media::MediaId,
+    pub updated_asset: MediaAsset,
+    prev_asset: Option<MediaAsset>,
+}
+
+impl RelocateMedia {
+    pub fn new(media_id: crate::media::MediaId, mut updated_asset: MediaAsset) -> Self {
+        updated_asset.id = media_id;
+        Self {
+            media_id,
+            updated_asset,
+            prev_asset: None,
+        }
+    }
+}
+
+impl Command for RelocateMedia {
+    fn apply(&mut self, project: &mut Project) -> Result<(), EditError> {
+        let Some(existing) = project.media.assets.get(&self.media_id).cloned() else {
+            return Err(EditError::MediaNotFound(self.media_id));
+        };
+        project
+            .media
+            .assets
+            .insert(self.media_id, self.updated_asset.clone());
+        if let Err(e) = project.timeline.validate(&project.media) {
+            project.media.assets.insert(self.media_id, existing);
+            return Err(e.into());
+        }
+        self.prev_asset = Some(existing);
+        Ok(())
+    }
+
+    fn revert(&mut self, project: &mut Project) {
+        if let Some(prev) = self.prev_asset.take() {
+            project.media.assets.insert(self.media_id, prev);
+        }
+    }
+
+    fn label(&self) -> &str {
+        "Relocate Media"
     }
 
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {

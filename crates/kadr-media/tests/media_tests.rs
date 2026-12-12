@@ -301,3 +301,18 @@ fn bmp_import_and_thumbnail_and_bitrate_scaling() {
     assert!(b_1080_60 > b_1080_30);
     assert!(b_4k_30 >= 30_000_000);
 }
+
+#[test]
+fn encoder_rejects_odd_or_zero_dimensions() {
+    let out = std::env::temp_dir().join("kadr_invalid_dims.mp4");
+    let cfg = ExportCodecConfig {
+        width: 191,
+        height: 108,
+        ..Default::default()
+    };
+    let err = Mp4Encoder::create(&out, &cfg)
+        .err()
+        .expect("odd width must fail");
+    assert!(matches!(err, MediaError::InvalidDimensions(191, 108)));
+    assert!(!out.exists());
+}

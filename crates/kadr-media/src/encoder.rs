@@ -78,6 +78,13 @@ pub struct Mp4Encoder {
 
 impl Mp4Encoder {
     pub fn create(path: &Path, cfg: &ExportCodecConfig) -> Result<Self, MediaError> {
+        if cfg.width < 2
+            || cfg.height < 2
+            || !cfg.width.is_multiple_of(2)
+            || !cfg.height.is_multiple_of(2)
+        {
+            return Err(MediaError::InvalidDimensions(cfg.width, cfg.height));
+        }
         crate::init();
         let mut octx = format::output(path)?;
         let global_header = octx.format().flags().contains(format::Flags::GLOBAL_HEADER);
@@ -104,7 +111,8 @@ impl Mp4Encoder {
         let a_enc_tb = ffmpeg_next::Rational(1, cfg.sample_rate as i32);
         a_enc.set_time_base(a_enc_tb);
         let a_opened = a_enc.open_as(a_codec)?;
-        let a_frame_size = a_opened.frame_size().max(1024) as usize;
+        let fs = a_opened.frame_size() as usize;
+        let a_frame_size = if fs == 0 { 1024 } else { fs };
 
         let mut a_ost = octx.add_stream(a_codec)?;
         let a_stream_idx = a_ost.index();
@@ -160,21 +168,20 @@ impl Mp4Encoder {
         v: &[u8],
         frame_index: i64,
     ) -> Result<(), MediaError> {
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let cw = self.width.div_ceil(2) as usize;
+        let ch = self.height.div_ceil(2) as usize;
+        if y.len() < w * h || u.len() < cw * ch || v.len() < cw * ch {
+            return Err(MediaError::InvalidFrameBuffer);
+        }
         unsafe {
             let rc = ffmpeg_next::ffi::av_frame_make_writable(self.v_frame.as_mut_ptr());
             if rc < 0 {
                 return Err(MediaError::Ffmpeg(ffmpeg_next::Error::from(rc)));
             }
         }
-        copy_into_ff_plane(
-            y,
-            self.width as usize,
-            self.height as usize,
-            self.v_frame.stride(0),
-            self.v_frame.data_mut(0),
-        );
-        let cw = self.width.div_ceil(2) as usize;
-        let ch = self.height.div_ceil(2) as usize;
+        copy_into_ff_plane(y, w, h, self.v_frame.stride(0), self.v_frame.data_mut(0));
         if self.v_pix_fmt == format::Pixel::NV12 {
             pack_uv_into_nv12(
                 u,
@@ -228,10 +235,19 @@ impl Mp4Encoder {
 
     fn drain_video_packets(&mut self) -> Result<(), MediaError> {
         let mut pkt = Packet::empty();
-        while self.v_encoder.receive_packet(&mut pkt).is_ok() {
-            pkt.set_stream(self.v_stream_idx);
-            pkt.rescale_ts(self.v_enc_tb, self.v_ost_tb);
-            pkt.write_interleaved(&mut self.octx)?;
+        loop {
+            match self.v_encoder.receive_packet(&mut pkt) {
+                Ok(()) => {
+                    pkt.set_stream(self.v_stream_idx);
+                    pkt.rescale_ts(self.v_enc_tb, self.v_ost_tb);
+                    pkt.write_interleaved(&mut self.octx)?;
+                }
+                Err(ffmpeg_next::Error::Other { errno }) if errno == ffmpeg_next::error::EAGAIN => {
+                    break;
+                }
+                Err(ffmpeg_next::Error::Eof) => break,
+                Err(e) => return Err(MediaError::Ffmpeg(e)),
+            }
         }
         Ok(())
     }
@@ -321,10 +337,19 @@ fn drain_audio_packets_inner(
     octx: &mut format::context::Output,
 ) -> Result<(), MediaError> {
     let mut pkt = Packet::empty();
-    while a_encoder.receive_packet(&mut pkt).is_ok() {
-        pkt.set_stream(a_stream_idx);
-        pkt.rescale_ts(a_enc_tb, a_ost_tb);
-        pkt.write_interleaved(octx)?;
+    loop {
+        match a_encoder.receive_packet(&mut pkt) {
+            Ok(()) => {
+                pkt.set_stream(a_stream_idx);
+                pkt.rescale_ts(a_enc_tb, a_ost_tb);
+                pkt.write_interleaved(octx)?;
+            }
+            Err(ffmpeg_next::Error::Other { errno }) if errno == ffmpeg_next::error::EAGAIN => {
+                break;
+            }
+            Err(ffmpeg_next::Error::Eof) => break,
+            Err(e) => return Err(MediaError::Ffmpeg(e)),
+        }
     }
     Ok(())
 }

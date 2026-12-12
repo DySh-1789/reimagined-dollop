@@ -4,15 +4,16 @@ use crate::panels::{
     self, AppAction, PoolTab, preview::PreviewQuality, timeline::TimelineViewState,
 };
 use crate::shortcuts::{self, ShortcutAction};
+use crossbeam_channel::{Receiver, Sender, unbounded};
 use eframe::egui_wgpu;
 use egui::{Color32, ColorImage, TextureHandle, TextureOptions};
 use kadr_audio::WaveformCache;
 use kadr_core::{
     AddClips, Clip, ClipId, Command, History, LinkId, MediaId, MemoryBudgetPreset, Project,
-    Rational, RemoveClips, RemoveTransition, SplitAt, Time, Track, TrackId, TrackKind,
-    TransitionId, has_newer_autosave, load_project, remove_autosave, save_project, write_autosave,
+    Rational, RelocateMedia, RemoveClips, RemoveTransition, SplitAt, Time, Track, TrackId,
+    TrackKind, TransitionId, has_newer_autosave, load_project, remove_autosave, save_project,
+    write_autosave,
 };
-use kadr_media::probe;
 use kadr_playback::{PlaybackEngine, PlaybackState};
 use kadr_render::{Compositor, CompositorPrecision, GpuContext, wgpu};
 use std::collections::{HashMap, HashSet};
@@ -64,10 +65,15 @@ pub struct KadrApp {
     timeline_state: TimelineViewState,
     export_dialog: Option<ExportDialogState>,
     recovery_prompt: Option<RecoveryPrompt>,
+    close_confirm_open: bool,
+    allow_close: bool,
 
     status_msg: Option<(String, Instant)>,
     autosave_dirty: bool,
+    edit_revision: u64,
     autosave_in_flight: Arc<AtomicBool>,
+    autosave_result_tx: Sender<(u64, Result<(), String>)>,
+    autosave_result_rx: Receiver<(u64, Result<(), String>)>,
     last_autosave: Instant,
     last_rendered_hash: u64,
     last_rendered_rev: u64,
@@ -178,6 +184,7 @@ impl KadrApp {
             None
         };
 
+        let (autosave_result_tx, autosave_result_rx) = unbounded();
         let mut app = Self {
             project,
             project_path: cli.open_project,
@@ -201,9 +208,14 @@ impl KadrApp {
             timeline_state: TimelineViewState::default(),
             export_dialog: None,
             recovery_prompt,
+            close_confirm_open: false,
+            allow_close: false,
             status_msg: None,
             autosave_dirty: false,
+            edit_revision: 0,
             autosave_in_flight: Arc::new(AtomicBool::new(false)),
+            autosave_result_tx,
+            autosave_result_rx,
             last_autosave: Instant::now(),
             last_rendered_hash: u64::MAX,
             last_rendered_rev: u64::MAX,
@@ -237,6 +249,17 @@ impl KadrApp {
         self.status_msg = Some((msg.into(), Instant::now()));
     }
 
+    fn mark_dirty(&mut self) {
+        self.autosave_dirty = true;
+        self.edit_revision = self.edit_revision.wrapping_add(1);
+    }
+
+    fn export_is_running(&self) -> bool {
+        self.export_dialog
+            .as_ref()
+            .is_some_and(ExportDialogState::is_running)
+    }
+
     fn refresh_missing_media(&mut self) {
         self.missing_media.clear();
         for asset in self.project.media.assets.values() {
@@ -260,7 +283,7 @@ impl KadrApp {
             .retain(|id, _| self.project.media.assets.contains_key(id));
         self.missing_media
             .retain(|id| self.project.media.assets.contains_key(id));
-        self.autosave_dirty = true;
+        self.mark_dirty();
         self.playback.sync_project(&self.project);
     }
 
@@ -451,7 +474,7 @@ impl KadrApp {
         }
     }
 
-    fn save_current_project(&mut self, force_dialog: bool) {
+    fn save_current_project(&mut self, force_dialog: bool) -> bool {
         let dest = if force_dialog || self.project_path.is_none() {
             rfd::FileDialog::new()
                 .add_filter("Kadr Project", &["kadr"])
@@ -469,10 +492,12 @@ impl KadrApp {
                     remove_autosave(prev_path.as_deref());
                     remove_autosave(Some(&path));
                     self.set_status(format!("Saved {}", path.display()));
+                    return true;
                 }
                 Err(e) => self.set_status(format!("Save error: {e}")),
             }
         }
+        false
     }
 
     fn reset_project_state(
@@ -481,7 +506,7 @@ impl KadrApp {
         project: Project,
         path: Option<PathBuf>,
     ) {
-        self.media_workers.cancel_pending_analyses();
+        self.media_workers.cancel_pending_tasks();
         self.project = project;
         self.project_path = path;
         self.history.clear();
@@ -491,6 +516,7 @@ impl KadrApp {
         self.thumbnails.clear();
         self.waveforms.entries.clear();
         self.autosave_dirty = false;
+        self.edit_revision = self.edit_revision.wrapping_add(1);
         self.last_autosave = Instant::now();
         self.refresh_missing_media();
         self.playback.pause();
@@ -561,21 +587,9 @@ impl KadrApp {
             .set_title(format!("Locate missing file: {existing_name}"))
             .pick_file()
         {
-            match probe(&new_path) {
-                Ok(probed) => {
-                    if let Some(asset) = self.project.media.assets.get_mut(&media_id) {
-                        asset.path = new_path;
-                        asset.name = probed.name;
-                    }
-                    self.refresh_missing_media();
-                    self.sync_after_project_change();
-                    if let Some(asset) = self.project.media.get(media_id).cloned() {
-                        self.spawn_asset_analysis(ctx.clone(), asset);
-                    }
-                    self.set_status(format!("Relocated {existing_name}"));
-                }
-                Err(e) => self.set_status(format!("Relocate failed: {e}")),
-            }
+            self.set_status(format!("Probing relocated file for {existing_name}..."));
+            self.media_workers
+                .enqueue_relocate(ctx.clone(), media_id, new_path);
         }
     }
 
@@ -662,10 +676,15 @@ impl KadrApp {
                     self.sync_after_project_change();
                 }
             }
-            ShortcutAction::Save => self.save_current_project(false),
+            ShortcutAction::Save => {
+                let _ = self.save_current_project(false);
+            }
             ShortcutAction::Open => self.open_project_dialog(ctx),
             ShortcutAction::Export => {
-                self.export_dialog = Some(ExportDialogState::new(&self.project, self.compact_vram));
+                if !self.export_is_running() {
+                    self.export_dialog =
+                        Some(ExportDialogState::new(&self.project, self.compact_vram));
+                }
             }
             ShortcutAction::Import => self.open_import_dialog(ctx),
         }
@@ -675,9 +694,35 @@ impl KadrApp {
 impl eframe::App for KadrApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        let export_running = self.export_is_running();
 
-        // Drain bounded async thumbnail / waveform / import completions
-        while let Ok((id, thumb)) = self.media_workers.thumb_rx.try_recv() {
+        // Intercept window close when there are unsaved changes or an active export
+        if ctx.input(|i| i.viewport().close_requested())
+            && !self.allow_close
+            && self.screenshot.is_none()
+            && (self.autosave_dirty || export_running)
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.close_confirm_open = true;
+        }
+
+        // Drain background autosave completions; clear dirty only if write succeeded and no newer edits occurred
+        while let Ok((rev, res)) = self.autosave_result_rx.try_recv() {
+            match res {
+                Ok(()) => {
+                    if rev == self.edit_revision {
+                        self.autosave_dirty = false;
+                    }
+                }
+                Err(err) => {
+                    self.autosave_dirty = true;
+                    self.set_status(format!("Autosave failed: {err}"));
+                }
+            }
+        }
+
+        // Drain bounded async thumbnail / waveform / import / relocate completions
+        while let Ok((id, thumb)) = self.media_workers.try_recv_thumb() {
             if self.project.media.assets.contains_key(&id) {
                 let img = ColorImage::from_rgba_unmultiplied(
                     [thumb.width as usize, thumb.height as usize],
@@ -687,12 +732,12 @@ impl eframe::App for KadrApp {
                 self.thumbnails.insert(id, tex);
             }
         }
-        while let Ok((id, peaks)) = self.media_workers.wave_rx.try_recv() {
+        while let Ok((id, peaks)) = self.media_workers.try_recv_wave() {
             if self.project.media.assets.contains_key(&id) {
                 self.waveforms.entries.insert(id, peaks);
             }
         }
-        while let Ok(res) = self.media_workers.import_rx.try_recv() {
+        while let Ok(res) = self.media_workers.try_recv_import() {
             match res {
                 Ok(asset) => {
                     let name = asset.name.clone();
@@ -706,21 +751,44 @@ impl eframe::App for KadrApp {
                 }
             }
         }
-
-        // OS drag-and-drop file import
-        let dropped: Vec<PathBuf> = ctx.input(|i| {
-            i.raw
-                .dropped_files
-                .iter()
-                .map(|f| f.path().to_path_buf())
-                .collect()
-        });
-        if !dropped.is_empty() {
-            self.import_paths(&ctx, &dropped);
+        while let Ok(res) = self.media_workers.try_recv_relocate() {
+            match res {
+                Ok((media_id, probed)) => {
+                    let new_name = probed.name.clone();
+                    let probed_copy = probed.clone();
+                    let before_rev = self.history.revision();
+                    self.execute_command(Box::new(RelocateMedia::new(media_id, probed)));
+                    if self.history.revision() != before_rev {
+                        self.refresh_missing_media();
+                        self.spawn_asset_analysis(ctx.clone(), probed_copy);
+                        self.set_status(format!("Relocated {new_name}"));
+                    }
+                }
+                Err((_media_id, path, err)) => {
+                    self.set_status(format!("Relocate failed for {}: {err}", path.display()));
+                }
+            }
         }
 
-        // Keyboard shortcuts
-        if let Some(act) = shortcuts::poll_shortcuts(&ctx) {
+        // OS drag-and-drop file import (blocked while export is running)
+        if !export_running {
+            let dropped: Vec<PathBuf> = ctx.input(|i| {
+                i.raw
+                    .dropped_files
+                    .iter()
+                    .map(|f| f.path().to_path_buf())
+                    .collect()
+            });
+            if !dropped.is_empty() {
+                self.import_paths(&ctx, &dropped);
+            }
+        }
+
+        // Keyboard shortcuts (blocked while export is running or close modal is open)
+        if !export_running
+            && !self.close_confirm_open
+            && let Some(act) = shortcuts::poll_shortcuts(&ctx)
+        {
             self.handle_shortcut(&ctx, act);
         }
 
@@ -733,24 +801,38 @@ impl eframe::App for KadrApp {
         }
 
         // 60-second non-blocking periodic autosave (only when dirty and not already running)
-        if self.autosave_dirty
-            && self.last_autosave.elapsed() >= Duration::from_secs(60)
-            && self
-                .autosave_in_flight
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-        {
-            self.autosave_dirty = false;
-            self.last_autosave = Instant::now();
-            let proj_snapshot = self.project.clone();
-            let path_snapshot = self.project_path.clone();
-            let flag = Arc::clone(&self.autosave_in_flight);
-            rayon::spawn(move || {
-                if let Err(e) = write_autosave(&proj_snapshot, path_snapshot.as_deref()) {
-                    tracing::warn!("background autosave failed: {e}");
+        if self.autosave_dirty {
+            let elapsed = self.last_autosave.elapsed();
+            let interval = Duration::from_secs(60);
+            if elapsed >= interval {
+                if self
+                    .autosave_in_flight
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    let rev = self.edit_revision;
+                    self.last_autosave = Instant::now();
+                    let proj_snapshot = self.project.clone();
+                    let path_snapshot = self.project_path.clone();
+                    let flag = Arc::clone(&self.autosave_in_flight);
+                    let res_tx = self.autosave_result_tx.clone();
+                    let cb_ctx = ctx.clone();
+                    rayon::spawn(move || {
+                        let res = write_autosave(&proj_snapshot, path_snapshot.as_deref())
+                            .map(|_| ())
+                            .map_err(|e| {
+                                tracing::warn!("background autosave failed: {e}");
+                                e.to_string()
+                            });
+                        let _ = res_tx.send((rev, res));
+                        flag.store(false, Ordering::Release);
+                        cb_ctx.request_repaint();
+                    });
                 }
-                flag.store(false, Ordering::Release);
-            });
+            } else {
+                // Ensure idle UI still wakes up to trigger periodic autosave after 60s
+                ctx.request_repaint_after(interval.saturating_sub(elapsed));
+            }
         }
 
         // Update GPU preview texture only when dirty
@@ -765,127 +847,132 @@ impl eframe::App for KadrApp {
                     .fill(Color32::from_rgb(20, 22, 27)),
             )
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.strong(egui::RichText::new("KADR").color(Color32::from_rgb(56, 189, 248)));
-                    ui.separator();
-                    if ui.button("New").clicked() {
-                        remove_autosave(self.project_path.as_deref());
-                        self.reset_project_state(&ctx, Project::new("Untitled"), None);
-                        self.set_status("New project created");
-                    }
-                    if ui.button("Open").clicked() {
-                        self.open_project_dialog(&ctx);
-                    }
-                    if ui.button("Save").clicked() {
-                        self.save_current_project(false);
-                    }
-                    if ui.button("Import").clicked() {
-                        actions.push(AppAction::OpenImportDialog);
-                    }
-                    ui.separator();
-                    if ui
-                        .add_enabled(self.history.can_undo(), egui::Button::new("Undo"))
-                        .on_hover_text(self.history.undo_label().unwrap_or("Nothing to undo"))
-                        .clicked()
-                        && self.history.undo(&mut self.project)
-                    {
-                        self.sync_after_project_change();
-                    }
-                    if ui
-                        .add_enabled(self.history.can_redo(), egui::Button::new("Redo"))
-                        .on_hover_text(self.history.redo_label().unwrap_or("Nothing to redo"))
-                        .clicked()
-                        && let Ok(true) = self.history.redo(&mut self.project)
-                    {
-                        self.sync_after_project_change();
-                    }
-                    if ui
-                        .button("Split")
-                        .on_hover_text("Split at Playhead (S)")
-                        .clicked()
-                    {
-                        self.split_selected_or_under_playhead();
-                    }
-                    ui.separator();
+                ui.add_enabled_ui(!export_running, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.strong(
+                            egui::RichText::new("KADR").color(Color32::from_rgb(56, 189, 248)),
+                        );
+                        ui.separator();
+                        if ui.button("New").clicked() {
+                            remove_autosave(self.project_path.as_deref());
+                            self.reset_project_state(&ctx, Project::new("Untitled"), None);
+                            self.set_status("New project created");
+                        }
+                        if ui.button("Open").clicked() {
+                            self.open_project_dialog(&ctx);
+                        }
+                        if ui.button("Save").clicked() {
+                            let _ = self.save_current_project(false);
+                        }
+                        if ui.button("Import").clicked() {
+                            actions.push(AppAction::OpenImportDialog);
+                        }
+                        ui.separator();
+                        if ui
+                            .add_enabled(self.history.can_undo(), egui::Button::new("Undo"))
+                            .on_hover_text(self.history.undo_label().unwrap_or("Nothing to undo"))
+                            .clicked()
+                            && self.history.undo(&mut self.project)
+                        {
+                            self.sync_after_project_change();
+                        }
+                        if ui
+                            .add_enabled(self.history.can_redo(), egui::Button::new("Redo"))
+                            .on_hover_text(self.history.redo_label().unwrap_or("Nothing to redo"))
+                            .clicked()
+                            && let Ok(true) = self.history.redo(&mut self.project)
+                        {
+                            self.sync_after_project_change();
+                        }
+                        if ui
+                            .button("Split")
+                            .on_hover_text("Split at Playhead (S)")
+                            .clicked()
+                        {
+                            self.split_selected_or_under_playhead();
+                        }
+                        ui.separator();
 
-                    let seq_label = format!(
-                        "{}x{} · {:.0}fps",
-                        self.project.settings.width,
-                        self.project.settings.height,
-                        self.project.settings.fps.as_f64()
-                    );
-                    egui::ComboBox::from_id_salt("seq_preset")
-                        .selected_text(seq_label)
-                        .show_ui(ui, |ui| {
-                            for (label, w, h, fps) in [
-                                ("1080p 30fps", 1920, 1080, Rational::fps(30, 1)),
-                                ("1080p 60fps", 1920, 1080, Rational::fps(60, 1)),
-                                ("4K 30fps", 3840, 2160, Rational::fps(30, 1)),
-                                ("720p 30fps", 1280, 720, Rational::fps(30, 1)),
-                                (
-                                    "Vertical 9:16 (1080x1920)",
-                                    1080,
-                                    1920,
-                                    Rational::fps(30, 1),
-                                ),
-                            ] {
-                                if ui.selectable_label(false, label).clicked() {
-                                    self.project.settings.width = w;
-                                    self.project.settings.height = h;
-                                    self.project.settings.fps = fps;
-                                    self.autosave_dirty = true;
-                                    self.playback.sync_project(&self.project);
+                        let seq_label = format!(
+                            "{}x{} · {:.0}fps",
+                            self.project.settings.width,
+                            self.project.settings.height,
+                            self.project.settings.fps.as_f64()
+                        );
+                        egui::ComboBox::from_id_salt("seq_preset")
+                            .selected_text(seq_label)
+                            .show_ui(ui, |ui| {
+                                for (label, w, h, fps) in [
+                                    ("1080p 30fps", 1920, 1080, Rational::fps(30, 1)),
+                                    ("1080p 60fps", 1920, 1080, Rational::fps(60, 1)),
+                                    ("4K 30fps", 3840, 2160, Rational::fps(30, 1)),
+                                    ("720p 30fps", 1280, 720, Rational::fps(30, 1)),
+                                    (
+                                        "Vertical 9:16 (1080x1920)",
+                                        1080,
+                                        1920,
+                                        Rational::fps(30, 1),
+                                    ),
+                                ] {
+                                    if ui.selectable_label(false, label).clicked() {
+                                        self.project.settings.width = w;
+                                        self.project.settings.height = h;
+                                        self.project.settings.fps = fps;
+                                        self.mark_dirty();
+                                        self.playback.sync_project(&self.project);
+                                    }
+                                }
+                            });
+
+                        let mut chosen_preset = self.memory_preset;
+                        egui::ComboBox::from_id_salt("ram_budget")
+                            .width(110.0)
+                            .selected_text(format!("RAM: {}", self.memory_preset.short_label()))
+                            .show_ui(ui, |ui| {
+                                for p in MemoryBudgetPreset::all() {
+                                    ui.selectable_value(&mut chosen_preset, p, p.label());
+                                }
+                            })
+                            .response
+                            .on_hover_text("Cache & decoder worker memory budget");
+                        if chosen_preset != self.memory_preset {
+                            self.apply_memory_preset(chosen_preset);
+                        }
+
+                        let mut vram_8bit = self.compact_vram;
+                        let supports_16f = self.compositor.context().supports_rgba16float;
+                        if ui
+                            .add_enabled(
+                                supports_16f,
+                                egui::Checkbox::new(&mut vram_8bit, "8-bit VRAM"),
+                            )
+                            .on_hover_text(if supports_16f {
+                                "Use Rgba8UnormSrgb render targets (halves VRAM for <=2 GB iGPUs)"
+                            } else {
+                                "Adapter lacks float16 filtering; 8-bit VRAM mode active"
+                            })
+                            .changed()
+                        {
+                            self.set_compact_vram(vram_8bit);
+                        }
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .button(egui::RichText::new("Export MP4").strong())
+                                .clicked()
+                                && !export_running
+                            {
+                                self.export_dialog =
+                                    Some(ExportDialogState::new(&self.project, self.compact_vram));
+                            }
+                            if let Some((msg, when)) = &self.status_msg {
+                                if when.elapsed() < Duration::from_secs(5) {
+                                    ui.colored_label(Color32::from_rgb(250, 204, 21), msg);
+                                } else {
+                                    self.status_msg = None;
                                 }
                             }
                         });
-
-                    let mut chosen_preset = self.memory_preset;
-                    egui::ComboBox::from_id_salt("ram_budget")
-                        .width(110.0)
-                        .selected_text(format!("RAM: {}", self.memory_preset.short_label()))
-                        .show_ui(ui, |ui| {
-                            for p in MemoryBudgetPreset::all() {
-                                ui.selectable_value(&mut chosen_preset, p, p.label());
-                            }
-                        })
-                        .response
-                        .on_hover_text("Cache & decoder worker memory budget");
-                    if chosen_preset != self.memory_preset {
-                        self.apply_memory_preset(chosen_preset);
-                    }
-
-                    let mut vram_8bit = self.compact_vram;
-                    let supports_16f = self.compositor.context().supports_rgba16float;
-                    if ui
-                        .add_enabled(
-                            supports_16f,
-                            egui::Checkbox::new(&mut vram_8bit, "8-bit VRAM"),
-                        )
-                        .on_hover_text(if supports_16f {
-                            "Use Rgba8UnormSrgb render targets (halves VRAM for <=2 GB iGPUs)"
-                        } else {
-                            "Adapter lacks float16 filtering; 8-bit VRAM mode active"
-                        })
-                        .changed()
-                    {
-                        self.set_compact_vram(vram_8bit);
-                    }
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .button(egui::RichText::new("Export MP4").strong())
-                            .clicked()
-                        {
-                            self.export_dialog =
-                                Some(ExportDialogState::new(&self.project, self.compact_vram));
-                        }
-                        if let Some((msg, when)) = &self.status_msg {
-                            if when.elapsed() < Duration::from_secs(5) {
-                                ui.colored_label(Color32::from_rgb(250, 204, 21), msg);
-                            } else {
-                                self.status_msg = None;
-                            }
-                        }
                     });
                 });
             });
@@ -904,18 +991,20 @@ impl eframe::App for KadrApp {
                     .fill(Color32::from_rgb(18, 20, 25)),
             )
             .show(ui, |ui| {
-                panels::timeline::show(
-                    ui,
-                    &self.project,
-                    &mut self.playback,
-                    &self.thumbnails,
-                    &self.waveforms,
-                    &self.missing_media,
-                    self.selected_clip,
-                    self.selected_transition,
-                    &mut self.timeline_state,
-                    &mut actions,
-                );
+                ui.add_enabled_ui(!export_running, |ui| {
+                    panels::timeline::show(
+                        ui,
+                        &self.project,
+                        &mut self.playback,
+                        &self.thumbnails,
+                        &self.waveforms,
+                        &self.missing_media,
+                        self.selected_clip,
+                        self.selected_transition,
+                        &mut self.timeline_state,
+                        &mut actions,
+                    );
+                });
             });
         let tl_resize_cursor = ctx.output(|o| {
             matches!(
@@ -941,14 +1030,16 @@ impl eframe::App for KadrApp {
                     .fill(Color32::from_rgb(22, 24, 30)),
             )
             .show(ui, |ui| {
-                panels::media_pool::show(
-                    ui,
-                    &self.project,
-                    &self.thumbnails,
-                    &self.missing_media,
-                    &mut self.pool_tab,
-                    &mut actions,
-                );
+                ui.add_enabled_ui(!export_running, |ui| {
+                    panels::media_pool::show(
+                        ui,
+                        &self.project,
+                        &self.thumbnails,
+                        &self.missing_media,
+                        &mut self.pool_tab,
+                        &mut actions,
+                    );
+                });
             });
 
         // Right Inspector
@@ -961,13 +1052,15 @@ impl eframe::App for KadrApp {
                     .fill(Color32::from_rgb(22, 24, 30)),
             )
             .show(ui, |ui| {
-                panels::inspector::show(
-                    ui,
-                    &self.project,
-                    self.selected_clip,
-                    self.selected_transition,
-                    &mut actions,
-                );
+                ui.add_enabled_ui(!export_running, |ui| {
+                    panels::inspector::show(
+                        ui,
+                        &self.project,
+                        self.selected_clip,
+                        self.selected_transition,
+                        &mut actions,
+                    );
+                });
             });
 
         // Center GPU Preview
@@ -977,13 +1070,15 @@ impl eframe::App for KadrApp {
                 egui::Frame::central_panel(&ctx.global_style()).fill(Color32::from_rgb(14, 15, 19)),
             )
             .show(ui, |ui| {
-                desired_preview_dims = panels::preview::show(
-                    ui,
-                    &self.project,
-                    &mut self.playback,
-                    self.preview_tex_id,
-                    &mut self.preview_quality,
-                );
+                ui.add_enabled_ui(!export_running, |ui| {
+                    desired_preview_dims = panels::preview::show(
+                        ui,
+                        &self.project,
+                        &mut self.playback,
+                        self.preview_tex_id,
+                        &mut self.preview_quality,
+                    );
+                });
             });
         if desired_preview_dims != self.preview_target_dims {
             self.preview_target_dims = desired_preview_dims;
@@ -1057,6 +1152,62 @@ impl eframe::App for KadrApp {
             ExportDialogEvent::None => {}
         }
 
+        // Close confirmation modal (unsaved edits or active export)
+        if self.close_confirm_open {
+            let mut close_now = false;
+            let mut dismiss = false;
+            let is_exporting = self.export_is_running();
+            egui::Window::new(if is_exporting {
+                "Export In Progress"
+            } else {
+                "Unsaved Changes"
+            })
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(&ctx, |ui| {
+                ui.set_min_width(340.0);
+                if is_exporting {
+                    ui.label("An export is currently running. Cancel it and quit?");
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Cancel Export & Quit").clicked() {
+                            if let Some(dlg) = &mut self.export_dialog {
+                                dlg.cancel_and_join();
+                            }
+                            close_now = true;
+                        }
+                        if ui.button("Keep Exporting").clicked() {
+                            dismiss = true;
+                        }
+                    });
+                } else {
+                    ui.label("You have unsaved changes. Save before closing?");
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Save & Quit").clicked() && self.save_current_project(false) {
+                            close_now = true;
+                        }
+                        if ui.button("Discard & Quit").clicked() {
+                            self.autosave_dirty = false;
+                            remove_autosave(self.project_path.as_deref());
+                            close_now = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            dismiss = true;
+                        }
+                    });
+                }
+            });
+            if close_now {
+                self.close_confirm_open = false;
+                self.allow_close = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            } else if dismiss {
+                self.close_confirm_open = false;
+            }
+        }
+
         // Autosave recovery modal (on launch or opening a project with a newer .autosave)
         if let Some(prompt) = self.recovery_prompt.take() {
             let mut decision: Option<bool> = None;
@@ -1084,7 +1235,7 @@ impl eframe::App for KadrApp {
                 Some(true) => match load_project(&prompt.autosave_path) {
                     Ok(proj) => {
                         self.reset_project_state(&ctx, proj, prompt.main_path);
-                        self.autosave_dirty = true;
+                        self.mark_dirty();
                         self.set_status("Recovered autosave — save project to keep changes");
                     }
                     Err(e) => self.set_status(format!("Autosave load failed: {e}")),
@@ -1141,7 +1292,12 @@ impl eframe::App for KadrApp {
     }
 
     fn on_exit(&mut self) {
-        remove_autosave(self.project_path.as_deref());
+        if let Some(dlg) = &mut self.export_dialog {
+            dlg.cancel_and_join();
+        }
+        if !self.autosave_dirty && self.recovery_prompt.is_none() {
+            remove_autosave(self.project_path.as_deref());
+        }
     }
 }
 

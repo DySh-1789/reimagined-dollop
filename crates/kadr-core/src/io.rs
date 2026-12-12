@@ -1,6 +1,8 @@
 use crate::project::{PROJECT_SCHEMA_VERSION, Project};
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use thiserror::Error;
+use uuid::Uuid;
 
 #[derive(Debug, Error)]
 pub enum IoError {
@@ -14,6 +16,35 @@ pub enum IoError {
     UnsupportedVersion(u32),
 }
 
+fn default_autosave_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(dir) = std::env::var("LOCALAPPDATA")
+            && !dir.is_empty()
+        {
+            return PathBuf::from(dir).join("Kadr").join("autosave");
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Ok(dir) = std::env::var("XDG_DATA_HOME")
+            && !dir.is_empty()
+        {
+            return PathBuf::from(dir).join("kadr").join("autosave");
+        }
+        if let Ok(home) = std::env::var("HOME")
+            && !home.is_empty()
+        {
+            return PathBuf::from(home)
+                .join(".local")
+                .join("share")
+                .join("kadr")
+                .join("autosave");
+        }
+    }
+    std::env::temp_dir().join("kadr-autosave")
+}
+
 pub fn autosave_path(project_path: Option<&Path>) -> PathBuf {
     match project_path {
         Some(p) => {
@@ -21,12 +52,18 @@ pub fn autosave_path(project_path: Option<&Path>) -> PathBuf {
             s.push(".autosave");
             PathBuf::from(s)
         }
-        None => std::env::temp_dir().join("untitled.kadr.autosave"),
+        None => default_autosave_dir().join("untitled.kadr.autosave"),
     }
 }
 
+fn effective_base_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
 pub fn save_project(project: &Project, path: &Path) -> Result<(), IoError> {
-    let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let base_dir = effective_base_dir(path);
     let mut stored = project.clone();
     for asset in stored.media.assets.values_mut() {
         asset.path = make_relative_or_keep(&asset.path, base_dir);
@@ -39,7 +76,7 @@ pub fn save_project(project: &Project, path: &Path) -> Result<(), IoError> {
 pub fn load_project(path: &Path) -> Result<Project, IoError> {
     let text = std::fs::read_to_string(path)?;
     let mut project = migrate_ron(&text)?;
-    let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let base_dir = effective_base_dir(path);
     for asset in project.media.assets.values_mut() {
         if asset.path.is_relative() {
             asset.path = normalize_path(&base_dir.join(&asset.path));
@@ -124,24 +161,54 @@ fn atomic_write(dest: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
         std::fs::create_dir_all(parent)?;
     }
     let mut tmp_os = dest.as_os_str().to_os_string();
-    tmp_os.push(".tmp");
+    tmp_os.push(format!(".{}.tmp", Uuid::new_v4()));
     let tmp = PathBuf::from(tmp_os);
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, dest)?;
-    Ok(())
+    {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
+
+    let mut last_err = None;
+    for attempt in 0..5 {
+        match std::fs::rename(&tmp, dest) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                let retryable = e.kind() == std::io::ErrorKind::PermissionDenied;
+                last_err = Some(e);
+                if !retryable || attempt == 4 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20 * (attempt as u64 + 1)));
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&tmp);
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("atomic rename failed")))
+}
+
+fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path
+    }
 }
 
 fn canonicalize_best_effort(path: &Path) -> PathBuf {
     if let Ok(canon) = std::fs::canonicalize(path) {
-        return canon;
+        return strip_verbatim_prefix(canon);
     }
     if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
         && !parent.as_os_str().is_empty()
         && let Ok(canon_parent) = std::fs::canonicalize(parent)
     {
-        return canon_parent.join(name);
+        return strip_verbatim_prefix(canon_parent).join(name);
     }
-    normalize_path(path)
+    strip_verbatim_prefix(normalize_path(path))
 }
 
 fn make_relative_or_keep(target: &Path, base: &Path) -> PathBuf {
