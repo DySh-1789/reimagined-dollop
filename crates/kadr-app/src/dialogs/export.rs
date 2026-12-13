@@ -67,7 +67,41 @@ pub fn show(
         return ExportDialogEvent::None;
     };
 
-    if let Some(handle) = &dlg.active_export {
+    let finished = dlg
+        .active_export
+        .as_ref()
+        .is_some_and(ExportHandle::is_finished);
+
+    if finished {
+        if let Some(mut handle) = dlg.active_export.take() {
+            let join_res = handle.join_ref();
+            while let Ok(p) = handle.progress_rx.try_recv() {
+                if let Some(ref enc) = p.encoder_name {
+                    dlg.active_encoder_name = Some(enc.clone());
+                }
+                dlg.last_progress = Some(p);
+            }
+            if let Err(err) = join_res {
+                let already_recorded = dlg
+                    .last_progress
+                    .as_ref()
+                    .and_then(|p| p.error.as_ref())
+                    .is_some();
+                if !already_recorded {
+                    let prev = dlg.last_progress.as_ref();
+                    dlg.last_progress = Some(ExportProgress {
+                        current_frame: prev.map_or(0, |p| p.current_frame),
+                        total_frames: prev.map_or(1, |p| p.total_frames),
+                        fraction: prev.map_or(0.0, |p| p.fraction),
+                        eta_secs: 0.0,
+                        encoder_name: dlg.active_encoder_name.clone(),
+                        done: true,
+                        error: Some(err.to_string()),
+                    });
+                }
+            }
+        }
+    } else if let Some(handle) = &dlg.active_export {
         while let Ok(p) = handle.progress_rx.try_recv() {
             if let Some(ref enc) = p.encoder_name {
                 dlg.active_encoder_name = Some(enc.clone());
@@ -76,7 +110,7 @@ pub fn show(
         }
     }
 
-    let is_running = dlg.active_export.as_ref().is_some_and(|h| !h.is_finished());
+    let is_running = dlg.active_export.is_some();
     let mut event = ExportDialogEvent::None;
     if dlg.was_running && !is_running {
         dlg.was_running = false;

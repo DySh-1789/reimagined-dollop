@@ -366,3 +366,73 @@ fn memory_budget_and_missing_media_resilience() {
         MemoryBudgetPreset::High.budget().frame_cache_bytes
     );
 }
+
+#[test]
+fn offline_v2_clip_does_not_occlude_valid_v1_decoding() {
+    let mut proj = Project::new("offline_v2");
+    let v1_asset = probe(&fixture("clip_red_30fps.mp4")).unwrap();
+    let v1_id = v1_asset.id;
+    let v1_dur = v1_asset.duration;
+    proj.media.insert(v1_asset);
+
+    let offline_id = MediaId::new();
+    proj.media.insert(MediaAsset {
+        id: offline_id,
+        name: "offline_overlay.mp4".into(),
+        path: PathBuf::from("/nonexistent/path/offline_overlay.mp4"),
+        duration: Time::from_secs_f64(2.0),
+        is_image: false,
+        video: Some(VideoStreamInfo {
+            stream_index: StreamIndex(0),
+            width: proj.settings.width,
+            height: proj.settings.height,
+            fps: Rational::fps(30, 1),
+            is_vfr: false,
+            color: ColorInfo::default(),
+            rotation_deg: 0,
+        }),
+        audio: None,
+    });
+
+    let v1 = proj.timeline.video_tracks[0].id;
+    let v2 = proj.timeline.video_tracks[1].id;
+    let mut hist = History::new();
+    hist.execute(
+        &mut proj,
+        Box::new(AddClips::new(vec![
+            (
+                v1,
+                Clip::new(v1_id, StreamIndex(0), Time::ZERO, Time::ZERO, v1_dur),
+            ),
+            (
+                v2,
+                Clip::new(
+                    offline_id,
+                    StreamIndex(0),
+                    Time::ZERO,
+                    Time::ZERO,
+                    Time::from_secs_f64(2.0),
+                ),
+            ),
+        ])),
+    )
+    .unwrap();
+
+    let mut engine = PlaybackEngine::new(proj, Box::new(NullSink::new(48_000)), Arc::new(|| {}));
+    engine.seek(Time::from_secs_f64(0.2));
+    // Wait briefly for V1 background decoder to populate FrameCache.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut resolved_non_empty = false;
+    while std::time::Instant::now() < deadline {
+        let (_, snap) = engine.tick_and_snapshot();
+        if !snap.layers.is_empty() {
+            resolved_non_empty = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(
+        resolved_non_empty,
+        "valid V1 clip must still decode and render when an offline fullscreen clip sits on V2"
+    );
+}

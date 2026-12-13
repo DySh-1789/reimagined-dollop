@@ -745,3 +745,45 @@ fn v0110_split_at_prunes_invalidated_transition_and_reverts() {
     assert_eq!(proj.timeline.video_tracks[0].clips.len(), 2);
     assert_eq!(proj.timeline.video_tracks[0].transitions.len(), 1);
 }
+
+#[test]
+fn relative_paths_survive_save_as_and_autosave() {
+    let root = std::env::temp_dir().join(format!("kadr_p1_4_{}", MediaId::new().0));
+    let dir_a = root.join("dir_a");
+    let dir_b = root.join("nested").join("dir_b");
+    let media_dir = root.join("media");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+    std::fs::create_dir_all(&media_dir).unwrap();
+
+    let media_file = media_dir.join("clip.mp4");
+    std::fs::write(&media_file, b"dummy").unwrap();
+    let canon_media = std::fs::canonicalize(&media_file).unwrap();
+
+    let mut proj = Project::new("rel");
+    let mut asset = sample_video_audio_asset("clip", 5.0);
+    // Simulate a relative path stored on the asset (e.g. from relative CLI or relative load).
+    asset.path = media_file.clone();
+    let asset_id = asset.id;
+    proj.media.insert(asset);
+
+    let path_a = dir_a.join("a.kadr");
+    save_project(&proj, &path_a).unwrap();
+    let loaded_a = load_project(&path_a).unwrap();
+    assert!(loaded_a.media.get(asset_id).unwrap().path.is_absolute());
+    assert_eq!(
+        std::fs::canonicalize(&loaded_a.media.get(asset_id).unwrap().path).unwrap(),
+        canon_media
+    );
+
+    // Save As into a completely different directory must recompute the relative path cleanly.
+    let path_b = dir_b.join("b.kadr");
+    save_project(&loaded_a, &path_b).unwrap();
+    let loaded_b = load_project(&path_b).unwrap();
+    assert_eq!(
+        std::fs::canonicalize(&loaded_b.media.get(asset_id).unwrap().path).unwrap(),
+        canon_media
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}

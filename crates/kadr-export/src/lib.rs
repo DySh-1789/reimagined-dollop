@@ -211,11 +211,15 @@ impl ExportHandle {
         self.join.as_ref().is_none_or(JoinHandle::is_finished)
     }
 
-    pub fn join(mut self) -> Result<(), ExportError> {
+    pub fn join_ref(&mut self) -> Result<(), ExportError> {
         match self.join.take() {
             Some(j) => j.join().unwrap_or(Err(ExportError::ThreadPanicked)),
             None => Ok(()),
         }
+    }
+
+    pub fn join(mut self) -> Result<(), ExportError> {
+        self.join_ref()
     }
 }
 

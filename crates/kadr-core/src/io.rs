@@ -78,7 +78,7 @@ pub fn save_project(project: &Project, path: &Path) -> Result<(), IoError> {
 pub fn load_project(path: &Path) -> Result<Project, IoError> {
     let text = std::fs::read_to_string(path)?;
     let mut project = migrate_ron(&text)?;
-    let base_dir = effective_base_dir(path);
+    let base_dir = absolutize(effective_base_dir(path));
     for asset in project.media.assets.values_mut() {
         if asset.path.is_relative() {
             asset.path = normalize_path(&base_dir.join(&asset.path));
@@ -205,29 +205,37 @@ fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
     }
 }
 
+fn absolutize(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        normalize_path(path)
+    } else if let Ok(cwd) = std::env::current_dir() {
+        normalize_path(&cwd.join(path))
+    } else {
+        normalize_path(path)
+    }
+}
+
 fn canonicalize_best_effort(path: &Path) -> PathBuf {
-    if let Ok(canon) = std::fs::canonicalize(path) {
+    let abs = absolutize(path);
+    if let Ok(canon) = std::fs::canonicalize(&abs) {
         return strip_verbatim_prefix(canon);
     }
-    if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+    if let (Some(parent), Some(name)) = (abs.parent(), abs.file_name())
         && !parent.as_os_str().is_empty()
         && let Ok(canon_parent) = std::fs::canonicalize(parent)
     {
         return strip_verbatim_prefix(canon_parent).join(name);
     }
-    strip_verbatim_prefix(normalize_path(path))
+    strip_verbatim_prefix(abs)
 }
 
 fn make_relative_or_keep(target: &Path, base: &Path) -> PathBuf {
-    if target.is_relative() {
-        return PathBuf::from(target.to_string_lossy().replace('\\', "/"));
-    }
     let abs_target = canonicalize_best_effort(target);
     let abs_base = canonicalize_best_effort(base);
 
     match diff_paths(&abs_target, &abs_base) {
         Some(rel) => PathBuf::from(rel.to_string_lossy().replace('\\', "/")),
-        None => target.to_path_buf(),
+        None => abs_target,
     }
 }
 

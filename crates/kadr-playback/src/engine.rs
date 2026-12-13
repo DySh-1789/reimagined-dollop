@@ -343,7 +343,7 @@ impl ResolvedFrameSet {
     }
 }
 
-fn is_opaque_fullscreen_clip(
+fn is_opaque_fullscreen_geometry(
     clip: &kadr_core::Clip,
     asset: &kadr_core::MediaAsset,
     settings: &kadr_core::SequenceSettings,
@@ -373,6 +373,15 @@ fn is_opaque_fullscreen_clip(
     let half_ndc_y = (base_h * fit * clip.transform.scale_y.abs()) / ch;
     half_ndc_x - clip.transform.x.abs() >= 1.0 - 1e-4
         && half_ndc_y - clip.transform.y.abs() >= 1.0 - 1e-4
+}
+
+fn is_opaque_fullscreen_clip(
+    clip: &kadr_core::Clip,
+    asset: &kadr_core::MediaAsset,
+    settings: &kadr_core::SequenceSettings,
+) -> bool {
+    // Offline / missing media on an upper track cannot occlude lower tracks.
+    asset.path.is_file() && is_opaque_fullscreen_geometry(clip, asset, settings)
 }
 
 struct AudioSharedState {
@@ -1488,7 +1497,7 @@ impl PlaybackEngine {
                         hash = hash.rotate_left(7) ^ (Arc::as_ptr(&rc.frame) as usize as u64);
                         layers.push(ResolvedLayer::Single(rc));
                         if let Some(asset) = proj.media.get(clip.source)
-                            && is_opaque_fullscreen_clip(clip, asset, &proj.settings)
+                            && is_opaque_fullscreen_geometry(clip, asset, &proj.settings)
                         {
                             break;
                         }

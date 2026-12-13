@@ -35,6 +35,7 @@ struct QueueState {
     quit: bool,
 }
 
+pub type ImportResult = Result<MediaAsset, (PathBuf, String)>;
 pub type RelocateResult = Result<(MediaId, MediaAsset), (MediaId, PathBuf, String)>;
 
 /// Bounded 2-thread background media pool for import/relocate probing, thumbnail generation, and
@@ -43,10 +44,10 @@ pub struct MediaWorkerPool {
     state: Arc<(Mutex<QueueState>, Condvar)>,
     generation: Arc<AtomicU64>,
     handles: Vec<JoinHandle<()>>,
-    thumb_rx: Option<Receiver<(MediaId, Thumbnail)>>,
-    wave_rx: Option<Receiver<(MediaId, WaveformPeaks)>>,
-    import_rx: Option<Receiver<Result<MediaAsset, (PathBuf, String)>>>,
-    relocate_rx: Option<Receiver<RelocateResult>>,
+    thumb_rx: Option<Receiver<(u64, MediaId, Thumbnail)>>,
+    wave_rx: Option<Receiver<(u64, MediaId, WaveformPeaks)>>,
+    import_rx: Option<Receiver<(u64, ImportResult)>>,
+    relocate_rx: Option<Receiver<(u64, RelocateResult)>>,
 }
 
 impl MediaWorkerPool {
@@ -62,10 +63,10 @@ impl MediaWorkerPool {
         for idx in 0..2 {
             let st = Arc::clone(&state);
             let gen_arc = Arc::clone(&generation);
-            let t_tx: Sender<(MediaId, Thumbnail)> = thumb_tx.clone();
-            let w_tx: Sender<(MediaId, WaveformPeaks)> = wave_tx.clone();
-            let i_tx: Sender<Result<MediaAsset, (PathBuf, String)>> = import_tx.clone();
-            let r_tx: Sender<RelocateResult> = relocate_tx.clone();
+            let t_tx: Sender<(u64, MediaId, Thumbnail)> = thumb_tx.clone();
+            let w_tx: Sender<(u64, MediaId, WaveformPeaks)> = wave_tx.clone();
+            let i_tx: Sender<(u64, ImportResult)> = import_tx.clone();
+            let r_tx: Sender<(u64, RelocateResult)> = relocate_tx.clone();
             if let Ok(h) = thread::Builder::new()
                 .name(format!("kadr-media-bg-{idx}"))
                 .spawn(move || Self::worker_loop(st, gen_arc, t_tx, w_tx, i_tx, r_tx))
@@ -86,40 +87,59 @@ impl MediaWorkerPool {
     }
 
     pub fn try_recv_thumb(&self) -> Result<(MediaId, Thumbnail), TryRecvError> {
-        self.thumb_rx
-            .as_ref()
-            .ok_or(TryRecvError::Disconnected)?
-            .try_recv()
+        let rx = self.thumb_rx.as_ref().ok_or(TryRecvError::Disconnected)?;
+        let cur = self.generation.load(Ordering::Acquire);
+        loop {
+            let (g, id, thumb) = rx.try_recv()?;
+            if g == cur {
+                return Ok((id, thumb));
+            }
+        }
     }
 
     pub fn try_recv_wave(&self) -> Result<(MediaId, WaveformPeaks), TryRecvError> {
-        self.wave_rx
-            .as_ref()
-            .ok_or(TryRecvError::Disconnected)?
-            .try_recv()
+        let rx = self.wave_rx.as_ref().ok_or(TryRecvError::Disconnected)?;
+        let cur = self.generation.load(Ordering::Acquire);
+        loop {
+            let (g, id, peaks) = rx.try_recv()?;
+            if g == cur {
+                return Ok((id, peaks));
+            }
+        }
     }
 
-    pub fn try_recv_import(&self) -> Result<Result<MediaAsset, (PathBuf, String)>, TryRecvError> {
-        self.import_rx
-            .as_ref()
-            .ok_or(TryRecvError::Disconnected)?
-            .try_recv()
+    pub fn try_recv_import(&self) -> Result<ImportResult, TryRecvError> {
+        let rx = self.import_rx.as_ref().ok_or(TryRecvError::Disconnected)?;
+        let cur = self.generation.load(Ordering::Acquire);
+        loop {
+            let (g, res) = rx.try_recv()?;
+            if g == cur {
+                return Ok(res);
+            }
+        }
     }
 
     pub fn try_recv_relocate(&self) -> Result<RelocateResult, TryRecvError> {
-        self.relocate_rx
+        let rx = self
+            .relocate_rx
             .as_ref()
-            .ok_or(TryRecvError::Disconnected)?
-            .try_recv()
+            .ok_or(TryRecvError::Disconnected)?;
+        let cur = self.generation.load(Ordering::Acquire);
+        loop {
+            let (g, res) = rx.try_recv()?;
+            if g == cur {
+                return Ok(res);
+            }
+        }
     }
 
     fn worker_loop(
         state: Arc<(Mutex<QueueState>, Condvar)>,
         generation: Arc<AtomicU64>,
-        thumb_tx: Sender<(MediaId, Thumbnail)>,
-        wave_tx: Sender<(MediaId, WaveformPeaks)>,
-        import_tx: Sender<Result<MediaAsset, (PathBuf, String)>>,
-        relocate_tx: Sender<RelocateResult>,
+        thumb_tx: Sender<(u64, MediaId, Thumbnail)>,
+        wave_tx: Sender<(u64, MediaId, WaveformPeaks)>,
+        import_tx: Sender<(u64, ImportResult)>,
+        relocate_tx: Sender<(u64, RelocateResult)>,
     ) {
         let (lock, cv) = &*state;
         loop {
@@ -148,7 +168,7 @@ impl MediaWorkerPool {
                     if generation.load(Ordering::Acquire) != gen_id {
                         continue;
                     }
-                    if import_tx.send(res).is_err() {
+                    if import_tx.send((gen_id, res)).is_err() {
                         return;
                     }
                     ctx.request_repaint();
@@ -172,7 +192,7 @@ impl MediaWorkerPool {
                     if generation.load(Ordering::Acquire) != gen_id {
                         continue;
                     }
-                    if relocate_tx.send(res).is_err() {
+                    if relocate_tx.send((gen_id, res)).is_err() {
                         return;
                     }
                     ctx.request_repaint();
@@ -190,7 +210,7 @@ impl MediaWorkerPool {
                         if generation.load(Ordering::Acquire) != gen_id {
                             continue;
                         }
-                        if thumb_tx.send((asset.id, thumb)).is_err() {
+                        if thumb_tx.send((gen_id, asset.id, thumb)).is_err() {
                             return;
                         }
                         ctx.request_repaint();
@@ -200,7 +220,7 @@ impl MediaWorkerPool {
                         && let Ok(peaks) = load_or_generate_waveform(&asset, sample_rate)
                         && generation.load(Ordering::Acquire) == gen_id
                     {
-                        if wave_tx.send((asset.id, peaks)).is_err() {
+                        if wave_tx.send((gen_id, asset.id, peaks)).is_err() {
                             return;
                         }
                         ctx.request_repaint();
@@ -248,10 +268,24 @@ impl MediaWorkerPool {
 
     pub fn cancel_pending_tasks(&self) {
         self.generation.fetch_add(1, Ordering::AcqRel);
-        let (lock, _) = &*self.state;
-        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        guard.imports.clear();
-        guard.analyses.clear();
+        {
+            let (lock, _) = &*self.state;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            guard.imports.clear();
+            guard.analyses.clear();
+        }
+        if let Some(rx) = &self.thumb_rx {
+            while rx.try_recv().is_ok() {}
+        }
+        if let Some(rx) = &self.wave_rx {
+            while rx.try_recv().is_ok() {}
+        }
+        if let Some(rx) = &self.import_rx {
+            while rx.try_recv().is_ok() {}
+        }
+        if let Some(rx) = &self.relocate_rx {
+            while rx.try_recv().is_ok() {}
+        }
     }
 }
 
@@ -298,6 +332,21 @@ mod tests {
         assert!(
             start.elapsed() < Duration::from_secs(5),
             "MediaWorkerPool::drop took too long"
+        );
+    }
+
+    #[test]
+    fn cancel_pending_tasks_drops_completed_stale_imports() {
+        let pool = MediaWorkerPool::new();
+        let ctx = egui::Context::default();
+        pool.enqueue_import(ctx, PathBuf::from("/nonexistent/stale_project_clip.mp4"));
+        // Wait until the worker completes the probe and places the result into import_rx.
+        std::thread::sleep(Duration::from_millis(120));
+        // Switching projects cancels pending & already-buffered results from the old generation.
+        pool.cancel_pending_tasks();
+        assert!(
+            matches!(pool.try_recv_import(), Err(TryRecvError::Empty)),
+            "stale import result leaked across cancel_pending_tasks"
         );
     }
 }

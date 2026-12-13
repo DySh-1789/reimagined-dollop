@@ -70,6 +70,9 @@ pub struct KadrApp {
     allow_close: bool,
 
     status_msg: Option<(String, Instant)>,
+    /// True whenever the project has edits not explicitly saved to the main `.kadr` file.
+    unsaved_changes: bool,
+    /// True when the latest edits have not yet been flushed to `.autosave`.
     autosave_dirty: bool,
     edit_revision: u64,
     autosave_in_flight: Arc<AtomicBool>,
@@ -220,6 +223,7 @@ impl KadrApp {
             close_confirm_open: false,
             allow_close: false,
             status_msg: init_status,
+            unsaved_changes: false,
             autosave_dirty: false,
             edit_revision: 0,
             autosave_in_flight: Arc::new(AtomicBool::new(false)),
@@ -259,6 +263,7 @@ impl KadrApp {
     }
 
     fn mark_dirty(&mut self) {
+        self.unsaved_changes = true;
         self.autosave_dirty = true;
         self.edit_revision = self.edit_revision.wrapping_add(1);
     }
@@ -497,6 +502,7 @@ impl KadrApp {
             match save_project(&self.project, &path) {
                 Ok(()) => {
                     self.project_path = Some(path.clone());
+                    self.unsaved_changes = false;
                     self.autosave_dirty = false;
                     remove_autosave(prev_path.as_deref());
                     remove_autosave(Some(&path));
@@ -524,6 +530,7 @@ impl KadrApp {
         self.timeline_state = TimelineViewState::default();
         self.thumbnails.clear();
         self.waveforms.entries.clear();
+        self.unsaved_changes = false;
         self.autosave_dirty = false;
         self.edit_revision = self.edit_revision.wrapping_add(1);
         self.last_autosave = Instant::now();
@@ -715,13 +722,14 @@ impl eframe::App for KadrApp {
         if ctx.input(|i| i.viewport().close_requested())
             && !self.allow_close
             && self.screenshot.is_none()
-            && (self.autosave_dirty || export_running)
+            && (self.unsaved_changes || export_running)
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.close_confirm_open = true;
         }
 
-        // Drain background autosave completions; clear dirty only if write succeeded and no newer edits occurred
+        // Drain background autosave completions; clear autosave_dirty (NOT unsaved_changes) only
+        // if write succeeded and no newer edits occurred.
         while let Ok((rev, res)) = self.autosave_result_rx.try_recv() {
             match res {
                 Ok(()) => {
@@ -736,7 +744,7 @@ impl eframe::App for KadrApp {
             }
         }
 
-        // Drain bounded async thumbnail / waveform / import / relocate completions
+        // Drain bounded async thumbnail / waveform completions
         while let Ok((id, thumb)) = self.media_workers.try_recv_thumb() {
             if self.project.media.assets.contains_key(&id) {
                 let img = ColorImage::from_rgba_unmultiplied(
@@ -752,35 +760,39 @@ impl eframe::App for KadrApp {
                 self.waveforms.entries.insert(id, peaks);
             }
         }
-        while let Ok(res) = self.media_workers.try_recv_import() {
-            match res {
-                Ok(asset) => {
-                    let name = asset.name.clone();
-                    let asset_copy = asset.clone();
-                    self.execute_command(Box::new(kadr_core::ImportMedia::new(asset)));
-                    self.spawn_asset_analysis(ctx.clone(), asset_copy);
-                    self.set_status(format!("Imported {name}"));
-                }
-                Err((path, err)) => {
-                    self.set_status(format!("Failed to import {}: {err}", path.display()));
-                }
-            }
-        }
-        while let Ok(res) = self.media_workers.try_recv_relocate() {
-            match res {
-                Ok((media_id, probed)) => {
-                    let new_name = probed.name.clone();
-                    let probed_copy = probed.clone();
-                    let before_rev = self.history.revision();
-                    self.execute_command(Box::new(RelocateMedia::new(media_id, probed)));
-                    if self.history.revision() != before_rev {
-                        self.refresh_missing_media();
-                        self.spawn_asset_analysis(ctx.clone(), probed_copy);
-                        self.set_status(format!("Relocated {new_name}"));
+        // Defer applying Import / Relocate completions while export or recovery modal is active so
+        // they cannot mutate the project or rebuild playback caches during export.
+        if !ui_locked {
+            while let Ok(res) = self.media_workers.try_recv_import() {
+                match res {
+                    Ok(asset) => {
+                        let name = asset.name.clone();
+                        let asset_copy = asset.clone();
+                        self.execute_command(Box::new(kadr_core::ImportMedia::new(asset)));
+                        self.spawn_asset_analysis(ctx.clone(), asset_copy);
+                        self.set_status(format!("Imported {name}"));
+                    }
+                    Err((path, err)) => {
+                        self.set_status(format!("Failed to import {}: {err}", path.display()));
                     }
                 }
-                Err((_media_id, path, err)) => {
-                    self.set_status(format!("Relocate failed for {}: {err}", path.display()));
+            }
+            while let Ok(res) = self.media_workers.try_recv_relocate() {
+                match res {
+                    Ok((media_id, probed)) => {
+                        let new_name = probed.name.clone();
+                        let probed_copy = probed.clone();
+                        let before_rev = self.history.revision();
+                        self.execute_command(Box::new(RelocateMedia::new(media_id, probed)));
+                        if self.history.revision() != before_rev {
+                            self.refresh_missing_media();
+                            self.spawn_asset_analysis(ctx.clone(), probed_copy);
+                            self.set_status(format!("Relocated {new_name}"));
+                        }
+                    }
+                    Err((_media_id, path, err)) => {
+                        self.set_status(format!("Relocate failed for {}: {err}", path.display()));
+                    }
                 }
             }
         }
@@ -1211,6 +1223,7 @@ impl eframe::App for KadrApp {
                             close_now = true;
                         }
                         if ui.button("Discard & Quit").clicked() {
+                            self.unsaved_changes = false;
                             self.autosave_dirty = false;
                             remove_autosave(self.project_path.as_deref());
                             close_now = true;
@@ -1318,7 +1331,7 @@ impl eframe::App for KadrApp {
         if let Some(dlg) = &mut self.export_dialog {
             dlg.cancel_and_join();
         }
-        if !self.autosave_dirty && self.recovery_prompt.is_none() {
+        if !self.unsaved_changes && self.recovery_prompt.is_none() {
             remove_autosave(self.project_path.as_deref());
         }
     }
