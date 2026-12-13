@@ -104,8 +104,27 @@ pub struct YuvReadback {
     pending: VecDeque<PendingReadback>,
 }
 
+pub fn supports_compute_yuv_readback(device: &wgpu::Device) -> bool {
+    let limits = device.limits();
+    limits.max_storage_buffers_per_shader_stage >= 3
+        && limits.max_compute_workgroups_per_dimension > 0
+        && limits.max_compute_invocations_per_workgroup >= 64
+}
+
 impl YuvReadback {
+    pub fn try_new(device: &wgpu::Device) -> Option<Self> {
+        if !supports_compute_yuv_readback(device) {
+            return None;
+        }
+        Some(Self::new_unchecked(device))
+    }
+
     pub fn new(device: &wgpu::Device) -> Self {
+        Self::try_new(device)
+            .expect("GPU device does not meet compute storage buffer limits for YuvReadback")
+    }
+
+    fn new_unchecked(device: &wgpu::Device) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("rgb_to_yuv_shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/rgb_to_yuv.wgsl").into()),
@@ -354,11 +373,17 @@ impl YuvReadback {
         let res_u = await_map_rx(ctx, &req.rx_u);
         let res_v = await_map_rx(ctx, &req.rx_v);
 
-        if let Err(e) = res_y.and(res_u).and(res_v) {
-            slot.y_buf.unmap();
-            slot.u_buf.unmap();
-            slot.v_buf.unmap();
-            return Err(e);
+        if res_y.is_err() || res_u.is_err() || res_v.is_err() {
+            if res_y.is_ok() {
+                slot.y_buf.unmap();
+            }
+            if res_u.is_ok() {
+                slot.u_buf.unmap();
+            }
+            if res_v.is_ok() {
+                slot.v_buf.unmap();
+            }
+            return Err(res_y.and(res_u).and(res_v).unwrap_err());
         }
 
         let ry = unpad_mapped_into(
@@ -412,12 +437,15 @@ impl YuvReadback {
     pub fn discard_pending(&mut self, ctx: &GpuContext) {
         while let Some(req) = self.pending.pop_front() {
             let slot = &self.staging.slots[req.slot_idx];
-            let _ = await_map_rx(ctx, &req.rx_y);
-            let _ = await_map_rx(ctx, &req.rx_u);
-            let _ = await_map_rx(ctx, &req.rx_v);
-            slot.y_buf.unmap();
-            slot.u_buf.unmap();
-            slot.v_buf.unmap();
+            if await_map_rx(ctx, &req.rx_y).is_ok() {
+                slot.y_buf.unmap();
+            }
+            if await_map_rx(ctx, &req.rx_u).is_ok() {
+                slot.u_buf.unmap();
+            }
+            if await_map_rx(ctx, &req.rx_v).is_ok() {
+                slot.v_buf.unmap();
+            }
         }
     }
 
@@ -434,6 +462,65 @@ impl YuvReadback {
             .collect_oldest(ctx)?
             .ok_or(RenderError::BufferAsync(wgpu::BufferAsyncError))?;
         Ok(planes)
+    }
+}
+
+/// CPU fallback converting sRGB-encoded `RGBA8` pixels into limited-range BT.709 `YUV420P` planes.
+pub fn rgba8_to_yuv420p_bt709(rgba: &[u8], width: u32, height: u32, dst: &mut Yuv420pPlanes) {
+    let w = width as usize;
+    let h = height as usize;
+    let cw = width.div_ceil(2) as usize;
+    let ch = height.div_ceil(2) as usize;
+    dst.width = width;
+    dst.height = height;
+    dst.y.resize(w * h, 16);
+    dst.u.resize(cw * ch, 128);
+    dst.v.resize(cw * ch, 128);
+
+    for y in 0..h {
+        let row = y * w;
+        for x in 0..w {
+            let p = (row + x) * 4;
+            if p + 2 < rgba.len() {
+                let r = rgba[p] as f32 / 255.0;
+                let g = rgba[p + 1] as f32 / 255.0;
+                let b = rgba[p + 2] as f32 / 255.0;
+                let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                dst.y[row + x] = (16.0 + 219.0 * luma).round().clamp(16.0, 235.0) as u8;
+            }
+        }
+    }
+
+    for cy in 0..ch {
+        let y0 = (cy * 2).min(h.saturating_sub(1));
+        let y1 = (cy * 2 + 1).min(h.saturating_sub(1));
+        for cx in 0..cw {
+            let x0 = (cx * 2).min(w.saturating_sub(1));
+            let x1 = (cx * 2 + 1).min(w.saturating_sub(1));
+            let mut r_sum = 0.0_f32;
+            let mut g_sum = 0.0_f32;
+            let mut b_sum = 0.0_f32;
+            let mut count = 0.0_f32;
+            for &(px, py) in &[(x0, y0), (x1, y0), (x0, y1), (x1, y1)] {
+                let p = (py * w + px) * 4;
+                if p + 2 < rgba.len() {
+                    r_sum += rgba[p] as f32 / 255.0;
+                    g_sum += rgba[p + 1] as f32 / 255.0;
+                    b_sum += rgba[p + 2] as f32 / 255.0;
+                    count += 1.0;
+                }
+            }
+            if count > 0.0 {
+                let r = r_sum / count;
+                let g = g_sum / count;
+                let b = b_sum / count;
+                let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                let cb = (b - luma) / 1.8556;
+                let cr = (r - luma) / 1.5748;
+                dst.u[cy * cw + cx] = (128.0 + 224.0 * cb).round().clamp(16.0, 240.0) as u8;
+                dst.v[cy * cw + cx] = (128.0 + 224.0 * cr).round().clamp(16.0, 240.0) as u8;
+            }
+        }
     }
 }
 

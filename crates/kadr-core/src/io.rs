@@ -14,6 +14,8 @@ pub enum IoError {
     Deserialize(#[from] ron::error::SpannedError),
     #[error("unsupported project schema version {0} (current {PROJECT_SCHEMA_VERSION})")]
     UnsupportedVersion(u32),
+    #[error("invalid project data: {0}")]
+    InvalidProject(String),
 }
 
 fn default_autosave_dir() -> PathBuf {
@@ -126,27 +128,32 @@ pub fn has_newer_autosave(project_path: Option<&Path>) -> Option<PathBuf> {
 
 pub fn migrate_ron(input: &str) -> Result<Project, IoError> {
     // Attempt v1 direct parse first; if schema v0 existed without `version`, migrate it.
-    match ron::from_str::<Project>(input) {
+    let proj = match ron::from_str::<Project>(input) {
         Ok(proj) => {
             if proj.version == 0 {
-                return migrate_v0_to_v1(proj);
-            }
-            if proj.version > PROJECT_SCHEMA_VERSION {
+                migrate_v0_to_v1(proj)?
+            } else if proj.version > PROJECT_SCHEMA_VERSION {
                 return Err(IoError::UnsupportedVersion(proj.version));
+            } else {
+                proj
             }
-            Ok(proj)
         }
         Err(err) => {
             // Try adding `version: 0` if a legacy v0 snippet omitted the version field.
             if let Some(rest) = input.trim_start().strip_prefix('(') {
                 let patched = format!("(\n    version: 0,\n{rest}");
                 if let Ok(proj) = ron::from_str::<Project>(&patched) {
-                    return migrate_v0_to_v1(proj);
+                    migrate_v0_to_v1(proj)?
+                } else {
+                    return Err(IoError::Deserialize(err));
                 }
+            } else {
+                return Err(IoError::Deserialize(err));
             }
-            Err(IoError::Deserialize(err))
         }
-    }
+    };
+    proj.validate().map_err(IoError::InvalidProject)?;
+    Ok(proj)
 }
 
 fn migrate_v0_to_v1(mut proj: Project) -> Result<Project, IoError> {

@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*", "xtask"]
 
 [workspace.package]
-version = "0.1.9"
+version = "0.1.10"
 edition = "2024"
 rust-version = "1.95"
 license = "BSD-3-Clause"
@@ -46,3 +46,7 @@ kadr-render = { path = "crates/kadr-render" }
 kadr-audio = { path = "crates/kadr-audio" }
 kadr-playback = { path = "crates/kadr-playback" }
 kadr-export = { path = "crates/kadr-export" }
+
+[profile.release]
+strip = "symbols"
+lto = "thin"

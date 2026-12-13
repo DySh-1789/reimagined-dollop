@@ -7,7 +7,7 @@ use kadr_media::{
 };
 use kadr_render::{
     Compositor, CompositorPrecision, GpuContext, LayerClipInput, RenderError, RenderLayer,
-    Yuv420pPlanes, YuvReadback,
+    Yuv420pPlanes, YuvReadback, readback_rgba8, rgba8_to_yuv420p_bt709,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -80,6 +80,8 @@ pub enum ExportError {
     Render(#[from] RenderError),
     #[error("export cancelled by user")]
     Cancelled,
+    #[error("export worker thread panicked")]
+    ThreadPanicked,
     #[error("missing media file '{name}' at {path}")]
     MissingMedia { name: String, path: String },
     #[error("i/o error: {0}")]
@@ -211,7 +213,7 @@ impl ExportHandle {
 
     pub fn join(mut self) -> Result<(), ExportError> {
         match self.join.take() {
-            Some(j) => j.join().unwrap_or(Err(ExportError::Cancelled)),
+            Some(j) => j.join().unwrap_or(Err(ExportError::ThreadPanicked)),
             None => Ok(()),
         }
     }
@@ -283,7 +285,7 @@ pub fn export_project_sync(
     }
 
     let dur = project.timeline.duration();
-    let total_frames = dur.to_frame_round(settings.fps).max(1) as u64;
+    let total_frames = dur.to_frame_ceil(settings.fps).max(1) as u64;
 
     let gpu = GpuContext::new_headless()?;
     let precision = if settings.compact_vram {
@@ -293,7 +295,12 @@ pub fn export_project_sync(
     };
     let mut compositor =
         Compositor::new_with_precision(gpu.clone(), settings.width, settings.height, precision);
-    let mut yuv_rb = YuvReadback::new(&gpu.device);
+    let mut yuv_rb = YuvReadback::try_new(&gpu.device);
+    if yuv_rb.is_none() {
+        tracing::warn!(
+            "GPU adapter lacks compute storage buffer limits for YuvReadback; falling back to RGBA8 readback + CPU YUV420P conversion"
+        );
+    }
 
     let codec_cfg = ExportCodecConfig {
         width: settings.width,
@@ -331,9 +338,10 @@ pub fn export_project_sync(
         });
     }
 
-    // Compute effective end times for visible video clips, images, and audible audio clips so
-    // decoders & decoded images are opened lazily and dropped as soon as their last clip finishes.
+    // Compute effective end times for visible video clips, images, PTS indexes, and audible audio clips so
+    // decoders, PTS indexes & decoded images are opened lazily and dropped as soon as their last clip finishes.
     let mut clip_eff_end: HashMap<ClipId, Time> = HashMap::new();
+    let mut pts_last_end: HashMap<(MediaId, usize), Time> = HashMap::new();
     let mut image_last_end: HashMap<MediaId, Time> = HashMap::new();
     let mut image_max_scale: HashMap<MediaId, f32> = HashMap::new();
     let mut audio_clip_eff_end: HashMap<ClipId, Time> = HashMap::new();
@@ -348,23 +356,28 @@ pub fn export_project_sync(
                 }
             }
             clip_eff_end.insert(clip.id, eff_end);
-            if let Some(asset) = project.media.get(clip.source)
-                && asset.is_image
-            {
-                image_last_end
-                    .entry(asset.id)
-                    .and_modify(|e| *e = (*e).max(eff_end))
-                    .or_insert(eff_end);
-                let s = clip
-                    .transform
-                    .scale_x
-                    .abs()
-                    .max(clip.transform.scale_y.abs())
-                    .clamp(1.0, 4.0);
-                image_max_scale
-                    .entry(asset.id)
-                    .and_modify(|m| *m = m.max(s))
-                    .or_insert(s);
+            if let Some(asset) = project.media.get(clip.source) {
+                if asset.is_image {
+                    image_last_end
+                        .entry(asset.id)
+                        .and_modify(|e| *e = (*e).max(eff_end))
+                        .or_insert(eff_end);
+                    let s = clip
+                        .transform
+                        .scale_x
+                        .abs()
+                        .max(clip.transform.scale_y.abs())
+                        .clamp(1.0, 4.0);
+                    image_max_scale
+                        .entry(asset.id)
+                        .and_modify(|m| *m = m.max(s))
+                        .or_insert(s);
+                } else {
+                    pts_last_end
+                        .entry((clip.source, clip.stream.0))
+                        .and_modify(|e| *e = (*e).max(eff_end))
+                        .or_insert(eff_end);
+                }
             }
         }
     }
@@ -486,13 +499,16 @@ pub fn export_project_sync(
 
     for frame_idx in 0..total_frames {
         if cancel.load(Ordering::Acquire) {
-            yuv_rb.discard_pending(&gpu);
+            if let Some(rb) = yuv_rb.as_mut() {
+                rb.discard_pending(&gpu);
+            }
             drop(encoder);
             return Err(ExportError::Cancelled);
         }
 
-        if yuv_rb.pending_len() >= yuv_rb.capacity()
-            && let Some(done_idx) = yuv_rb.collect_oldest_into(&gpu, &mut yuv_planes)?
+        if let Some(rb) = yuv_rb.as_mut()
+            && rb.pending_len() >= rb.capacity()
+            && let Some(done_idx) = rb.collect_oldest_into(&gpu, &mut yuv_planes)?
         {
             emit_frame(
                 done_idx,
@@ -695,28 +711,22 @@ pub fn export_project_sync(
             })
             .collect();
 
-        compositor.render_linear(settings.width, settings.height, &render_layers);
-        yuv_rb.enqueue_convert(
-            &gpu,
-            compositor.linear_view(),
-            settings.width,
-            settings.height,
-            frame_idx as i64,
-        )?;
-
-        decoders.retain(|id, _| clip_eff_end.get(id).is_some_and(|&end| end > t));
-        images.retain(|id, _| image_last_end.get(id).is_some_and(|&end| end > t));
-    }
-
-    while yuv_rb.pending_len() > 0 {
-        if cancel.load(Ordering::Acquire) {
-            yuv_rb.discard_pending(&gpu);
-            drop(encoder);
-            return Err(ExportError::Cancelled);
-        }
-        if let Some(done_idx) = yuv_rb.collect_oldest_into(&gpu, &mut yuv_planes)? {
+        if let Some(rb) = yuv_rb.as_mut() {
+            compositor.render_linear(settings.width, settings.height, &render_layers);
+            rb.enqueue_convert(
+                &gpu,
+                compositor.linear_view(),
+                settings.width,
+                settings.height,
+                frame_idx as i64,
+            )?;
+        } else {
+            let (tex, _) =
+                compositor.render_to_preview(settings.width, settings.height, &render_layers);
+            let rgba = readback_rgba8(&gpu, tex, settings.width, settings.height)?;
+            rgba8_to_yuv420p_bt709(&rgba, settings.width, settings.height, &mut yuv_planes);
             emit_frame(
-                done_idx,
+                frame_idx as i64,
                 &yuv_planes,
                 &mut encoder,
                 &mut audio_decoders,
@@ -724,6 +734,31 @@ pub fn export_project_sync(
                 &mut audio_buf,
                 &mut audio_clip_scratch,
             )?;
+        }
+
+        decoders.retain(|id, _| clip_eff_end.get(id).is_some_and(|&end| end > t));
+        images.retain(|id, _| image_last_end.get(id).is_some_and(|&end| end > t));
+        pts_indexes.retain(|key, _| pts_last_end.get(key).is_some_and(|&end| end > t));
+    }
+
+    if let Some(rb) = yuv_rb.as_mut() {
+        while rb.pending_len() > 0 {
+            if cancel.load(Ordering::Acquire) {
+                rb.discard_pending(&gpu);
+                drop(encoder);
+                return Err(ExportError::Cancelled);
+            }
+            if let Some(done_idx) = rb.collect_oldest_into(&gpu, &mut yuv_planes)? {
+                emit_frame(
+                    done_idx,
+                    &yuv_planes,
+                    &mut encoder,
+                    &mut audio_decoders,
+                    &mut audio_samples_emitted,
+                    &mut audio_buf,
+                    &mut audio_clip_scratch,
+                )?;
+            }
         }
     }
 

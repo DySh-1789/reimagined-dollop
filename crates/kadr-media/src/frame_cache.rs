@@ -98,7 +98,8 @@ impl FrameCache {
         Some(frame)
     }
 
-    /// Returns an exact or near-exact cached frame matching `target_pts` within `tol`.
+    /// Returns an exact or near-exact cached frame matching `target_pts` within `tol`
+    /// (checking both left and right neighbors to handle +/-1 tick rounding differences).
     pub fn get_matching(
         &mut self,
         media_id: MediaId,
@@ -107,9 +108,22 @@ impl FrameCache {
     ) -> Option<Arc<VideoFrame>> {
         let match_pts = {
             let map = self.by_media.get(&media_id)?;
-            let (&pts_key, _) = map.range(..=target_pts.0).next_back()?;
-            if (target_pts.0 - pts_key).abs() <= tol.0 {
-                pts_key
+            let left = map
+                .range(..=target_pts.0)
+                .next_back()
+                .map(|(&k, _)| (k, target_pts.0.abs_diff(k)));
+            let right = map
+                .range(target_pts.0..)
+                .next()
+                .map(|(&k, _)| (k, k.abs_diff(target_pts.0)));
+            let best = match (left, right) {
+                (Some(l), Some(r)) => Some(if l.1 <= r.1 { l } else { r }),
+                (Some(l), None) => Some(l),
+                (None, Some(r)) => Some(r),
+                (None, None) => None,
+            }?;
+            if best.1 <= tol.0.unsigned_abs() {
+                best.0
             } else {
                 return None;
             }

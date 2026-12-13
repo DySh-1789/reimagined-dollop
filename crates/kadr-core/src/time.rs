@@ -27,12 +27,16 @@ impl Rational {
         if num == 0 {
             return Self::ZERO;
         }
-        let (num, den) = if den < 0 { (-num, -den) } else { (num, den) };
-        let g = gcd(num.unsigned_abs(), den.unsigned_abs()) as i64;
-        Self {
-            num: num / g,
-            den: den / g,
+        let mut n = num as i128;
+        let mut d = den as i128;
+        if d < 0 {
+            n = -n;
+            d = -d;
         }
+        let g = gcd_u128(n.unsigned_abs(), d.unsigned_abs()) as i128;
+        let rn = (n / g).clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+        let rd = (d / g).clamp(1, i64::MAX as i128) as i64;
+        Self { num: rn, den: rd }
     }
 
     pub fn fps(num: i64, den: i64) -> Self {
@@ -55,7 +59,7 @@ impl Default for Rational {
     }
 }
 
-fn gcd(mut a: u64, mut b: u64) -> u64 {
+fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
     while b != 0 {
         let t = a % b;
         a = b;
@@ -136,6 +140,18 @@ impl Time {
 
     pub fn to_frame_round(self, fps: Rational) -> i64 {
         rescale_i128(self.0, 1, TICKS_PER_SECOND, fps.den, fps.num)
+    }
+
+    pub fn to_frame_ceil(self, fps: Rational) -> i64 {
+        assert!(fps.num > 0 && fps.den > 0, "fps must be strictly positive");
+        let num = (self.0 as i128) * (fps.num as i128);
+        let den = (TICKS_PER_SECOND as i128) * (fps.den as i128);
+        let q = if num >= 0 {
+            (num + den - 1) / den
+        } else {
+            num / den
+        };
+        q.clamp(i64::MIN as i128, i64::MAX as i128) as i64
     }
 
     pub fn saturating_add(self, rhs: Self) -> Self {

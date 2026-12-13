@@ -200,8 +200,18 @@ where
                     let (s1, s2) = chunk.as_slices();
                     let mut cursor = 0usize;
                     for f in 0..avail_frames {
-                        let l = next_ring_sample(s1, s2, &mut cursor);
-                        let r = next_ring_sample(s1, s2, &mut cursor);
+                        let raw_l = next_ring_sample(s1, s2, &mut cursor);
+                        let raw_r = next_ring_sample(s1, s2, &mut cursor);
+                        let l = if raw_l.is_finite() {
+                            raw_l.clamp(-1.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        let r = if raw_r.is_finite() {
+                            raw_r.clamp(-1.0, 1.0)
+                        } else {
+                            0.0
+                        };
                         let base = f * channels;
                         if channels == 1 {
                             data[base] = T::from_sample((l + r) * 0.5);

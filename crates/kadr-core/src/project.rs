@@ -35,6 +35,27 @@ pub struct Project {
     pub timeline: Timeline,
 }
 
+impl SequenceSettings {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.width < 2 || self.height < 2 {
+            return Err(format!(
+                "invalid sequence dimensions {}x{} (must be >= 2x2)",
+                self.width, self.height
+            ));
+        }
+        if self.fps.num <= 0 || self.fps.den <= 0 {
+            return Err(format!(
+                "invalid sequence fps {}/{} (must be strictly positive)",
+                self.fps.num, self.fps.den
+            ));
+        }
+        if self.sample_rate == 0 {
+            return Err("invalid sequence sample_rate 0".to_string());
+        }
+        Ok(())
+    }
+}
+
 impl Project {
     pub fn new(name: impl Into<String>) -> Self {
         Self {
@@ -54,5 +75,61 @@ impl Project {
                 ],
             },
         }
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        self.settings.validate()?;
+        for asset in self.media.assets.values() {
+            if let Some(v) = &asset.video
+                && (v.fps.num <= 0 || v.fps.den <= 0)
+            {
+                return Err(format!(
+                    "media '{}' has invalid video fps {}/{}",
+                    asset.name, v.fps.num, v.fps.den
+                ));
+            }
+        }
+        for trk in self.timeline.all_tracks() {
+            for clip in &trk.clips {
+                let t = &clip.transform;
+                if !(t.x.is_finite()
+                    && t.y.is_finite()
+                    && t.scale_x.is_finite()
+                    && t.scale_y.is_finite()
+                    && t.rotation_deg.is_finite()
+                    && clip.opacity.is_finite()
+                    && clip.audio.gain_db.is_finite()
+                    && clip.audio.pan.is_finite())
+                {
+                    return Err(format!(
+                        "clip {:?} contains non-finite float value",
+                        clip.id
+                    ));
+                }
+                for eff in &clip.effects {
+                    match &eff.kind {
+                        crate::clip::EffectKind::ColorAdjust {
+                            brightness,
+                            contrast,
+                            saturation,
+                        } => {
+                            if !(brightness.is_finite()
+                                && contrast.is_finite()
+                                && saturation.is_finite())
+                            {
+                                return Err(format!(
+                                    "clip {:?} effect contains non-finite float value",
+                                    clip.id
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.timeline
+            .validate(&self.media)
+            .map_err(|e| e.to_string())?;
+        Ok(())
     }
 }

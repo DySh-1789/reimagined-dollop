@@ -230,14 +230,28 @@ pub fn show(
         Pos2::new(canvas_right, full_rect.bottom()),
     );
 
-    // Handle middle-mouse panning anywhere across the timeline canvas
-    let (mmb_pressed, mmb_down, ptr_pos) = ui.input(|i| {
+    // Reset any stuck drag state if the mouse button was released outside or the window lost focus.
+    let (primary_down, mmb_pressed, mmb_down, ptr_pos, focused) = ui.input(|i| {
         (
+            i.pointer.primary_down(),
             i.pointer.button_pressed(PointerButton::Middle),
             i.pointer.button_down(PointerButton::Middle),
             i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()),
+            i.focused,
         )
     });
+    if !focused || !primary_down {
+        if state.active_drag.is_some() && (!focused || ui.input(|i| !i.pointer.primary_released()))
+        {
+            state.active_drag = None;
+        }
+        if state.hscroll_drag.is_some() {
+            state.hscroll_drag = None;
+        }
+    }
+    if !focused {
+        state.pan_drag = None;
+    }
     if mmb_pressed
         && state.active_drag.is_none()
         && state.hscroll_drag.is_none()
@@ -759,11 +773,18 @@ pub fn show(
                         let raw_x_secs =
                             ((ptr.x - canvas_left) / px_per_sec + scroll_secs).max(0.0) as f64;
                         let raw_s = (raw_x_secs - *grab_offset_secs as f64).max(0.0);
-                        let (snapped, snap_line) = snap_time(
+                        let exclude_link = if ui.input(|i| i.modifiers.alt) {
+                            None
+                        } else {
+                            clip.link
+                        };
+                        let (snapped, snap_line) = snap_clip_move(
                             raw_s,
+                            clip.duration.as_secs_f64(),
                             playback.playhead().as_secs_f64(),
                             project,
-                            Some(clip.id),
+                            clip.id,
+                            exclude_link,
                             px_per_sec,
                         );
                         *preview_start = Time::from_secs_f64(snapped);
@@ -1068,11 +1089,17 @@ fn handle_trim_drag(
         && let Some(ptr) = ui.ctx().pointer_interact_pos()
     {
         let target_s = ((ptr.x - canvas_left) / px_per_sec + scroll_secs).max(0.0) as f64;
+        let exclude_link = if ui.input(|i| i.modifiers.alt) {
+            None
+        } else {
+            clip.link
+        };
         let (snapped_s, snap_line) = snap_time(
             target_s,
             playhead.as_secs_f64(),
             project,
             Some(clip.id),
+            exclude_link,
             px_per_sec,
         );
         *snap_secs = snap_line;
@@ -1268,6 +1295,7 @@ fn snap_time(
     playhead_secs: f64,
     project: &Project,
     exclude_clip: Option<ClipId>,
+    exclude_link: Option<kadr_core::LinkId>,
     px_per_sec: f32,
 ) -> (f64, Option<f64>) {
     let thresh = (8.0 / px_per_sec.max(1.0)) as f64;
@@ -1289,6 +1317,9 @@ fn snap_time(
             if Some(c.id) == exclude_clip {
                 continue;
             }
+            if exclude_link.is_some() && c.link == exclude_link {
+                continue;
+            }
             check(c.timeline_start.as_secs_f64());
             check(c.timeline_end().as_secs_f64());
         }
@@ -1297,6 +1328,49 @@ fn snap_time(
     match best {
         Some(s) => (s, Some(s)),
         None => (candidate_secs, None),
+    }
+}
+
+fn snap_clip_move(
+    raw_start_secs: f64,
+    clip_dur_secs: f64,
+    playhead_secs: f64,
+    project: &Project,
+    clip_id: ClipId,
+    exclude_link: Option<kadr_core::LinkId>,
+    px_per_sec: f32,
+) -> (f64, Option<f64>) {
+    let (left_snapped, left_line) = snap_time(
+        raw_start_secs,
+        playhead_secs,
+        project,
+        Some(clip_id),
+        exclude_link,
+        px_per_sec,
+    );
+    let raw_end_secs = raw_start_secs + clip_dur_secs;
+    let (right_snapped, right_line) = snap_time(
+        raw_end_secs,
+        playhead_secs,
+        project,
+        Some(clip_id),
+        exclude_link,
+        px_per_sec,
+    );
+
+    match (left_line, right_line) {
+        (Some(ll), Some(rl)) => {
+            let dl = (raw_start_secs - ll).abs();
+            let dr = (raw_end_secs - rl).abs();
+            if dl <= dr {
+                (left_snapped, Some(ll))
+            } else {
+                ((right_snapped - clip_dur_secs).max(0.0), Some(rl))
+            }
+        }
+        (Some(ll), None) => (left_snapped, Some(ll)),
+        (None, Some(rl)) => ((right_snapped - clip_dur_secs).max(0.0), Some(rl)),
+        (None, None) => (raw_start_secs, None),
     }
 }
 
@@ -1635,5 +1709,49 @@ mod tests {
             (h - shrunk_h).abs() <= 2.0,
             "timeline panel snapped back after shrink/mouse move: expected ~{shrunk_h}, got {h}"
         );
+    }
+
+    #[test]
+    fn snap_clip_move_excludes_linked_and_snaps_right_edge() {
+        let mut proj = Project::new("snap_test");
+        let link = kadr_core::LinkId::new();
+        let asset_id = MediaId::new();
+        let mut v_clip = kadr_core::Clip::new(
+            asset_id,
+            kadr_core::StreamIndex(0),
+            Time::from_secs_f64(2.0),
+            Time::ZERO,
+            Time::from_secs_f64(2.0),
+        );
+        v_clip.link = Some(link);
+        let v_id = v_clip.id;
+        let mut a_clip = kadr_core::Clip::new(
+            asset_id,
+            kadr_core::StreamIndex(1),
+            Time::from_secs_f64(2.0),
+            Time::ZERO,
+            Time::from_secs_f64(2.0),
+        );
+        a_clip.link = Some(link);
+        let other = kadr_core::Clip::new(
+            asset_id,
+            kadr_core::StreamIndex(0),
+            Time::from_secs_f64(10.0),
+            Time::ZERO,
+            Time::from_secs_f64(2.0),
+        );
+        proj.timeline.video_tracks[0].clips.push(v_clip);
+        proj.timeline.video_tracks[0].clips.push(other);
+        proj.timeline.audio_tracks[0].clips.push(a_clip);
+
+        // Moving slightly off 2.0s must NOT snap to our own linked audio clip at 2.0s.
+        let (snapped, line) = snap_clip_move(2.04, 2.0, 50.0, &proj, v_id, Some(link), 100.0);
+        assert!(line.is_none(), "unexpected snap to linked clip: {line:?}");
+        assert!((snapped - 2.04).abs() < 1e-6);
+
+        // Moving so right edge is near 10.0s (raw_start = 7.97 -> raw_end = 9.97) snaps right edge to 10.0s -> start = 8.0s.
+        let (snapped_r, line_r) = snap_clip_move(7.97, 2.0, 50.0, &proj, v_id, Some(link), 100.0);
+        assert_eq!(line_r, Some(10.0));
+        assert!((snapped_r - 8.0).abs() < 1e-6);
     }
 }

@@ -72,25 +72,34 @@ pub fn load_or_generate_thumbnail(asset: &MediaAsset) -> Result<Thumbnail, Media
 }
 
 fn save_png(path: &Path, thumb: &Thumbnail) {
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
     if let Some(img) = image::ImageBuffer::<image::Rgba<u8>, &[u8]>::from_raw(
         thumb.width,
         thumb.height,
         thumb.rgba8.as_slice(),
     ) {
-        let _ = img.save(path);
+        let mut buf = std::io::Cursor::new(Vec::new());
+        if img.write_to(&mut buf, image::ImageFormat::Png).is_ok() {
+            let _ = crate::pts_index::atomic_write_bytes(path, buf.get_ref());
+        }
     }
 }
 
-/// Downsamples directly from `VideoFrame` into `THUMB_WIDTH x THUMB_HEIGHT` RGBA8 (~58 KiB)
-/// without allocating a full-resolution RGBA intermediate buffer.
-fn frame_to_thumb_rgba(vf: &VideoFrame) -> Thumbnail {
+/// Computes aspect-preserving thumbnail dimensions fitting inside `THUMB_WIDTH x THUMB_HEIGHT`.
+fn fit_thumb_dims(src_w: u32, src_h: u32) -> (u32, u32) {
+    let sw = src_w.max(1) as f64;
+    let sh = src_h.max(1) as f64;
+    let scale = (THUMB_WIDTH as f64 / sw).min(THUMB_HEIGHT as f64 / sh);
+    let dst_w = (sw * scale).round().clamp(1.0, THUMB_WIDTH as f64) as u32;
+    let dst_h = (sh * scale).round().clamp(1.0, THUMB_HEIGHT as f64) as u32;
+    (dst_w, dst_h)
+}
+
+/// Downsamples directly from `VideoFrame` into an aspect-preserving RGBA8 thumbnail (~<=58 KiB)
+/// without allocating a full-resolution RGBA intermediate buffer, respecting `Plane::stride`.
+pub(crate) fn frame_to_thumb_rgba(vf: &VideoFrame) -> Thumbnail {
     let src_w = vf.width.max(1);
     let src_h = vf.height.max(1);
-    let dst_w = THUMB_WIDTH;
-    let dst_h = THUMB_HEIGHT;
+    let (dst_w, dst_h) = fit_thumb_dims(src_w, src_h);
     let mut out = vec![0u8; (dst_w * dst_h * 4) as usize];
 
     for dy in 0..dst_h {
@@ -100,7 +109,8 @@ fn frame_to_thumb_rgba(vf: &VideoFrame) -> Thumbnail {
             let dst_idx = (dy * dst_w + dx) as usize;
             match vf.format {
                 PixelFormat::Rgba8 => {
-                    let s = ((sy * src_w + sx) * 4) as usize;
+                    let stride = vf.planes[0].stride.max(src_w * 4) as usize;
+                    let s = (sy as usize) * stride + (sx as usize) * 4;
                     let d = dst_idx * 4;
                     if s + 4 <= vf.planes[0].data.len() {
                         out[d..d + 4].copy_from_slice(&vf.planes[0].data[s..s + 4]);
@@ -108,17 +118,26 @@ fn frame_to_thumb_rgba(vf: &VideoFrame) -> Thumbnail {
                 }
                 PixelFormat::Yuv420p => {
                     let cw = src_w.div_ceil(2);
-                    let y = vf.planes[0].data[(sy * src_w + sx) as usize] as f32;
-                    let u = vf.planes[1].data[((sy / 2) * cw + (sx / 2)) as usize] as f32;
-                    let v = vf.planes[2].data[((sy / 2) * cw + (sx / 2)) as usize] as f32;
+                    let y_stride = vf.planes[0].stride.max(src_w) as usize;
+                    let u_stride = vf.planes[1].stride.max(cw) as usize;
+                    let v_stride = vf.planes[2].stride.max(cw) as usize;
+                    let yi = (sy as usize) * y_stride + (sx as usize);
+                    let ui = ((sy / 2) as usize) * u_stride + ((sx / 2) as usize);
+                    let vi = ((sy / 2) as usize) * v_stride + ((sx / 2) as usize);
+                    let y = vf.planes[0].data.get(yi).copied().unwrap_or(16) as f32;
+                    let u = vf.planes[1].data.get(ui).copied().unwrap_or(128) as f32;
+                    let v = vf.planes[2].data.get(vi).copied().unwrap_or(128) as f32;
                     write_yuv_px(&mut out, dst_idx, y, u, v);
                 }
                 PixelFormat::Nv12 => {
                     let cw = src_w.div_ceil(2);
-                    let y = vf.planes[0].data[(sy * src_w + sx) as usize] as f32;
-                    let uv_i = (((sy / 2) * cw + (sx / 2)) * 2) as usize;
-                    let u = vf.planes[1].data[uv_i] as f32;
-                    let v = vf.planes[1].data[uv_i + 1] as f32;
+                    let y_stride = vf.planes[0].stride.max(src_w) as usize;
+                    let uv_stride = vf.planes[1].stride.max(cw * 2) as usize;
+                    let yi = (sy as usize) * y_stride + (sx as usize);
+                    let uv_i = ((sy / 2) as usize) * uv_stride + ((sx / 2) as usize) * 2;
+                    let y = vf.planes[0].data.get(yi).copied().unwrap_or(16) as f32;
+                    let u = vf.planes[1].data.get(uv_i).copied().unwrap_or(128) as f32;
+                    let v = vf.planes[1].data.get(uv_i + 1).copied().unwrap_or(128) as f32;
                     write_yuv_px(&mut out, dst_idx, y, u, v);
                 }
             }

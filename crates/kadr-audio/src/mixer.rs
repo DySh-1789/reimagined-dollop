@@ -4,10 +4,10 @@ pub const MIN_DB: f32 = -96.0;
 
 #[inline]
 pub fn db_to_linear(db: f32) -> f32 {
-    if db <= MIN_DB {
+    if !db.is_finite() || db <= MIN_DB {
         0.0
     } else {
-        10.0_f32.powf(db / 20.0)
+        10.0_f32.powf(db.min(24.0) / 20.0)
     }
 }
 
@@ -15,7 +15,11 @@ pub fn db_to_linear(db: f32) -> f32 {
 /// At `pan = 0.0`, returns `(1.0, 1.0)`.
 #[inline]
 pub fn pan_gains(pan: f32) -> (f32, f32) {
-    let p = pan.clamp(-1.0, 1.0);
+    let p = if pan.is_finite() {
+        pan.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
     let theta = (p + 1.0) * FRAC_PI_4;
     (theta.cos() * SQRT_2, theta.sin() * SQRT_2)
 }
@@ -32,6 +36,9 @@ pub struct MixInput<'a> {
 
 #[inline]
 fn soft_limit(x: f32) -> f32 {
+    if !x.is_finite() {
+        return 0.0;
+    }
     const THRESH: f32 = 0.95;
     let ax = x.abs();
     if ax <= THRESH {
@@ -189,6 +196,9 @@ pub fn render_timeline_audio_block<'a, S, F>(
             }
 
             let src_step = clip.speed.as_f64();
+            if !src_step.is_finite() || src_step <= 0.0 {
+                continue;
+            }
             let src_base =
                 (clip.source_in.as_secs_f64() - clip.timeline_start.as_secs_f64() * src_step) * sr;
 
@@ -331,6 +341,9 @@ pub fn render_timeline_audio_block_streaming<F>(
             }
 
             let src_step = clip.speed.as_f64();
+            if !src_step.is_finite() || src_step <= 0.0 {
+                continue;
+            }
             let src_base =
                 (clip.source_in.as_secs_f64() - clip.timeline_start.as_secs_f64() * src_step) * sr;
 

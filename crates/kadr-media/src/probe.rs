@@ -29,6 +29,8 @@ pub enum MediaError {
     InvalidDimensions(u32, u32),
     #[error("invalid frame buffer size")]
     InvalidFrameBuffer,
+    #[error("media operation cancelled")]
+    Cancelled,
 }
 
 const DEFAULT_IMAGE_DURATION_SECS: f64 = 5.0;
@@ -83,7 +85,24 @@ pub fn probe(path: &Path) -> Result<MediaAsset, MediaError> {
         Time::ZERO
     };
 
-    let video = if let Some(vstream) = ictx.streams().best(media::Type::Video) {
+    // Ignore embedded album cover art (`ATTACHED_PIC`) so audio files with covers are not treated as video.
+    let best_video = ictx
+        .streams()
+        .best(media::Type::Video)
+        .filter(|s| {
+            !s.disposition()
+                .contains(format::stream::Disposition::ATTACHED_PIC)
+        })
+        .or_else(|| {
+            ictx.streams().find(|s| {
+                s.parameters().medium() == media::Type::Video
+                    && !s
+                        .disposition()
+                        .contains(format::stream::Disposition::ATTACHED_PIC)
+            })
+        });
+
+    let video = if let Some(vstream) = best_video {
         let dec = codec::context::Context::from_parameters(vstream.parameters())?
             .decoder()
             .video()?;

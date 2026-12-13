@@ -3,7 +3,44 @@ use crate::ts::ff_ts_to_time;
 use ffmpeg_next::format;
 use kadr_core::Time;
 use serde::{Deserialize, Serialize};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+static CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn atomic_write_bytes(dest: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = dest.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let seq = CACHE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let mut tmp_os = dest.as_os_str().to_os_string();
+    tmp_os.push(format!(".{pid}.{seq}.tmp"));
+    let tmp = PathBuf::from(tmp_os);
+    {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+    }
+    let mut last_err = None;
+    for attempt in 0..5 {
+        match std::fs::rename(&tmp, dest) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && attempt < 4 => {
+                last_err = Some(e);
+                std::thread::sleep(std::time::Duration::from_millis(15 * (attempt as u64 + 1)));
+            }
+            Err(e) => {
+                last_err = Some(e);
+                break;
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&tmp);
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("atomic cache write failed")))
+}
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PtsEntry {
@@ -20,6 +57,18 @@ pub struct PtsIndex {
 
 impl PtsIndex {
     pub fn build_or_load(path: &Path, stream_index: usize) -> Result<Self, MediaError> {
+        let never = AtomicBool::new(false);
+        Self::build_or_load_cancellable(path, stream_index, &never)
+    }
+
+    pub fn build_or_load_cancellable(
+        path: &Path,
+        stream_index: usize,
+        cancel: &AtomicBool,
+    ) -> Result<Self, MediaError> {
+        if cancel.load(Ordering::Acquire) {
+            return Err(MediaError::Cancelled);
+        }
         let cache_name = format!("pts_v2_{stream_index}.ron");
         if let Some(cache_path) = cache_file_for(path, &cache_name)
             && let Ok(raw) = std::fs::read_to_string(&cache_path)
@@ -28,19 +77,28 @@ impl PtsIndex {
             return Ok(idx);
         }
 
-        let idx = Self::build(path, stream_index)?;
-        if let Some(cache_path) = cache_file_for(path, &cache_name) {
-            if let Some(parent) = cache_path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            if let Ok(text) = ron::to_string(&idx) {
-                let _ = std::fs::write(&cache_path, text);
-            }
+        let idx = Self::build_cancellable(path, stream_index, cancel)?;
+        if let Some(cache_path) = cache_file_for(path, &cache_name)
+            && let Ok(text) = ron::to_string(&idx)
+        {
+            let _ = atomic_write_bytes(&cache_path, text.as_bytes());
         }
         Ok(idx)
     }
 
     pub fn build(path: &Path, stream_index: usize) -> Result<Self, MediaError> {
+        let never = AtomicBool::new(false);
+        Self::build_cancellable(path, stream_index, &never)
+    }
+
+    pub fn build_cancellable(
+        path: &Path,
+        stream_index: usize,
+        cancel: &AtomicBool,
+    ) -> Result<Self, MediaError> {
+        if cancel.load(Ordering::Acquire) {
+            return Err(MediaError::Cancelled);
+        }
         crate::init();
         let mut ictx = format::input(path)?;
         let tb = ictx
@@ -49,7 +107,12 @@ impl PtsIndex {
             .time_base();
 
         let mut entries = Vec::new();
+        let mut seen: u64 = 0;
         for (stream, packet) in ictx.packets() {
+            seen = seen.wrapping_add(1);
+            if seen.is_multiple_of(256) && cancel.load(Ordering::Acquire) {
+                return Err(MediaError::Cancelled);
+            }
             if stream.index() != stream_index {
                 continue;
             }

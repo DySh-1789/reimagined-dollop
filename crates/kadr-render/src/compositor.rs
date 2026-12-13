@@ -42,6 +42,18 @@ impl RenderTarget {
         format: wgpu::TextureFormat,
         usage: wgpu::TextureUsages,
     ) -> Self {
+        Self::new_with_view_formats(device, label, width, height, format, usage, &[])
+    }
+
+    fn new_with_view_formats(
+        device: &wgpu::Device,
+        label: &str,
+        width: u32,
+        height: u32,
+        format: wgpu::TextureFormat,
+        usage: wgpu::TextureUsages,
+        view_formats: &[wgpu::TextureFormat],
+    ) -> Self {
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some(label),
             size: wgpu::Extent3d {
@@ -54,7 +66,7 @@ impl RenderTarget {
             dimension: wgpu::TextureDimension::D2,
             format,
             usage,
-            view_formats: &[],
+            view_formats,
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         Self {
@@ -74,8 +86,30 @@ impl RenderTarget {
         format: wgpu::TextureFormat,
         usage: wgpu::TextureUsages,
     ) -> bool {
+        self.ensure_size_with_view_formats(device, label, width, height, format, usage, &[])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_size_with_view_formats(
+        &mut self,
+        device: &wgpu::Device,
+        label: &str,
+        width: u32,
+        height: u32,
+        format: wgpu::TextureFormat,
+        usage: wgpu::TextureUsages,
+        view_formats: &[wgpu::TextureFormat],
+    ) -> bool {
         if self.width != width || self.height != height {
-            *self = Self::new(device, label, width, height, format, usage);
+            *self = Self::new_with_view_formats(
+                device,
+                label,
+                width,
+                height,
+                format,
+                usage,
+                view_formats,
+            );
             true
         } else {
             false
@@ -101,6 +135,43 @@ impl CompositorPrecision {
     }
 }
 
+fn create_canvas_target(
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+    precision: CompositorPrecision,
+) -> (RenderTarget, Option<wgpu::TextureView>) {
+    let fmt = precision.texture_format();
+    match precision {
+        CompositorPrecision::Linear16Float => {
+            let usage =
+                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
+            let rt = RenderTarget::new(device, "kadr_canvas", width, height, fmt, usage);
+            (rt, None)
+        }
+        CompositorPrecision::Compact8Unorm => {
+            let usage = wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC;
+            let rt = RenderTarget::new_with_view_formats(
+                device,
+                "kadr_canvas",
+                width,
+                height,
+                fmt,
+                usage,
+                &[wgpu::TextureFormat::Rgba8Unorm],
+            );
+            let unorm_view = rt.texture.create_view(&wgpu::TextureViewDescriptor {
+                label: Some("kadr_canvas_unorm_view"),
+                format: Some(wgpu::TextureFormat::Rgba8Unorm),
+                ..Default::default()
+            });
+            (rt, Some(unorm_view))
+        }
+    }
+}
+
 pub struct Compositor {
     ctx: GpuContext,
     uploader: FrameUploader,
@@ -122,7 +193,9 @@ pub struct Compositor {
     present_bg: wgpu::BindGroup,
 
     canvas: RenderTarget,
-    /// Lazily allocated only by `render_to_preview` (headless export allocates 0 preview VRAM).
+    /// Direct `Rgba8Unorm` view over `canvas` in `Compact8Unorm` mode (avoids duplicate preview texture and present pass).
+    canvas_unorm_view: Option<wgpu::TextureView>,
+    /// Lazily allocated only by `render_to_preview` in `Linear16Float` mode (headless export and `Compact8Unorm` allocate 0 preview VRAM).
     preview: Option<RenderTarget>,
     /// Lazily allocated only when a `RenderLayer::Transition` is active, and freed after idle frames.
     tr_a: Option<RenderTarget>,
@@ -254,10 +327,7 @@ impl Compositor {
 
         let w = width.max(1);
         let h = height.max(1);
-        let linear_usage =
-            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
-
-        let canvas = RenderTarget::new(device, "kadr_canvas", w, h, target_format, linear_usage);
+        let (canvas, canvas_unorm_view) = create_canvas_target(device, w, h, precision);
         let present_bg = create_present_bg(device, &present_bgl, &canvas.view, &sampler);
 
         Self {
@@ -277,6 +347,7 @@ impl Compositor {
             present_pipe,
             present_bg,
             canvas,
+            canvas_unorm_view,
             preview: None,
             tr_a: None,
             tr_b: None,
@@ -321,18 +392,15 @@ impl Compositor {
             target_format,
             wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
         );
-        let linear_usage =
-            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
-        self.canvas = RenderTarget::new(
-            device,
-            "kadr_canvas",
-            self.canvas.width,
-            self.canvas.height,
-            target_format,
-            linear_usage,
-        );
+        let (canvas, unorm_view) =
+            create_canvas_target(device, self.canvas.width, self.canvas.height, effective);
+        self.canvas = canvas;
+        self.canvas_unorm_view = unorm_view;
         self.present_bg =
             create_present_bg(device, &self.present_bgl, &self.canvas.view, &self.sampler);
+        if effective == CompositorPrecision::Compact8Unorm {
+            self.preview = None;
+        }
         self.tr_a = None;
         self.tr_b = None;
     }
@@ -350,6 +418,9 @@ impl Compositor {
     }
 
     pub fn preview_view(&self) -> &wgpu::TextureView {
+        if let Some(v) = &self.canvas_unorm_view {
+            return v;
+        }
         &self
             .preview
             .as_ref()
@@ -358,6 +429,9 @@ impl Compositor {
     }
 
     pub fn preview_texture(&self) -> &wgpu::Texture {
+        if self.precision == CompositorPrecision::Compact8Unorm {
+            return &self.canvas.texture;
+        }
         &self
             .preview
             .as_ref()
@@ -376,9 +450,14 @@ impl Compositor {
         let linear_usage =
             wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
         let device = &self.ctx.device;
-        let canvas_resized =
-            self.canvas
-                .ensure_size(device, "kadr_canvas", w, h, fmt, linear_usage);
+        let canvas_resized = if self.canvas.width != w || self.canvas.height != h {
+            let (canvas, unorm_view) = create_canvas_target(device, w, h, self.precision);
+            self.canvas = canvas;
+            self.canvas_unorm_view = unorm_view;
+            true
+        } else {
+            false
+        };
         if canvas_resized {
             self.present_bg =
                 create_present_bg(device, &self.present_bgl, &self.canvas.view, &self.sampler);
@@ -551,6 +630,8 @@ impl Compositor {
     }
 
     /// Renders `layers` into both linear canvas and gamma-encoded `Rgba8Unorm` preview texture in a single submit.
+    /// In `Compact8Unorm` mode, `canvas` (`Rgba8UnormSrgb`) is already hardware sRGB-encoded, so the
+    /// extra `present_pass` and duplicate `preview` texture are skipped entirely.
     pub fn render_to_preview(
         &mut self,
         width: u32,
@@ -558,10 +639,27 @@ impl Compositor {
         layers: &[RenderLayer<'_>],
     ) -> (&wgpu::Texture, &wgpu::TextureView) {
         self.ensure_canvas_size(width, height);
-        self.ensure_preview_target(width, height);
         let w = width.max(1);
         let h = height.max(1);
 
+        if self.precision == CompositorPrecision::Compact8Unorm {
+            let mut enc = self
+                .ctx
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("kadr_preview_compact_enc"),
+                });
+            self.encode_linear(&mut enc, w, h, layers);
+            self.ctx.queue.submit([enc.finish()]);
+            return (
+                &self.canvas.texture,
+                self.canvas_unorm_view
+                    .as_ref()
+                    .expect("Compact8Unorm canvas_unorm_view initialized"),
+            );
+        }
+
+        self.ensure_preview_target(width, height);
         let mut enc = self
             .ctx
             .device

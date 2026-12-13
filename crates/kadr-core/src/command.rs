@@ -110,7 +110,10 @@ impl History {
         let Some(mut cmd) = self.redo_stack.pop() else {
             return Ok(false);
         };
-        cmd.apply(project)?;
+        if let Err(e) = cmd.apply(project) {
+            self.redo_stack.push(cmd);
+            return Err(e);
+        }
         self.undo_stack.push_back(cmd);
         while self.undo_stack.len() > MAX_HISTORY {
             self.undo_stack.pop_front();
@@ -194,27 +197,35 @@ fn prune_invalid_transitions_on_track(track: &mut Track, pool: &crate::media::Me
 #[derive(Debug)]
 pub struct ImportMedia {
     pub asset: MediaAsset,
-    inserted: bool,
+    prev_asset: Option<MediaAsset>,
+    applied: bool,
 }
 
 impl ImportMedia {
     pub fn new(asset: MediaAsset) -> Self {
         Self {
             asset,
-            inserted: false,
+            prev_asset: None,
+            applied: false,
         }
     }
 }
 
 impl Command for ImportMedia {
     fn apply(&mut self, project: &mut Project) -> Result<(), EditError> {
-        self.inserted = project.media.get(self.asset.id).is_none();
+        self.prev_asset = project.media.get(self.asset.id).cloned();
         project.media.insert(self.asset.clone());
+        self.applied = true;
         Ok(())
     }
 
     fn revert(&mut self, project: &mut Project) {
-        if self.inserted {
+        if !self.applied {
+            return;
+        }
+        if let Some(prev) = self.prev_asset.clone() {
+            project.media.insert(prev);
+        } else {
             project.media.remove(self.asset.id);
         }
     }
@@ -681,6 +692,7 @@ impl Command for SplitAt {
                             tr.left = right_id;
                         }
                     }
+                    prune_invalid_transitions_on_track(trk, &project.media);
                     break;
                 }
             }
@@ -996,14 +1008,29 @@ impl Command for SetClipProps {
                     });
                     self.prev_effects = Some(c.effects.clone());
                 }
-                c.transform = self.props.transform;
-                c.opacity = self.props.opacity.clamp(0.0, 1.0);
-                c.audio = self.props.audio;
+                let sanitize = |v: f32, fallback: f32| if v.is_finite() { v } else { fallback };
+                let mut tr = self.props.transform;
+                tr.x = sanitize(tr.x, c.transform.x);
+                tr.y = sanitize(tr.y, c.transform.y);
+                tr.scale_x = sanitize(tr.scale_x, c.transform.scale_x);
+                tr.scale_y = sanitize(tr.scale_y, c.transform.scale_y);
+                tr.rotation_deg = sanitize(tr.rotation_deg, c.transform.rotation_deg);
+                c.transform = tr;
+                c.opacity = sanitize(self.props.opacity, c.opacity).clamp(0.0, 1.0);
+                let mut aud = self.props.audio;
+                aud.gain_db = sanitize(aud.gain_db, c.audio.gain_db).clamp(-96.0, 24.0);
+                aud.pan = sanitize(aud.pan, c.audio.pan).clamp(-1.0, 1.0);
+                c.audio = aud;
                 if let Some(cached) = &self.applied_effects {
                     c.effects = cached.clone();
                 } else {
                     let (b, con, sat) = self.props.color_adjust;
-                    c.set_color_adjust(b, con, sat);
+                    let cur = c.color_adjust();
+                    c.set_color_adjust(
+                        sanitize(b, cur.0),
+                        sanitize(con, cur.1),
+                        sanitize(sat, cur.2),
+                    );
                     self.applied_effects = Some(c.effects.clone());
                 }
                 return Ok(());

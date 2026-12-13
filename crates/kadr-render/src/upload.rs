@@ -18,6 +18,7 @@ const STALE_BUCKET_FRAMES: u64 = 4;
 struct PoolBucket {
     textures: Vec<(wgpu::Texture, wgpu::TextureView)>,
     cursor: usize,
+    prev_used: usize,
     bytes_per_tex: usize,
     last_used_frame: u64,
 }
@@ -80,6 +81,10 @@ impl FrameUploader {
     }
 
     pub fn begin_frame(&mut self) {
+        for bucket in self.pool.values_mut() {
+            bucket.prev_used = bucket.cursor;
+            bucket.cursor = 0;
+        }
         self.frame_seq = self.frame_seq.wrapping_add(1);
         let cur = self.frame_seq;
         // Evict resolutions/formats not used in the last few frames so stale 4K/photo textures
@@ -93,12 +98,39 @@ impl FrameUploader {
             }
             keep
         });
+        // Incremental LRU eviction when over budget: first trim surplus textures above prev_used,
+        // then pop one texture at a time from the least-recently-used bucket.
         if self.pooled_bytes > MAX_UPLOAD_POOL_BYTES {
-            self.pool.clear();
-            self.pooled_bytes = 0;
-        }
-        for bucket in self.pool.values_mut() {
-            bucket.cursor = 0;
+            for bucket in self.pool.values_mut() {
+                while self.pooled_bytes > MAX_UPLOAD_POOL_BYTES
+                    && bucket.textures.len() > bucket.prev_used
+                {
+                    bucket.textures.pop();
+                    self.pooled_bytes = self.pooled_bytes.saturating_sub(bucket.bytes_per_tex);
+                }
+            }
+            while self.pooled_bytes > MAX_UPLOAD_POOL_BYTES {
+                let oldest_key = self
+                    .pool
+                    .iter()
+                    .filter(|(_, b)| !b.textures.is_empty())
+                    .min_by_key(|(_, b)| (b.last_used_frame, std::cmp::Reverse(b.bytes_per_tex)))
+                    .map(|(k, _)| *k);
+                let Some(key) = oldest_key else {
+                    break;
+                };
+                let remove_bucket = if let Some(b) = self.pool.get_mut(&key) {
+                    if b.textures.pop().is_some() {
+                        self.pooled_bytes = self.pooled_bytes.saturating_sub(b.bytes_per_tex);
+                    }
+                    b.textures.is_empty()
+                } else {
+                    false
+                };
+                if remove_bucket {
+                    self.pool.remove(&key);
+                }
+            }
         }
     }
 
@@ -238,6 +270,7 @@ impl FrameUploader {
         let bucket = self.pool.entry(key).or_insert_with(|| PoolBucket {
             textures: Vec::new(),
             cursor: 0,
+            prev_used: 0,
             bytes_per_tex,
             last_used_frame: cur_frame,
         });

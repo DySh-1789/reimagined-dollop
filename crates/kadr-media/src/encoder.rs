@@ -450,7 +450,9 @@ fn open_video_encoder(
             enc.set_color_transfer_characteristic(color::TransferCharacteristic::BT709);
             if let Some(kbps) = cfg.bitrate_kbps {
                 enc.set_bit_rate((kbps as usize) * 1000);
-            } else if name != "libx264" && name != "h264_nvenc" {
+            } else if name == "h264_nvenc" {
+                enc.set_bit_rate(0);
+            } else if name != "libx264" {
                 enc.set_bit_rate(recommended_bitrate_bps(cfg.width, cfg.height, cfg.fps));
             }
             if global_header {
@@ -466,6 +468,7 @@ fn open_video_encoder(
             } else if name == "h264_nvenc" {
                 opts.set("preset", "p4");
                 if cfg.bitrate_kbps.is_none() {
+                    opts.set("rc", "vbr");
                     opts.set("cq", &cfg.crf.to_string());
                 }
             }

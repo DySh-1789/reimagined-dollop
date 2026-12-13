@@ -8,6 +8,7 @@ use parking_lot::{Condvar, Mutex, RwLock};
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 
 pub const DEFAULT_MAX_GOP_FRAMES: usize = 96;
@@ -27,7 +28,13 @@ pub struct VideoDecoder {
     gop_range: Option<(Time, Time)>,
     last_decoded_pts: Option<Time>,
     default_color: ColorInfo,
-    scaler: Option<(format::Pixel, u32, u32, software::scaling::Context)>,
+    scaler: Option<(
+        format::Pixel,
+        u32,
+        u32,
+        ColorInfo,
+        software::scaling::Context,
+    )>,
     scaled_yuv: frame::Video,
     packets_decoded: u64,
 }
@@ -156,7 +163,7 @@ impl VideoDecoder {
 
         if !can_step_forward {
             let seek_us = kf_target.to_micros().max(0);
-            let _ = self.ictx.seek(seek_us, ..seek_us.saturating_add(50_000));
+            let _ = self.ictx.seek(seek_us, ..seek_us);
             self.decoder.flush();
             self.gop_buffer.clear();
             self.gop_bytes = 0;
@@ -300,11 +307,13 @@ impl VideoDecoder {
             }
             other_fmt => {
                 let needs_rebuild = match &self.scaler {
-                    Some((fmt, sw, sh, _)) => *fmt != other_fmt || *sw != w || *sh != h,
+                    Some((fmt, sw, sh, sc, _)) => {
+                        *fmt != other_fmt || *sw != w || *sh != h || *sc != color
+                    }
                     None => true,
                 };
                 if needs_rebuild {
-                    let s = software::scaling::Context::get(
+                    let mut s = software::scaling::Context::get(
                         other_fmt,
                         w,
                         h,
@@ -313,9 +322,30 @@ impl VideoDecoder {
                         h,
                         software::scaling::Flags::BILINEAR,
                     )?;
-                    self.scaler = Some((other_fmt, w, h, s));
+                    unsafe {
+                        let cs = match color.space {
+                            ColorSpace::Bt601 => ffmpeg_next::ffi::SWS_CS_ITU601,
+                            ColorSpace::Bt709 => ffmpeg_next::ffi::SWS_CS_ITU709,
+                        };
+                        let coeffs = ffmpeg_next::ffi::sws_getCoefficients(cs);
+                        let range_flag = match color.range {
+                            ColorRange::Full => 1,
+                            ColorRange::Limited => 0,
+                        };
+                        let _ = ffmpeg_next::ffi::sws_setColorspaceDetails(
+                            s.as_mut_ptr(),
+                            coeffs,
+                            range_flag,
+                            coeffs,
+                            range_flag,
+                            0,
+                            1 << 16,
+                            1 << 16,
+                        );
+                    }
+                    self.scaler = Some((other_fmt, w, h, color, s));
                 }
-                let (_, _, _, scaler) = self.scaler.as_mut().expect("scaler initialized");
+                let (_, _, _, _, scaler) = self.scaler.as_mut().expect("scaler initialized");
                 scaler.run(src, &mut self.scaled_yuv)?;
                 let cw = w.div_ceil(2);
                 let ch = h.div_ceil(2);
@@ -380,6 +410,7 @@ struct WorkerState {
 
 pub struct VideoDecoderWorker {
     state: Arc<(Mutex<WorkerState>, Condvar)>,
+    cancel: Arc<AtomicBool>,
     pts_index: Arc<RwLock<Option<Arc<PtsIndex>>>>,
     handle: Option<JoinHandle<()>>,
 }
@@ -416,17 +447,27 @@ impl VideoDecoderWorker {
         let pts_bg = Arc::clone(&pts_index);
         let state = Arc::new((Mutex::new(WorkerState::default()), Condvar::new()));
         let state_bg = Arc::clone(&state);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
 
         let handle = thread::Builder::new()
             .name(format!("kadr-vdec-{}", media_id.0))
             .spawn(move || {
-                let pts_idx = match PtsIndex::build_or_load(&path, stream_index) {
-                    Ok(idx) => Arc::new(idx),
-                    Err(e) => {
-                        tracing::error!("failed to build pts index for {}: {e}", path.display());
-                        return;
-                    }
-                };
+                let pts_idx =
+                    match PtsIndex::build_or_load_cancellable(&path, stream_index, &cancel_bg) {
+                        Ok(idx) => Arc::new(idx),
+                        Err(MediaError::Cancelled) => return,
+                        Err(e) => {
+                            tracing::error!(
+                                "failed to build pts index for {}: {e}",
+                                path.display()
+                            );
+                            return;
+                        }
+                    };
+                if cancel_bg.load(Ordering::Acquire) {
+                    return;
+                }
                 let mut decoder = match VideoDecoder::open_with_limits(
                     &path,
                     stream_index,
@@ -499,6 +540,7 @@ impl VideoDecoderWorker {
 
         Self {
             state,
+            cancel,
             pts_index,
             handle,
         }
@@ -545,6 +587,7 @@ impl VideoDecoderWorker {
 
 impl Drop for VideoDecoderWorker {
     fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
         {
             let (lock, cv) = &*self.state;
             let mut guard = lock.lock();

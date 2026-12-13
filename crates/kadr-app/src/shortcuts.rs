@@ -49,7 +49,7 @@ pub fn poll_shortcuts(ctx: &egui::Context) -> Option<ShortcutAction> {
         if cmd && i.key_pressed(Key::K) {
             return Some(ShortcutAction::SplitAtPlayhead);
         }
-        if !cmd {
+        if !cmd && !m.ctrl && !m.alt && !m.shift {
             if i.key_pressed(Key::Space) {
                 return Some(ShortcutAction::TogglePlay);
             }

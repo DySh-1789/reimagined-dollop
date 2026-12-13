@@ -47,7 +47,12 @@ impl WaveformPeaks {
         sample_rate: u32,
         bins: usize,
     ) -> Vec<(f32, f32)> {
-        if bins == 0 || self.peaks.is_empty() || end_sec <= start_sec || sample_rate == 0 {
+        if bins == 0
+            || self.peaks.is_empty()
+            || end_sec <= start_sec
+            || sample_rate == 0
+            || self.samples_per_peak == 0
+        {
             return vec![(0.0, 0.0); bins];
         }
         let peaks_per_sec = sample_rate as f64 / self.samples_per_peak as f64;

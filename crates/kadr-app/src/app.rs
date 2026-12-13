@@ -52,6 +52,7 @@ pub struct KadrApp {
     preview_target_dims: (u32, u32),
     preview_quality: PreviewQuality,
     memory_preset: MemoryBudgetPreset,
+    compact_vram_pref: bool,
     compact_vram: bool,
 
     thumbnails: HashMap<MediaId, TextureHandle>,
@@ -105,11 +106,18 @@ impl KadrApp {
             .clone()
             .expect("eframe must be initialized with wgpu renderer");
 
-        let mut project = if let Some(path) = &cli.open_project {
+        let mut opened_path = cli.open_project;
+        let mut init_status: Option<(String, Instant)> = None;
+        let mut project = if let Some(path) = &opened_path {
             match load_project(path) {
                 Ok(p) => p,
                 Err(e) => {
                     tracing::error!("failed to load project {}: {e}", path.display());
+                    init_status = Some((
+                        format!("Failed to open {}: {e}", path.display()),
+                        Instant::now(),
+                    ));
+                    opened_path = None;
                     Project::new("Untitled")
                 }
             }
@@ -164,7 +172,7 @@ impl KadrApp {
             playback.seek(Time::ZERO);
         }
 
-        let initial_clip = if cli.open_project.is_some() {
+        let initial_clip = if opened_path.is_some() {
             project
                 .timeline
                 .video_tracks
@@ -176,8 +184,8 @@ impl KadrApp {
         };
 
         let recovery_prompt = if cli.screenshot_path.is_none() {
-            has_newer_autosave(cli.open_project.as_deref()).map(|autosave| RecoveryPrompt {
-                main_path: cli.open_project.clone(),
+            has_newer_autosave(opened_path.as_deref()).map(|autosave| RecoveryPrompt {
+                main_path: opened_path.clone(),
                 autosave_path: autosave,
             })
         } else {
@@ -187,7 +195,7 @@ impl KadrApp {
         let (autosave_result_tx, autosave_result_rx) = unbounded();
         let mut app = Self {
             project,
-            project_path: cli.open_project,
+            project_path: opened_path,
             history: History::new(),
             playback,
             compositor,
@@ -197,6 +205,7 @@ impl KadrApp {
             preview_target_dims: init_dims,
             preview_quality,
             memory_preset,
+            compact_vram_pref,
             compact_vram,
             thumbnails: HashMap::new(),
             waveforms: WaveformCache::default(),
@@ -210,7 +219,7 @@ impl KadrApp {
             recovery_prompt,
             close_confirm_open: false,
             allow_close: false,
-            status_msg: None,
+            status_msg: init_status,
             autosave_dirty: false,
             edit_revision: 0,
             autosave_in_flight: Arc::new(AtomicBool::new(false)),
@@ -602,7 +611,9 @@ impl KadrApp {
     }
 
     fn set_compact_vram(&mut self, compact: bool) {
+        self.compact_vram_pref = compact;
         let effective = compact || !self.compositor.context().supports_rgba16float;
+        let changed = self.compact_vram != effective;
         self.compact_vram = effective;
         let precision = if effective {
             CompositorPrecision::Compact8Unorm
@@ -610,10 +621,14 @@ impl KadrApp {
             CompositorPrecision::Linear16Float
         };
         self.compositor.set_precision(precision);
+        if changed {
+            // Force egui_wgpu texture rebind since Compact8Unorm uses canvas_unorm_view directly.
+            self.preview_dims = (0, 0);
+        }
         self.last_rendered_hash = u64::MAX;
     }
 
-    fn ensure_preview_updated(&mut self) {
+    fn ensure_preview_updated(&mut self, snap: &kadr_playback::ResolvedFrameSet) {
         let w = self
             .preview_target_dims
             .0
@@ -622,7 +637,6 @@ impl KadrApp {
             .preview_target_dims
             .1
             .clamp(2, self.project.settings.height.max(2));
-        let snap = self.playback.snapshot_layers();
         let rev = self.history.revision();
 
         if snap.content_hash == self.last_rendered_hash
@@ -695,6 +709,7 @@ impl eframe::App for KadrApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let export_running = self.export_is_running();
+        let ui_locked = export_running || self.recovery_prompt.is_some();
 
         // Intercept window close when there are unsaved changes or an active export
         if ctx.input(|i| i.viewport().close_requested())
@@ -770,8 +785,8 @@ impl eframe::App for KadrApp {
             }
         }
 
-        // OS drag-and-drop file import (blocked while export is running)
-        if !export_running {
+        // OS drag-and-drop file import (blocked while export or recovery modal is active)
+        if !ui_locked {
             let dropped: Vec<PathBuf> = ctx.input(|i| {
                 i.raw
                     .dropped_files
@@ -784,8 +799,8 @@ impl eframe::App for KadrApp {
             }
         }
 
-        // Keyboard shortcuts (blocked while export is running or close modal is open)
-        if !export_running
+        // Keyboard shortcuts (blocked while export, recovery modal, or close modal is active)
+        if !ui_locked
             && !self.close_confirm_open
             && let Some(act) = shortcuts::poll_shortcuts(&ctx)
         {
@@ -793,7 +808,7 @@ impl eframe::App for KadrApp {
         }
 
         // Advance playback clock & maintain smooth FPS repaint only while playing
-        let _ = self.playback.tick();
+        let (_, resolved) = self.playback.tick_and_snapshot();
         if matches!(self.playback.state(), PlaybackState::Playing { .. }) {
             let interval =
                 Duration::from_secs_f64(1.0 / self.project.settings.fps.as_f64().max(1.0));
@@ -815,19 +830,26 @@ impl eframe::App for KadrApp {
                     let proj_snapshot = self.project.clone();
                     let path_snapshot = self.project_path.clone();
                     let flag = Arc::clone(&self.autosave_in_flight);
+                    let flag_err = Arc::clone(&self.autosave_in_flight);
                     let res_tx = self.autosave_result_tx.clone();
                     let cb_ctx = ctx.clone();
-                    rayon::spawn(move || {
-                        let res = write_autosave(&proj_snapshot, path_snapshot.as_deref())
-                            .map(|_| ())
-                            .map_err(|e| {
-                                tracing::warn!("background autosave failed: {e}");
-                                e.to_string()
-                            });
-                        let _ = res_tx.send((rev, res));
-                        flag.store(false, Ordering::Release);
-                        cb_ctx.request_repaint();
-                    });
+                    if std::thread::Builder::new()
+                        .name("kadr-autosave".into())
+                        .spawn(move || {
+                            let res = write_autosave(&proj_snapshot, path_snapshot.as_deref())
+                                .map(|_| ())
+                                .map_err(|e| {
+                                    tracing::warn!("background autosave failed: {e}");
+                                    e.to_string()
+                                });
+                            let _ = res_tx.send((rev, res));
+                            flag.store(false, Ordering::Release);
+                            cb_ctx.request_repaint();
+                        })
+                        .is_err()
+                    {
+                        flag_err.store(false, Ordering::Release);
+                    }
                 }
             } else {
                 // Ensure idle UI still wakes up to trigger periodic autosave after 60s
@@ -836,7 +858,7 @@ impl eframe::App for KadrApp {
         }
 
         // Update GPU preview texture only when dirty
-        self.ensure_preview_updated();
+        self.ensure_preview_updated(&resolved);
 
         let mut actions: Vec<AppAction> = Vec::new();
 
@@ -847,7 +869,7 @@ impl eframe::App for KadrApp {
                     .fill(Color32::from_rgb(20, 22, 27)),
             )
             .show(ui, |ui| {
-                ui.add_enabled_ui(!export_running, |ui| {
+                ui.add_enabled_ui(!ui_locked, |ui| {
                     ui.horizontal(|ui| {
                         ui.strong(
                             egui::RichText::new("KADR").color(Color32::from_rgb(56, 189, 248)),
@@ -991,7 +1013,7 @@ impl eframe::App for KadrApp {
                     .fill(Color32::from_rgb(18, 20, 25)),
             )
             .show(ui, |ui| {
-                ui.add_enabled_ui(!export_running, |ui| {
+                ui.add_enabled_ui(!ui_locked, |ui| {
                     panels::timeline::show(
                         ui,
                         &self.project,
@@ -1030,7 +1052,7 @@ impl eframe::App for KadrApp {
                     .fill(Color32::from_rgb(22, 24, 30)),
             )
             .show(ui, |ui| {
-                ui.add_enabled_ui(!export_running, |ui| {
+                ui.add_enabled_ui(!ui_locked, |ui| {
                     panels::media_pool::show(
                         ui,
                         &self.project,
@@ -1052,7 +1074,7 @@ impl eframe::App for KadrApp {
                     .fill(Color32::from_rgb(22, 24, 30)),
             )
             .show(ui, |ui| {
-                ui.add_enabled_ui(!export_running, |ui| {
+                ui.add_enabled_ui(!ui_locked, |ui| {
                     panels::inspector::show(
                         ui,
                         &self.project,
@@ -1070,7 +1092,7 @@ impl eframe::App for KadrApp {
                 egui::Frame::central_panel(&ctx.global_style()).fill(Color32::from_rgb(14, 15, 19)),
             )
             .show(ui, |ui| {
-                ui.add_enabled_ui(!export_running, |ui| {
+                ui.add_enabled_ui(!ui_locked, |ui| {
                     desired_preview_dims = panels::preview::show(
                         ui,
                         &self.project,
@@ -1212,6 +1234,7 @@ impl eframe::App for KadrApp {
         if let Some(prompt) = self.recovery_prompt.take() {
             let mut decision: Option<bool> = None;
             egui::Window::new("Recover Autosave")
+                .order(egui::Order::Foreground)
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
@@ -1258,7 +1281,7 @@ impl eframe::App for KadrApp {
                 let expected_assets = self.project.media.assets.len();
                 let ready = shot.frames_seen >= 25
                     || (shot.frames_seen >= 8
-                        && !self.playback.snapshot_layers().layers.is_empty()
+                        && !resolved.layers.is_empty()
                         && self.thumbnails.len() >= expected_assets);
                 if ready {
                     shot.requested = true;
@@ -1283,7 +1306,7 @@ impl eframe::App for KadrApp {
         storage.set_string("kadr_ram_preset", self.memory_preset.as_key().to_string());
         storage.set_string(
             "kadr_compact_vram",
-            if self.compact_vram { "1" } else { "0" }.to_string(),
+            if self.compact_vram_pref { "1" } else { "0" }.to_string(),
         );
         storage.set_string(
             "kadr_preview_quality",

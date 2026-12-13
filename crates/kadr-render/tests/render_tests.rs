@@ -556,3 +556,44 @@ fn compact_8unorm_compositor_mode_preserves_colors_and_switches_cleanly() {
         comp.render_to_preview(64, 64, &[]);
     }
 }
+
+#[test]
+fn compact_8unorm_skips_preview_target_and_cpu_yuv_fallback_works() {
+    let ctx = GpuContext::new_headless().expect("headless gpu");
+    let mut comp =
+        Compositor::new_with_precision(ctx.clone(), 64, 64, CompositorPrecision::Compact8Unorm);
+    let red = VideoFrame {
+        width: 64,
+        height: 64,
+        pts: Time::ZERO,
+        format: PixelFormat::Rgba8,
+        color: ColorInfo::default(),
+        planes: vec![Plane {
+            data: [255u8, 0, 0, 255].repeat(64 * 64),
+            stride: 64 * 4,
+        }],
+    };
+    let (tex, _) = comp.render_to_preview(
+        64,
+        64,
+        &[RenderLayer::Single(LayerClipInput {
+            frame: &red,
+            transform: Transform::default(),
+            base_rotation_deg: 0,
+            opacity: 1.0,
+            color_adjust: (0.0, 1.0, 1.0),
+        })],
+    );
+    let rgba = readback_rgba8(&ctx, tex, 64, 64).unwrap();
+    // Compact8Unorm reuses canvas directly without allocating a separate preview texture.
+    assert!(!comp.has_preview_target());
+    let mut planes = Yuv420pPlanes::default();
+    kadr_render::rgba8_to_yuv420p_bt709(&rgba, 64, 64, &mut planes);
+    assert_eq!(planes.y.len(), 64 * 64);
+    assert_eq!(planes.u.len(), 32 * 32);
+    assert_eq!(planes.v.len(), 32 * 32);
+    // Pure red in BT.709 limited range: Y ~ 63, U ~ 102, V ~ 240
+    assert!((planes.y[32 * 64 + 32] as i32 - 63).abs() <= 4);
+    assert!((planes.u[16 * 32 + 16] as i32 - 102).abs() <= 4);
+    assert!((planes.v[16 * 32 + 16] as i32 - 240).abs() <= 4);
+}

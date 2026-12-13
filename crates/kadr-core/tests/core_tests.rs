@@ -668,3 +668,80 @@ fn command_invariants_lock_checks_multi_link_move_partial_split_and_relocate() {
     assert!(hist.undo(&mut proj));
     assert_eq!(proj.media.get(asset.id).unwrap().name, "clip");
 }
+
+#[test]
+fn v0110_ron_validation_rational_min_and_frame_ceil() {
+    // Rational::new must not overflow on i64::MIN
+    let r = Rational::new(i64::MIN, -2);
+    assert!(r.den > 0);
+    let r2 = Rational::new(2, i64::MIN);
+    assert!(r2.den > 0);
+
+    // Time::to_frame_ceil rounds up partial frames
+    let fps30 = Rational::fps(30, 1);
+    assert_eq!(Time::from_frames(10, fps30).to_frame_ceil(fps30), 10);
+    assert_eq!(
+        (Time::from_frames(10, fps30) + Time::from_ticks(1)).to_frame_ceil(fps30),
+        11
+    );
+
+    // migrate_ron rejects invalid settings (fps.den == 0)
+    let proj = Project::new("bad");
+    let ron_ok = ron::ser::to_string_pretty(&proj, ron::ser::PrettyConfig::default()).unwrap();
+    let ron_bad = ron_ok.replacen("den: 1,", "den: 0,", 1);
+    let err = migrate_ron(&ron_bad).unwrap_err();
+    assert!(matches!(err, IoError::InvalidProject(_)));
+}
+
+#[test]
+fn v0110_split_at_prunes_invalidated_transition_and_reverts() {
+    let mut proj = Project::new("split_tr");
+    let mut hist = History::new();
+    let asset = sample_video_audio_asset("clip", 10.0);
+    hist.execute(&mut proj, Box::new(ImportMedia::new(asset.clone())))
+        .unwrap();
+    let v1 = proj.timeline.video_tracks[0].id;
+    let c1 = Clip::new(
+        asset.id,
+        StreamIndex(0),
+        Time::ZERO,
+        Time::from_secs_f64(1.0),
+        Time::from_secs_f64(3.0),
+    );
+    let c1_id = c1.id;
+    let c2 = Clip::new(
+        asset.id,
+        StreamIndex(0),
+        Time::from_secs_f64(3.0),
+        Time::from_secs_f64(2.0),
+        Time::from_secs_f64(3.0),
+    );
+    let c2_id = c2.id;
+    hist.execute(&mut proj, Box::new(AddClips::new(vec![(v1, c1), (v1, c2)])))
+        .unwrap();
+    hist.execute(
+        &mut proj,
+        Box::new(AddTransition::new(
+            v1,
+            c1_id,
+            c2_id,
+            TransitionKind::CrossDissolve,
+            Time::from_secs_f64(1.0),
+        )),
+    )
+    .unwrap();
+    assert_eq!(proj.timeline.video_tracks[0].transitions.len(), 1);
+
+    // Split c1 at 2.8s so right half is only 0.2s (< 0.5s left_half of the 1.0s transition).
+    hist.execute(
+        &mut proj,
+        Box::new(SplitAt::new(c1_id, Time::from_secs_f64(2.8), true)),
+    )
+    .unwrap();
+    assert!(proj.timeline.video_tracks[0].transitions.is_empty());
+
+    // Undo restores both the unsplit clip and the original transition.
+    assert!(hist.undo(&mut proj));
+    assert_eq!(proj.timeline.video_tracks[0].clips.len(), 2);
+    assert_eq!(proj.timeline.video_tracks[0].transitions.len(), 1);
+}
