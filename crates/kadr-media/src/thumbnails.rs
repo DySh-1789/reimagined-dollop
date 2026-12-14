@@ -93,7 +93,7 @@ fn decode_single_video_thumb(
             let _ = ictx.seek(us, ..us);
             decoder.flush();
         }
-        while pkt.read(ictx).is_ok() {
+        while crate::read_packet(ictx, &mut pkt).is_ok() {
             if pkt.stream() != stream_index {
                 continue;
             }

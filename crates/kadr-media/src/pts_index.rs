@@ -176,7 +176,7 @@ impl PtsIndex {
         let mut entries = Vec::new();
         let mut seen: u64 = 0;
         let mut pkt = ffmpeg_next::Packet::empty();
-        while pkt.read(&mut ictx).is_ok() {
+        while crate::read_packet(&mut ictx, &mut pkt).is_ok() {
             seen = seen.wrapping_add(1);
             if seen.is_multiple_of(256) && cancel.load(Ordering::Acquire) {
                 return Err(MediaError::Cancelled);

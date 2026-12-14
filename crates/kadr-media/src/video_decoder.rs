@@ -211,7 +211,7 @@ impl VideoDecoder {
             .saturating_sub(1);
 
         while self.last_decoded_pts.is_none_or(|p| p < target_pts) {
-            match pkt.read(&mut self.ictx) {
+            match crate::read_packet(&mut self.ictx, &mut pkt) {
                 Ok(()) => {
                     if pkt.stream() != self.stream_index {
                         continue;

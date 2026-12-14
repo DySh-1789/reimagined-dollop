@@ -49,7 +49,7 @@ where
     let mut dst_frame = frame::Audio::empty();
     let mut pkt = ffmpeg_next::Packet::empty();
 
-    while pkt.read(&mut ictx).is_ok() {
+    while crate::read_packet(&mut ictx, &mut pkt).is_ok() {
         if pkt.stream() != stream_index {
             continue;
         }
@@ -145,7 +145,7 @@ where
     let mut pkt = ffmpeg_next::Packet::empty();
     let mut emit = |samples: &[f32]| on_chunk(native_rate, samples);
 
-    while pkt.read(&mut ictx).is_ok() {
+    while crate::read_packet(&mut ictx, &mut pkt).is_ok() {
         if pkt.stream() != stream_index {
             continue;
         }
@@ -346,7 +346,6 @@ pub struct StreamingAudioDecoder {
     in_rate: u32,
     target_rate: u32,
     resampler: software::resampling::Context,
-    pkt: ffmpeg_next::Packet,
     in_frame: frame::Audio,
     dst_frame: frame::Audio,
     dst_cap: usize,
@@ -397,7 +396,6 @@ impl StreamingAudioDecoder {
             in_rate,
             target_rate,
             resampler,
-            pkt: ffmpeg_next::Packet::empty(),
             in_frame: frame::Audio::empty(),
             dst_frame: frame::Audio::empty(),
             dst_cap: 0,
@@ -451,14 +449,15 @@ impl StreamingAudioDecoder {
         if self.eof {
             return false;
         }
+        let mut pkt = ffmpeg_next::Packet::empty();
         loop {
-            match self.pkt.read(&mut self.ictx) {
+            match crate::read_packet(&mut self.ictx, &mut pkt) {
                 Ok(()) => {
-                    if self.pkt.stream() != self.stream_index {
+                    if pkt.stream() != self.stream_index {
                         continue;
                     }
-                    self.last_pkt_ts = self.pkt.pts().or_else(|| self.pkt.dts());
-                    if self.decoder.send_packet(&self.pkt).is_err() {
+                    self.last_pkt_ts = pkt.pts().or_else(|| pkt.dts());
+                    if self.decoder.send_packet(&pkt).is_err() {
                         continue;
                     }
                     self.drain_into_buf();

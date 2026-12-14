@@ -22,6 +22,23 @@ pub fn init() {
     });
 }
 
+/// Reads the next demuxed packet into `pkt`, unreferencing any previously held buffer first.
+///
+/// `ffmpeg_next::Packet::read` invokes `av_read_frame` directly without `av_packet_unref`;
+/// reusing a `Packet` across loop iterations without unreferencing leaks every prior packet's
+/// `AVBufferRef` payload (gigabytes on 4K media).
+#[inline]
+pub(crate) fn read_packet(
+    ictx: &mut ffmpeg_next::format::context::Input,
+    pkt: &mut ffmpeg_next::Packet,
+) -> Result<(), ffmpeg_next::Error> {
+    use ffmpeg_next::packet::Mut as _;
+    unsafe {
+        ffmpeg_next::ffi::av_packet_unref(pkt.as_mut_ptr());
+    }
+    pkt.read(ictx)
+}
+
 pub use audio_decoder::{
     StreamingAudioDecoder, decode_audio_full, decode_audio_full_i16, decode_audio_streaming,
     slice_stereo_range,
@@ -78,4 +95,58 @@ pub fn warm_thumbnails(assets: &[kadr_core::MediaAsset]) -> Vec<(kadr_core::Medi
         }
     });
     results.into_inner().unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ffmpeg_next::packet::{Mut as _, Ref as _};
+
+    #[test]
+    fn read_packet_unrefs_previous_buffer_before_overwriting() {
+        init();
+        let out =
+            std::env::temp_dir().join(format!("kadr_read_packet_unref_{}.mp4", std::process::id()));
+        let cfg = ExportCodecConfig {
+            width: 64,
+            height: 64,
+            fps: kadr_core::Rational::fps(30, 1),
+            sample_rate: 48_000,
+            crf: 28,
+            bitrate_kbps: None,
+            preset: "ultrafast".into(),
+            ..ExportCodecConfig::default()
+        };
+        let mut enc = Mp4Encoder::create(&out, &cfg).expect("create test mp4");
+        let y = vec![128u8; 64 * 64];
+        let uv = vec![128u8; 32 * 32];
+        for i in 0..10 {
+            enc.write_video_yuv420(&y, &uv, &uv, i).expect("encode");
+        }
+        enc.finish().expect("finish");
+
+        let mut ictx = ffmpeg_next::format::input(&out).expect("open test mp4");
+        let mut pkt = ffmpeg_next::Packet::empty();
+        read_packet(&mut ictx, &mut pkt).expect("read first packet");
+
+        let mut alias = ffmpeg_next::Packet::empty();
+        let ref_rc = unsafe { ffmpeg_next::ffi::av_packet_ref(alias.as_mut_ptr(), pkt.as_ptr()) };
+        assert_eq!(ref_rc, 0, "av_packet_ref failed");
+        let buf = unsafe { (*alias.as_ptr()).buf };
+        assert!(!buf.is_null(), "demuxed packet should be ref-counted");
+        assert_eq!(unsafe { ffmpeg_next::ffi::av_buffer_get_ref_count(buf) }, 2);
+
+        // Reading the next packet into the same Packet must release the prior reference.
+        read_packet(&mut ictx, &mut pkt).expect("read second packet");
+        assert_eq!(
+            unsafe { ffmpeg_next::ffi::av_buffer_get_ref_count(buf) },
+            1,
+            "read_packet leaked the previous packet's AVBufferRef"
+        );
+
+        drop(alias);
+        drop(pkt);
+        drop(ictx);
+        let _ = std::fs::remove_file(&out);
+    }
 }
