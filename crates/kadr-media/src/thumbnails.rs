@@ -200,6 +200,17 @@ impl ScrubStrip {
 }
 
 pub fn load_or_generate_scrub_strip(asset: &MediaAsset) -> Result<ScrubStrip, MediaError> {
+    let never = std::sync::atomic::AtomicBool::new(false);
+    load_or_generate_scrub_strip_cancellable(asset, &never)
+}
+
+pub fn load_or_generate_scrub_strip_cancellable(
+    asset: &MediaAsset,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<ScrubStrip, MediaError> {
+    if cancel.load(std::sync::atomic::Ordering::Acquire) {
+        return Err(MediaError::Cancelled);
+    }
     let Some(v) = &asset.video else {
         return Err(MediaError::NoVideoStream);
     };
@@ -227,6 +238,7 @@ pub fn load_or_generate_scrub_strip(asset: &MediaAsset) -> Result<ScrubStrip, Me
         &asset.path,
         v.stream_index.0,
         asset.duration.to_micros().max(1),
+        cancel,
     )?;
     if let Some(cache_path) = cache_file_for(&asset.path, "scrub_strip_v1.png") {
         let thumb_view = Thumbnail {
@@ -243,6 +255,7 @@ fn decode_video_scrub_strip(
     path: &Path,
     stream_index: usize,
     duration_us: i64,
+    cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<ScrubStrip, MediaError> {
     crate::init();
     let mut ictx = format::input(path)?;
@@ -267,6 +280,9 @@ fn decode_video_scrub_strip(
     let mut got_any = false;
 
     for idx in 0..SCRUB_STRIP_FRAMES {
+        if cancel.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(MediaError::Cancelled);
+        }
         let frac = (idx as f64 + 0.5) / SCRUB_STRIP_FRAMES as f64;
         let sample_us = ((duration_us as f64) * frac).round().max(0.0) as i64;
         let _ = ictx.seek(sample_us, ..sample_us);
@@ -274,6 +290,9 @@ fn decode_video_scrub_strip(
 
         let mut decoded = false;
         while crate::read_packet(&mut ictx, &mut pkt).is_ok() {
+            if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                return Err(MediaError::Cancelled);
+            }
             if pkt.stream() != stream_index {
                 continue;
             }
@@ -289,6 +308,9 @@ fn decode_video_scrub_strip(
             let _ = ictx.seek(0, ..0);
             decoder.flush();
             while crate::read_packet(&mut ictx, &mut pkt).is_ok() {
+                if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                    return Err(MediaError::Cancelled);
+                }
                 if pkt.stream() != stream_index {
                     continue;
                 }
@@ -324,7 +346,7 @@ fn decode_video_scrub_strip(
             )?;
             scaler = Some((ffmt, fw, fh, s));
         }
-        let (_, _, _, s) = scaler.as_mut().unwrap();
+        let (_, _, _, s) = scaler.as_mut().ok_or(MediaError::FrameNotFound)?;
         s.run(&ff_frame, &mut rgba_frame)?;
 
         let src_stride = rgba_frame.stride(0);

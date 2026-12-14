@@ -9,6 +9,7 @@ pub struct FrameCache {
     by_media: HashMap<MediaId, BTreeMap<i64, (Arc<VideoFrame>, u64)>>,
     lru: VecDeque<(MediaId, i64, u64)>,
     next_gen: u64,
+    epoch: u64,
     write_gen: Arc<AtomicU64>,
     entry_count: usize,
     total_bytes: usize,
@@ -27,11 +28,24 @@ impl FrameCache {
             by_media: HashMap::new(),
             lru: VecDeque::new(),
             next_gen: 0,
+            epoch: 0,
             write_gen: Arc::new(AtomicU64::new(0)),
             entry_count: 0,
             total_bytes: 0,
             max_bytes: max_bytes.max(1024 * 1024),
         }
+    }
+
+    /// Current cache epoch. Workers capture this on spawn and call [`Self::insert_if_epoch`]
+    /// so stale workers in flight cannot pollute the cache after a proxy/HW switch or export flush.
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// Bumps the cache epoch without clearing existing entries.
+    pub fn bump_epoch(&mut self) -> u64 {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.epoch
     }
 
     /// Lock-free generation counter bumped whenever frames are inserted, evicted by media, or cleared.
@@ -93,6 +107,20 @@ impl FrameCache {
         self.compact_lru_if_needed();
     }
 
+    /// Inserts `frame` only if the cache is still on `expected_epoch`. Returns `true` if inserted.
+    pub fn insert_if_epoch(
+        &mut self,
+        expected_epoch: u64,
+        media_id: MediaId,
+        frame: Arc<VideoFrame>,
+    ) -> bool {
+        if self.epoch != expected_epoch {
+            return false;
+        }
+        self.insert(media_id, frame);
+        true
+    }
+
     /// Returns the cached frame with the largest `pts <= t` for `media_id` and refreshes LRU order.
     pub fn get_at(&mut self, media_id: MediaId, t: Time) -> Option<Arc<VideoFrame>> {
         let (pts_key, frame) = {
@@ -140,6 +168,18 @@ impl FrameCache {
         self.get_at(media_id, Time(match_pts))
     }
 
+    /// Evicts all cached frames for a single `media_id` without disturbing other cached assets.
+    pub fn evict_media(&mut self, media_id: MediaId) {
+        if let Some(map) = self.by_media.remove(&media_id) {
+            for (frame, _) in map.values() {
+                self.total_bytes = self.total_bytes.saturating_sub(frame.byte_len());
+            }
+            self.entry_count = self.entry_count.saturating_sub(map.len());
+            self.lru.retain(|(id, _, _)| *id != media_id);
+            self.write_gen.fetch_add(1, Ordering::Release);
+        }
+    }
+
     pub fn retain_media(&mut self, active: &HashSet<MediaId>) {
         let before = self.entry_count;
         self.by_media.retain(|id, map| {
@@ -166,6 +206,13 @@ impl FrameCache {
         self.total_bytes = 0;
         self.next_gen = 0;
         self.write_gen.fetch_add(1, Ordering::Release);
+    }
+
+    /// Clears all frames and advances the cache epoch so in-flight evicted workers cannot insert
+    /// stale frames.
+    pub fn clear_and_bump_epoch(&mut self) -> u64 {
+        self.clear();
+        self.bump_epoch()
     }
 
     fn compact_lru_if_needed(&mut self) {

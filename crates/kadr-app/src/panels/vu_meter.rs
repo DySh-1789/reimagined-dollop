@@ -5,6 +5,9 @@ use kadr_audio::{AudioMeterState, METER_MIN_DB, MeterSnapshot, linear_to_dbfs};
 /// Maps dBFS in `[METER_MIN_DB, 0.0]` to normalized `[0.0, 1.0]` meter height using a
 /// studio-style piecewise-perceptual curve (more resolution near `0..-18 dBFS`).
 pub fn db_to_meter_norm(db: f32) -> f32 {
+    if !db.is_finite() {
+        return 0.0;
+    }
     let clamped = db.clamp(METER_MIN_DB, 0.0);
     // Slightly expanded upper range so -12..0 dBFS is clearly readable.
     let lin = (clamped - METER_MIN_DB) / (0.0 - METER_MIN_DB);

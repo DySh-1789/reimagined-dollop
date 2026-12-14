@@ -258,95 +258,119 @@ impl FrameUploader {
         let mut uploaded_planes: Vec<(PlaneKey, PooledTex)> = Vec::with_capacity(3);
         let (p0, p1, p2) = match frame.format {
             PixelFormat::Yuv420p => {
-                let cw = w.div_ceil(2);
-                let ch = h.div_ceil(2);
-                let t0 = self.acquire_and_write_plane(
-                    device,
-                    queue,
-                    "y_plane",
-                    w,
-                    h,
-                    wgpu::TextureFormat::R8Unorm,
-                    &frame.planes[0].data,
-                    frame.planes[0].stride,
-                    1,
-                );
-                let t1 = self.acquire_and_write_plane(
-                    device,
-                    queue,
-                    "u_plane",
-                    cw,
-                    ch,
-                    wgpu::TextureFormat::R8Unorm,
-                    &frame.planes[1].data,
-                    frame.planes[1].stride,
-                    1,
-                );
-                let t2 = self.acquire_and_write_plane(
-                    device,
-                    queue,
-                    "v_plane",
-                    cw,
-                    ch,
-                    wgpu::TextureFormat::R8Unorm,
-                    &frame.planes[2].data,
-                    frame.planes[2].stride,
-                    1,
-                );
-                let v0 = t0.1.view.clone();
-                let v1 = t1.1.view.clone();
-                let v2 = t2.1.view.clone();
-                uploaded_planes.push(t0);
-                uploaded_planes.push(t1);
-                uploaded_planes.push(t2);
-                (v0, v1, v2)
+                if frame.planes.len() < 3 {
+                    (
+                        self.dummy_view.clone(),
+                        self.dummy_view.clone(),
+                        self.dummy_view.clone(),
+                    )
+                } else {
+                    let cw = w.div_ceil(2);
+                    let ch = h.div_ceil(2);
+                    let t0 = self.acquire_and_write_plane(
+                        device,
+                        queue,
+                        "y_plane",
+                        w,
+                        h,
+                        wgpu::TextureFormat::R8Unorm,
+                        &frame.planes[0].data,
+                        frame.planes[0].stride,
+                        1,
+                    );
+                    let t1 = self.acquire_and_write_plane(
+                        device,
+                        queue,
+                        "u_plane",
+                        cw,
+                        ch,
+                        wgpu::TextureFormat::R8Unorm,
+                        &frame.planes[1].data,
+                        frame.planes[1].stride,
+                        1,
+                    );
+                    let t2 = self.acquire_and_write_plane(
+                        device,
+                        queue,
+                        "v_plane",
+                        cw,
+                        ch,
+                        wgpu::TextureFormat::R8Unorm,
+                        &frame.planes[2].data,
+                        frame.planes[2].stride,
+                        1,
+                    );
+                    let v0 = t0.1.view.clone();
+                    let v1 = t1.1.view.clone();
+                    let v2 = t2.1.view.clone();
+                    uploaded_planes.push(t0);
+                    uploaded_planes.push(t1);
+                    uploaded_planes.push(t2);
+                    (v0, v1, v2)
+                }
             }
             PixelFormat::Nv12 => {
-                let cw = w.div_ceil(2);
-                let ch = h.div_ceil(2);
-                let t0 = self.acquire_and_write_plane(
-                    device,
-                    queue,
-                    "nv12_y",
-                    w,
-                    h,
-                    wgpu::TextureFormat::R8Unorm,
-                    &frame.planes[0].data,
-                    frame.planes[0].stride,
-                    1,
-                );
-                let t1 = self.acquire_and_write_plane(
-                    device,
-                    queue,
-                    "nv12_uv",
-                    cw,
-                    ch,
-                    wgpu::TextureFormat::Rg8Unorm,
-                    &frame.planes[1].data,
-                    frame.planes[1].stride,
-                    2,
-                );
-                let v0 = t0.1.view.clone();
-                let v1 = t1.1.view.clone();
-                uploaded_planes.push(t0);
-                uploaded_planes.push(t1);
-                (v0, v1, self.dummy_view.clone())
+                if frame.planes.len() < 2 {
+                    (
+                        self.dummy_view.clone(),
+                        self.dummy_view.clone(),
+                        self.dummy_view.clone(),
+                    )
+                } else {
+                    let cw = w.div_ceil(2);
+                    let ch = h.div_ceil(2);
+                    let t0 = self.acquire_and_write_plane(
+                        device,
+                        queue,
+                        "nv12_y",
+                        w,
+                        h,
+                        wgpu::TextureFormat::R8Unorm,
+                        &frame.planes[0].data,
+                        frame.planes[0].stride,
+                        1,
+                    );
+                    let t1 = self.acquire_and_write_plane(
+                        device,
+                        queue,
+                        "nv12_uv",
+                        cw,
+                        ch,
+                        wgpu::TextureFormat::Rg8Unorm,
+                        &frame.planes[1].data,
+                        frame.planes[1].stride,
+                        2,
+                    );
+                    let v0 = t0.1.view.clone();
+                    let v1 = t1.1.view.clone();
+                    uploaded_planes.push(t0);
+                    uploaded_planes.push(t1);
+                    (v0, v1, self.dummy_view.clone())
+                }
             }
             PixelFormat::Rgba8 => {
-                let t0 = self.acquire_and_write_plane(
-                    device,
-                    queue,
-                    "rgba8",
-                    w,
-                    h,
-                    wgpu::TextureFormat::Rgba8Unorm,
-                    &frame.planes[0].data,
-                    frame.planes[0].stride,
-                    4,
-                );
-                let v0 = t0.1.view.clone();
-                uploaded_planes.push(t0);
-                (v0, self.dummy_view.clone(), self.dummy_view.clone())
+                if frame.planes.is_empty() {
+                    (
+                        self.dummy_view.clone(),
+                        self.dummy_view.clone(),
+                        self.dummy_view.clone(),
+                    )
+                } else {
+                    let t0 = self.acquire_and_write_plane(
+                        device,
+                        queue,
+                        "rgba8",
+                        w,
+                        h,
+                        wgpu::TextureFormat::Rgba8Unorm,
+                        &frame.planes[0].data,
+                        frame.planes[0].stride,
+                        4,
+                    );
+                    let v0 = t0.1.view.clone();
+                    uploaded_planes.push(t0);
+                    (v0, self.dummy_view.clone(), self.dummy_view.clone())
+                }
             }
         };
 

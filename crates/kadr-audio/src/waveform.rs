@@ -38,8 +38,11 @@ impl WaveformPeaks {
         if self.peaks.len() < Self::MIP_FACTOR * 4 {
             return;
         }
-        let mut prev: &[(f32, f32)] = &self.peaks;
         for _ in 0..Self::MAX_MIP_LEVELS {
+            let prev: &[(f32, f32)] = self
+                .levels
+                .last()
+                .map_or(self.peaks.as_slice(), Vec::as_slice);
             if prev.len() < Self::MIP_FACTOR * 4 {
                 break;
             }
@@ -54,7 +57,6 @@ impl WaveformPeaks {
                 next.push((lo, hi));
             }
             self.levels.push(next);
-            prev = self.levels.last().unwrap();
         }
     }
 

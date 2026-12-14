@@ -58,6 +58,29 @@ impl MeterSnapshot {
     }
 }
 
+/// Threshold below which decayed levels flush straight to `0.0` (~-66 dBFS, just below the
+/// `-60 dBFS` meter display floor) to avoid subnormal floats (denormals) on silence and allow
+/// idle UI repaint timers to sleep cleanly once the bar drops out of sight.
+const SILENCE_CUTOFF: f32 = 5e-4;
+const DEFAULT_BLOCK_DT: f32 = 1024.0 / 48_000.0;
+const PEAK_TAU_SECS: f32 = 0.085;
+const RMS_TAU_SECS: f32 = 0.120;
+const HOLD_TAU_SECS: f32 = 0.850;
+
+#[inline]
+fn sanitize_level(v: f32) -> f32 {
+    if v.is_finite() && v > 0.0 { v } else { 0.0 }
+}
+
+#[inline]
+fn flush_denormal(v: f32) -> f32 {
+    if v.is_finite() && v >= SILENCE_CUTOFF {
+        v
+    } else {
+        0.0
+    }
+}
+
 /// Lock-free, allocation-free real-time stereo VU / Peak meter shared between the audio
 /// output callback and the UI thread.
 pub struct AudioMeterState {
@@ -69,6 +92,7 @@ pub struct AudioMeterState {
     hold_r: AtomicU32,
     clipped_l: AtomicBool,
     clipped_r: AtomicBool,
+    reset_epoch: AtomicU32,
 }
 
 impl Default for AudioMeterState {
@@ -89,6 +113,7 @@ impl AudioMeterState {
             hold_r: AtomicU32::new(zero),
             clipped_l: AtomicBool::new(false),
             clipped_r: AtomicBool::new(false),
+            reset_epoch: AtomicU32::new(0),
         }
     }
 
@@ -96,6 +121,13 @@ impl AudioMeterState {
     /// (`[L0, R0, L1, R1, ...]`). Strictly RT-safe (zero allocations, zero locks).
     #[inline]
     pub fn push_stereo_interleaved(&self, interleaved: &[f32]) {
+        self.push_stereo_interleaved_sr(interleaved, 48_000);
+    }
+
+    /// Updates levels from an interleaved stereo block using its exact sample rate for
+    /// buffer-size-independent ballistics.
+    #[inline]
+    pub fn push_stereo_interleaved_sr(&self, interleaved: &[f32], sample_rate: u32) {
         let frames = interleaved.len() / 2;
         if frames == 0 {
             return;
@@ -129,69 +161,104 @@ impl AudioMeterState {
         let inv_n = 1.0 / frames as f32;
         let rms_l = (sum_sq_l * inv_n).sqrt();
         let rms_r = (sum_sq_r * inv_n).sqrt();
-        self.record_block(pk_l, pk_r, rms_l, rms_r);
+        let dt = frames as f32 / sample_rate.max(1) as f32;
+        self.record_block_dt(pk_l, pk_r, rms_l, rms_r, dt);
     }
 
-    /// Records precomputed block peak and RMS levels directly from the audio callback.
+    /// Records precomputed block peak and RMS levels with default block duration (~21 ms).
     #[inline]
     pub fn record_block(&self, pk_l: f32, pk_r: f32, rms_l: f32, rms_r: f32) {
-        let prev_pl = f32::from_bits(self.peak_l.load(Ordering::Relaxed));
-        let prev_pr = f32::from_bits(self.peak_r.load(Ordering::Relaxed));
-        // Smooth ballistics: fast attack, moderate decay (~0.88 per callback block)
-        let next_pl = pk_l.max(prev_pl * 0.85);
-        let next_pr = pk_r.max(prev_pr * 0.85);
+        self.record_block_dt(pk_l, pk_r, rms_l, rms_r, DEFAULT_BLOCK_DT);
+    }
 
-        let prev_rl = f32::from_bits(self.rms_l.load(Ordering::Relaxed));
-        let prev_rr = f32::from_bits(self.rms_r.load(Ordering::Relaxed));
-        let next_rl = rms_l * 0.45 + prev_rl * 0.55;
-        let next_rr = rms_r * 0.45 + prev_rr * 0.55;
+    /// Records precomputed block peak and RMS levels directly from the audio callback using
+    /// time-based exponential ballistics (`dt_secs`) so decay speed is identical across OS buffer sizes.
+    #[inline]
+    pub fn record_block_dt(&self, pk_l: f32, pk_r: f32, rms_l: f32, rms_r: f32, dt_secs: f32) {
+        let pk_l = sanitize_level(pk_l);
+        let pk_r = sanitize_level(pk_r);
+        let rms_l = sanitize_level(rms_l);
+        let rms_r = sanitize_level(rms_r);
+        let dt = if dt_secs.is_finite() && dt_secs > 0.0 {
+            dt_secs.clamp(0.0005, 1.0)
+        } else {
+            DEFAULT_BLOCK_DT
+        };
 
-        let prev_hl = f32::from_bits(self.hold_l.load(Ordering::Relaxed));
-        let prev_hr = f32::from_bits(self.hold_r.load(Ordering::Relaxed));
-        let next_hl = pk_l.max(prev_hl * 0.992);
-        let next_hr = pk_r.max(prev_hr * 0.992);
+        let peak_decay = (-dt / PEAK_TAU_SECS).exp();
+        let rms_decay = (-dt / RMS_TAU_SECS).exp();
+        let rms_alpha = 1.0 - rms_decay;
+        let hold_decay = (-dt / HOLD_TAU_SECS).exp();
+
+        let prev_pl = sanitize_level(f32::from_bits(self.peak_l.load(Ordering::Relaxed)));
+        let prev_pr = sanitize_level(f32::from_bits(self.peak_r.load(Ordering::Relaxed)));
+        let next_pl = flush_denormal(pk_l.max(prev_pl * peak_decay));
+        let next_pr = flush_denormal(pk_r.max(prev_pr * peak_decay));
+
+        let prev_rl = sanitize_level(f32::from_bits(self.rms_l.load(Ordering::Relaxed)));
+        let prev_rr = sanitize_level(f32::from_bits(self.rms_r.load(Ordering::Relaxed)));
+        let next_rl = flush_denormal(rms_l * rms_alpha + prev_rl * rms_decay);
+        let next_rr = flush_denormal(rms_r * rms_alpha + prev_rr * rms_decay);
 
         self.peak_l.store(next_pl.to_bits(), Ordering::Relaxed);
         self.peak_r.store(next_pr.to_bits(), Ordering::Relaxed);
         self.rms_l.store(next_rl.to_bits(), Ordering::Relaxed);
         self.rms_r.store(next_rr.to_bits(), Ordering::Relaxed);
-        self.hold_l.store(next_hl.to_bits(), Ordering::Relaxed);
-        self.hold_r.store(next_hr.to_bits(), Ordering::Relaxed);
 
-        if pk_l >= CLIP_THRESHOLD {
-            self.clipped_l.store(true, Ordering::Relaxed);
-        }
-        if pk_r >= CLIP_THRESHOLD {
-            self.clipped_r.store(true, Ordering::Relaxed);
+        // Snapshot reset_epoch before reading hold values so a concurrent UI `reset_clip()`
+        // cannot be clobbered by stale pre-reset peak-hold / clip values.
+        let epoch_before = self.reset_epoch.load(Ordering::Acquire);
+        let prev_hl = sanitize_level(f32::from_bits(self.hold_l.load(Ordering::Relaxed)));
+        let prev_hr = sanitize_level(f32::from_bits(self.hold_r.load(Ordering::Relaxed)));
+        let next_hl = flush_denormal(pk_l.max(prev_hl * hold_decay));
+        let next_hr = flush_denormal(pk_r.max(prev_hr * hold_decay));
+
+        if self.reset_epoch.load(Ordering::Acquire) == epoch_before {
+            self.hold_l.store(next_hl.to_bits(), Ordering::Relaxed);
+            self.hold_r.store(next_hr.to_bits(), Ordering::Relaxed);
+            if pk_l >= CLIP_THRESHOLD {
+                self.clipped_l.store(true, Ordering::Relaxed);
+            }
+            if pk_r >= CLIP_THRESHOLD {
+                self.clipped_r.store(true, Ordering::Relaxed);
+            }
         }
     }
 
-    /// Decays active levels smoothly toward zero when playback is paused or silent.
+    /// Decays active levels smoothly toward zero using default block duration.
     #[inline]
     pub fn decay_silence(&self) {
-        self.record_block(0.0, 0.0, 0.0, 0.0);
+        self.decay_silence_dt(DEFAULT_BLOCK_DT);
+    }
+
+    /// Decays active levels smoothly toward zero over `dt_secs`, flushing to exact `0.0`
+    /// once below [`SILENCE_CUTOFF`].
+    #[inline]
+    pub fn decay_silence_dt(&self, dt_secs: f32) {
+        self.record_block_dt(0.0, 0.0, 0.0, 0.0, dt_secs);
     }
 
     /// Reads the latest meter snapshot for UI rendering.
     pub fn snapshot(&self) -> MeterSnapshot {
         MeterSnapshot {
-            peak_l: f32::from_bits(self.peak_l.load(Ordering::Relaxed)),
-            peak_r: f32::from_bits(self.peak_r.load(Ordering::Relaxed)),
-            rms_l: f32::from_bits(self.rms_l.load(Ordering::Relaxed)),
-            rms_r: f32::from_bits(self.rms_r.load(Ordering::Relaxed)),
-            hold_l: f32::from_bits(self.hold_l.load(Ordering::Relaxed)),
-            hold_r: f32::from_bits(self.hold_r.load(Ordering::Relaxed)),
+            peak_l: sanitize_level(f32::from_bits(self.peak_l.load(Ordering::Relaxed))),
+            peak_r: sanitize_level(f32::from_bits(self.peak_r.load(Ordering::Relaxed))),
+            rms_l: sanitize_level(f32::from_bits(self.rms_l.load(Ordering::Relaxed))),
+            rms_r: sanitize_level(f32::from_bits(self.rms_r.load(Ordering::Relaxed))),
+            hold_l: sanitize_level(f32::from_bits(self.hold_l.load(Ordering::Relaxed))),
+            hold_r: sanitize_level(f32::from_bits(self.hold_r.load(Ordering::Relaxed))),
             clipped_l: self.clipped_l.load(Ordering::Relaxed),
             clipped_r: self.clipped_r.load(Ordering::Relaxed),
         }
     }
 
-    /// Resets the latched clip LEDs and peak hold bars.
+    /// Resets the latched clip LEDs and peak hold bars safely against concurrent RT updates.
     pub fn reset_clip(&self) {
-        self.clipped_l.store(false, Ordering::Relaxed);
-        self.clipped_r.store(false, Ordering::Relaxed);
+        self.reset_epoch.fetch_add(1, Ordering::AcqRel);
+        self.clipped_l.store(false, Ordering::Release);
+        self.clipped_r.store(false, Ordering::Release);
         let zero = 0.0_f32.to_bits();
-        self.hold_l.store(zero, Ordering::Relaxed);
-        self.hold_r.store(zero, Ordering::Relaxed);
+        self.hold_l.store(zero, Ordering::Release);
+        self.hold_r.store(zero, Ordering::Release);
     }
 }

@@ -96,6 +96,10 @@ pub struct PreviewGizmoState {
 }
 
 impl PreviewGizmoState {
+    pub fn clear(&mut self) {
+        self.drag = None;
+    }
+
     fn alloc_merge_key(&mut self) -> u64 {
         self.next_merge_key = self.next_merge_key.wrapping_add(1);
         0xA5A5_0000_0000_0000 ^ self.next_merge_key
@@ -520,20 +524,26 @@ fn handle_and_draw_gizmo(
         Sense::click_and_drag(),
     );
 
-    let (primary_down, shift_down, ptr_pos) = ui.input(|i| {
-        (
-            i.pointer.primary_down(),
-            i.modifiers.shift,
-            i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()),
-        )
-    });
+    let enabled = ui.is_enabled();
+    let (primary_down, shift_down, ptr_pos) = if enabled {
+        ui.input(|i| {
+            (
+                i.pointer.primary_down(),
+                i.modifiers.shift,
+                i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()),
+            )
+        })
+    } else {
+        (false, false, None)
+    };
 
-    if !primary_down {
+    if !enabled || !primary_down {
         state.drag = None;
     }
 
     const HANDLE_HIT_R: f32 = 10.0;
-    if resp.drag_started_by(PointerButton::Primary)
+    if enabled
+        && resp.drag_started_by(PointerButton::Primary)
         && let Some(ptr) = resp.interact_pointer_pos()
     {
         if (ptr - rot_handle).length() <= HANDLE_HIT_R + 2.0 {

@@ -309,3 +309,41 @@ fn e2e_export_same_file_transition_unused_media_and_cancel_cleanup() {
         "partial MP4 should have been deleted upon cancellation"
     );
 }
+
+#[test]
+fn audit_export_settings_validation_rejects_invalid_params() {
+    let proj = Project::new("val");
+    let out = std::env::temp_dir().join("kadr_invalid_settings.mp4");
+    let cancel = AtomicBool::new(false);
+
+    // Zero / negative fps must return Err(InvalidSettings) instead of panicking
+    let mut bad_fps = ExportSettings::from_project(&proj, out.clone());
+    bad_fps.fps = Rational::new(0, 1);
+    assert!(matches!(
+        export_project_sync(&proj, &bad_fps, &cancel, None),
+        Err(kadr_export::ExportError::InvalidSettings(_))
+    ));
+
+    // Zero sample rate must return Err(InvalidSettings) instead of dividing by zero
+    let mut bad_sr = ExportSettings::from_project(&proj, out.clone());
+    bad_sr.sample_rate = 0;
+    assert!(matches!(
+        export_project_sync(&proj, &bad_sr, &cancel, None),
+        Err(kadr_export::ExportError::InvalidSettings(_))
+    ));
+
+    // Odd dimensions must fail validation
+    let mut bad_dims = ExportSettings::from_project(&proj, out);
+    bad_dims.width = 321;
+    assert!(matches!(
+        export_project_sync(&proj, &bad_dims, &cancel, None),
+        Err(kadr_export::ExportError::InvalidSettings(_))
+    ));
+
+    // Empty output path must fail validation
+    let bad_path = ExportSettings::from_project(&proj, PathBuf::new());
+    assert!(matches!(
+        export_project_sync(&proj, &bad_path, &cancel, None),
+        Err(kadr_export::ExportError::InvalidSettings(_))
+    ));
+}

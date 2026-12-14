@@ -63,6 +63,12 @@ pub enum ValidationError {
     InsufficientTransitionHandles(TransitionId),
     #[error("transitions {0:?} and {1:?} overlap or duplicate a junction")]
     TransitionOverlap(TransitionId, TransitionId),
+    #[error("marker {0:?} has negative timestamp")]
+    InvalidMarkerTimestamp(crate::marker::MarkerId),
+    #[error("duplicate marker id {0:?}")]
+    DuplicateMarkerId(crate::marker::MarkerId),
+    #[error("marker {0:?} references missing clip {1:?}")]
+    OrphanClipMarker(crate::marker::MarkerId, ClipId),
 }
 
 impl Track {
@@ -393,6 +399,26 @@ impl Timeline {
     pub fn validate(&self, pool: &MediaPool) -> Result<(), ValidationError> {
         for trk in self.all_tracks() {
             trk.validate(pool)?;
+        }
+        if !self.markers.is_empty() {
+            let mut seen_markers = std::collections::HashSet::with_capacity(self.markers.len());
+            let existing_clips: std::collections::HashSet<ClipId> = self
+                .all_tracks()
+                .flat_map(|t| t.clips.iter().map(|c| c.id))
+                .collect();
+            for m in &self.markers {
+                if m.time.0 < 0 {
+                    return Err(ValidationError::InvalidMarkerTimestamp(m.id));
+                }
+                if !seen_markers.insert(m.id) {
+                    return Err(ValidationError::DuplicateMarkerId(m.id));
+                }
+                if let Some(cid) = m.clip_id
+                    && !existing_clips.contains(&cid)
+                {
+                    return Err(ValidationError::OrphanClipMarker(m.id, cid));
+                }
+            }
         }
         Ok(())
     }

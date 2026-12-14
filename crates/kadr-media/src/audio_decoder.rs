@@ -109,14 +109,18 @@ where
 
 /// Streams mono `f32` samples at the stream's native sample rate (no frequency resampling)
 /// for fast waveform peak extraction. Passes `(native_rate, mono_samples)` to `on_chunk`.
-pub(crate) fn decode_audio_mono_native_streaming<F>(
+pub(crate) fn decode_audio_mono_native_streaming_cancellable<F>(
     path: &Path,
     stream_index: usize,
+    cancel: &std::sync::atomic::AtomicBool,
     mut on_chunk: F,
 ) -> Result<(), MediaError>
 where
     F: FnMut(u32, &[f32]),
 {
+    if cancel.load(std::sync::atomic::Ordering::Acquire) {
+        return Err(MediaError::Cancelled);
+    }
     crate::init();
     let mut ictx = format::input(path)?;
     let stream = ictx
@@ -146,6 +150,9 @@ where
     let mut emit = |samples: &[f32]| on_chunk(native_rate, samples);
 
     while crate::read_packet(&mut ictx, &mut pkt).is_ok() {
+        if cancel.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(MediaError::Cancelled);
+        }
         if pkt.stream() != stream_index {
             continue;
         }

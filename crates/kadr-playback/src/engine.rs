@@ -559,116 +559,108 @@ impl PlaybackEngine {
 
         let audio_dec_thread = {
             let shared = Arc::clone(&audio_shared);
-            Some(
-                thread::Builder::new()
-                    .name("kadr-audio-dec".into())
-                    .spawn(move || {
-                        let mut decoders: HashMap<MediaId, (StreamingAudioDecoder, u64)> =
-                            HashMap::new();
-                        let mut failed_media: HashSet<MediaId> = HashSet::new();
-                        let mut dec_tick: u64 = 0;
+            match thread::Builder::new()
+                .name("kadr-audio-dec".into())
+                .spawn(move || {
+                    let mut decoders: HashMap<MediaId, (StreamingAudioDecoder, u64)> =
+                        HashMap::new();
+                    let mut failed_media: HashSet<MediaId> = HashSet::new();
+                    let mut dec_tick: u64 = 0;
 
-                        loop {
-                            let req = {
-                                let mut st = shared.audio_dec_queue.state.lock();
-                                loop {
-                                    if st.quit {
-                                        return;
-                                    }
-                                    if st.clear_all {
-                                        st.clear_all = false;
-                                        decoders.clear();
-                                        failed_media.clear();
-                                    }
-                                    if let Some(keep) = st.retain_media.take() {
-                                        decoders.retain(|id, _| keep.contains(id));
-                                        // Reset failed cache on project sync so relocated media retries cleanly.
-                                        failed_media.clear();
-                                    }
-                                    if let Some(r) = st.pending.pop_front() {
-                                        break r;
-                                    }
-                                    shared.audio_dec_queue.cv.wait(&mut st);
+                    loop {
+                        let req = {
+                            let mut st = shared.audio_dec_queue.state.lock();
+                            loop {
+                                if st.quit {
+                                    return;
                                 }
-                            };
+                                if st.clear_all {
+                                    st.clear_all = false;
+                                    decoders.clear();
+                                    failed_media.clear();
+                                }
+                                if let Some(keep) = st.retain_media.take() {
+                                    decoders.retain(|id, _| keep.contains(id));
+                                    // Reset failed cache on project sync so relocated media retries cleanly.
+                                    failed_media.clear();
+                                }
+                                if let Some(r) = st.pending.pop_front() {
+                                    break r;
+                                }
+                                shared.audio_dec_queue.cv.wait(&mut st);
+                            }
+                        };
 
-                            let epoch = shared.cache_epoch.load(Ordering::Acquire);
-                            let key = (req.media_id, req.chunk_idx);
-                            let already_cached = shared.audio_chunks.lock().contains(key);
-                            if !already_cached && !failed_media.contains(&req.media_id) {
-                                if !req.path.exists() {
-                                    failed_media.insert(req.media_id);
-                                } else {
-                                    let still_used = {
-                                        let p = shared.project.read();
-                                        p.media.get(req.media_id).is_some()
-                                            && p.timeline.audio_tracks.iter().any(|t| {
-                                                t.clips.iter().any(|c| c.source == req.media_id)
-                                            })
-                                    };
-                                    if still_used {
-                                        dec_tick = dec_tick.wrapping_add(1);
-                                        let cap = shared
-                                            .max_audio_decoders
-                                            .load(Ordering::Relaxed)
-                                            .max(1);
-                                        {
+                        let epoch = shared.cache_epoch.load(Ordering::Acquire);
+                        let key = (req.media_id, req.chunk_idx);
+                        let already_cached = shared.audio_chunks.lock().contains(key);
+                        if !already_cached && !failed_media.contains(&req.media_id) {
+                            if !req.path.exists() {
+                                failed_media.insert(req.media_id);
+                            } else {
+                                let still_used = {
+                                    let p = shared.project.read();
+                                    p.media.get(req.media_id).is_some()
+                                        && p.timeline.audio_tracks.iter().any(|t| {
+                                            t.clips.iter().any(|c| c.source == req.media_id)
+                                        })
+                                };
+                                if still_used {
+                                    dec_tick = dec_tick.wrapping_add(1);
+                                    let cap =
+                                        shared.max_audio_decoders.load(Ordering::Relaxed).max(1);
+                                    {
+                                        let protected = shared.protected_audio.read();
+                                        while decoders.len() > cap {
+                                            let oldest = decoders
+                                                .iter()
+                                                .filter(|(id, _)| {
+                                                    **id != req.media_id && !protected.contains(id)
+                                                })
+                                                .min_by_key(|(_, (_, last))| *last)
+                                                .map(|(k, _)| *k);
+                                            if let Some(oldest) = oldest {
+                                                decoders.remove(&oldest);
+                                            } else {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if !decoders.contains_key(&req.media_id) {
+                                        if decoders.len() >= cap {
                                             let protected = shared.protected_audio.read();
-                                            while decoders.len() > cap {
-                                                let oldest = decoders
-                                                    .iter()
-                                                    .filter(|(id, _)| {
-                                                        **id != req.media_id
-                                                            && !protected.contains(id)
-                                                    })
-                                                    .min_by_key(|(_, (_, last))| *last)
-                                                    .map(|(k, _)| *k);
-                                                if let Some(oldest) = oldest {
-                                                    decoders.remove(&oldest);
-                                                } else {
-                                                    break;
-                                                }
+                                            if let Some(oldest) = decoders
+                                                .iter()
+                                                .filter(|(id, _)| !protected.contains(id))
+                                                .min_by_key(|(_, (_, last))| *last)
+                                                .map(|(k, _)| *k)
+                                            {
+                                                decoders.remove(&oldest);
                                             }
                                         }
-                                        if !decoders.contains_key(&req.media_id) {
-                                            if decoders.len() >= cap {
-                                                let protected = shared.protected_audio.read();
-                                                if let Some(oldest) = decoders
-                                                    .iter()
-                                                    .filter(|(id, _)| !protected.contains(id))
-                                                    .min_by_key(|(_, (_, last))| *last)
-                                                    .map(|(k, _)| *k)
-                                                {
-                                                    decoders.remove(&oldest);
-                                                }
+                                        match StreamingAudioDecoder::open(
+                                            &req.path,
+                                            req.stream_index,
+                                            shared.sample_rate,
+                                        ) {
+                                            Ok(d) => {
+                                                decoders.insert(req.media_id, (d, dec_tick));
                                             }
-                                            match StreamingAudioDecoder::open(
-                                                &req.path,
-                                                req.stream_index,
-                                                shared.sample_rate,
-                                            ) {
-                                                Ok(d) => {
-                                                    decoders.insert(req.media_id, (d, dec_tick));
-                                                }
-                                                Err(e) => {
-                                                    tracing::warn!(
-                                                        "audio decode open failed for {}: {e}",
-                                                        req.path.display()
-                                                    );
-                                                    failed_media.insert(req.media_id);
-                                                }
+                                            Err(e) => {
+                                                tracing::warn!(
+                                                    "audio decode open failed for {}: {e}",
+                                                    req.path.display()
+                                                );
+                                                failed_media.insert(req.media_id);
                                             }
                                         }
-                                        if let Some((dec, last)) = decoders.get_mut(&req.media_id) {
-                                            *last = dec_tick;
-                                            let pcm = dec.decode_chunk_i16(
-                                                req.chunk_idx,
-                                                shared.chunk_frames,
-                                            );
-                                            let still_valid = shared
-                                                .cache_epoch
-                                                .load(Ordering::Acquire)
-                                                == epoch
+                                    }
+                                    if let Some((dec, last)) = decoders.get_mut(&req.media_id) {
+                                        *last = dec_tick;
+                                        let pcm = dec
+                                            .decode_chunk_i16(req.chunk_idx, shared.chunk_frames);
+                                        let still_valid =
+                                            shared.cache_epoch.load(Ordering::Acquire) == epoch
                                                 && {
                                                     let p = shared.project.read();
                                                     p.media.get(req.media_id).is_some()
@@ -678,27 +670,28 @@ impl PlaybackEngine {
                                                                 .any(|c| c.source == req.media_id)
                                                         })
                                                 };
-                                            if still_valid {
-                                                shared
-                                                    .audio_chunks
-                                                    .lock()
-                                                    .insert(key, Arc::new(pcm));
-                                            }
+                                        if still_valid {
+                                            shared.audio_chunks.lock().insert(key, Arc::new(pcm));
                                         }
                                     }
                                 }
                             }
-
-                            shared.audio_dec_queue.state.lock().in_flight.remove(&key);
                         }
-                    })
-                    .expect("spawn audio decoder thread"),
-            )
+
+                        shared.audio_dec_queue.state.lock().in_flight.remove(&key);
+                    }
+                }) {
+                Ok(h) => Some(h),
+                Err(e) => {
+                    tracing::error!("failed to spawn audio decoder thread: {e}");
+                    None
+                }
+            }
         };
 
-        let audio_thread = producer.map(|mut prod| {
+        let audio_thread = producer.and_then(|mut prod| {
             let shared = Arc::clone(&audio_shared);
-            thread::Builder::new()
+            match thread::Builder::new()
                 .name("kadr-audio-feed".into())
                 .spawn(move || {
                     const BLOCK_FRAMES: usize = 512;
@@ -859,8 +852,13 @@ impl PlaybackEngine {
                             chunk.commit_all();
                         }
                     }
-                })
-                .expect("spawn audio feeder thread")
+                }) {
+                Ok(h) => Some(h),
+                Err(e) => {
+                    tracing::error!("failed to spawn audio feeder thread: {e}");
+                    None
+                }
+            }
         });
 
         let mut engine = Self {
@@ -907,13 +905,24 @@ impl PlaybackEngine {
     }
 
     #[inline]
+    fn has_playable_video_source(&self, media_id: MediaId) -> bool {
+        !self.missing_media.contains(&media_id)
+            || (self.use_proxies && self.proxy_paths.get(&media_id).is_some_and(|p| p.is_file()))
+    }
+
+    #[inline]
     fn is_opaque_fullscreen_clip(
         &self,
         clip: &kadr_core::Clip,
         asset: &kadr_core::MediaAsset,
         settings: &kadr_core::SequenceSettings,
     ) -> bool {
-        // Offline / missing media on an upper track cannot occlude lower tracks.
+        // Offline / missing media on an upper track cannot occlude lower tracks unless a ready
+        // local proxy is active. Be conservative about pre-decode occlusion when a proxy is active
+        // because proxy dimensions can differ from the original asset's metadata.
+        if self.use_proxies && self.proxy_paths.contains_key(&asset.id) {
+            return false;
+        }
         !self.missing_media.contains(&asset.id)
             && is_opaque_fullscreen_geometry(clip, asset, settings)
     }
@@ -922,6 +931,7 @@ impl PlaybackEngine {
         if let Some(idx) = worker.pts_index() {
             self.pts_indexes.insert(id, idx);
         }
+        worker.cancel();
         if let Some(tx) = &self.reaper_tx {
             let _ = tx.send(worker);
         }
@@ -929,13 +939,15 @@ impl PlaybackEngine {
 
     fn clear_workers_async(&mut self) {
         let drained: Vec<(MediaId, (VideoDecoderWorker, Instant))> = self.workers.drain().collect();
-        for (id, (w, _)) in drained {
+        for (_id, (w, _)) in drained {
+            // Cancel every evicted worker immediately before handing it to the sequential reaper
+            // so in-flight decodes stop touching FrameCache right away.
+            w.cancel();
             if let Some(tx) = &self.reaper_tx {
                 let _ = tx.send(w);
             } else {
                 drop(w);
             }
-            let _ = id;
         }
     }
 
@@ -947,10 +959,11 @@ impl PlaybackEngine {
             .copied()
             .collect();
         for id in to_remove {
-            if let Some((w, _)) = self.workers.remove(&id)
-                && let Some(tx) = &self.reaper_tx
-            {
-                let _ = tx.send(w);
+            if let Some((w, _)) = self.workers.remove(&id) {
+                w.cancel();
+                if let Some(tx) = &self.reaper_tx {
+                    let _ = tx.send(w);
+                }
             }
         }
     }
@@ -972,7 +985,7 @@ impl PlaybackEngine {
         }
         self.decode_scale_div = normalized;
         self.clear_workers_async();
-        self.frame_cache.lock().clear();
+        self.frame_cache.lock().clear_and_bump_epoch();
         self.cached_snapshot = None;
         if !self.caches_released {
             self.schedule_decodes(
@@ -1074,7 +1087,7 @@ impl PlaybackEngine {
         }
         self.hw_decode_enabled = enabled;
         self.clear_workers_async();
-        self.frame_cache.lock().clear();
+        self.frame_cache.lock().clear_and_bump_epoch();
         self.cached_snapshot = None;
         if !self.caches_released {
             self.schedule_decodes(
@@ -1115,7 +1128,7 @@ impl PlaybackEngine {
         self.use_proxies = enabled;
         self.clear_workers_async();
         self.pts_indexes.clear();
-        self.frame_cache.lock().clear();
+        self.frame_cache.lock().clear_and_bump_epoch();
         self.cached_snapshot = None;
         if !self.caches_released {
             self.schedule_decodes(
@@ -1126,22 +1139,19 @@ impl PlaybackEngine {
     }
 
     pub fn set_proxy_path(&mut self, media_id: MediaId, path: Option<PathBuf>) {
-        let removing = path.is_none();
         let changed = match path {
             Some(p) => self.proxy_paths.insert(media_id, p.clone()).as_ref() != Some(&p),
             None => self.proxy_paths.remove(&media_id).is_some(),
         };
         if changed && self.use_proxies {
             if let Some((w, _)) = self.workers.remove(&media_id) {
-                if removing {
-                    // Close the file handle synchronously so callers on Windows can delete the proxy file.
-                    drop(w);
-                } else if let Some(tx) = &self.reaper_tx {
-                    let _ = tx.send(w);
-                }
+                // Cancel and join synchronously so neither stale frames nor open Windows file
+                // handles survive past this single-asset proxy switch/deletion.
+                w.cancel();
+                drop(w);
             }
             self.pts_indexes.remove(&media_id);
-            self.frame_cache.lock().clear();
+            self.frame_cache.lock().evict_media(media_id);
             self.cached_snapshot = None;
             if !self.caches_released {
                 self.schedule_decodes(
@@ -1153,7 +1163,20 @@ impl PlaybackEngine {
     }
 
     pub fn clear_proxy_paths(&mut self) {
+        let had_any = !self.proxy_paths.is_empty();
         self.proxy_paths.clear();
+        if had_any && self.use_proxies {
+            self.clear_workers_async();
+            self.pts_indexes.clear();
+            self.frame_cache.lock().clear_and_bump_epoch();
+            self.cached_snapshot = None;
+            if !self.caches_released {
+                self.schedule_decodes(
+                    self.playhead,
+                    matches!(self.state, PlaybackState::Playing { .. }),
+                );
+            }
+        }
     }
 
     pub fn frame_cache(&self) -> &Arc<Mutex<FrameCache>> {
@@ -1179,7 +1202,7 @@ impl PlaybackEngine {
         self.cache_epoch.fetch_add(1, Ordering::AcqRel);
         self.clear_workers_async();
         self.pts_indexes.clear();
-        self.frame_cache.lock().clear();
+        self.frame_cache.lock().clear_and_bump_epoch();
         self.image_cache.lock().clear();
         self.audio_shared.audio_chunks.lock().clear();
         self.audio_shared.audio_dec_queue.clear_all();
@@ -1333,7 +1356,7 @@ impl PlaybackEngine {
             }
             return true;
         }
-        if self.missing_media.contains(&media_id) {
+        if !self.has_playable_video_source(media_id) {
             return false;
         }
         let Some(asset) = proj.media.get(media_id) else {
@@ -1369,11 +1392,13 @@ impl PlaybackEngine {
             (asset.path.clone(), v.stream_index.0)
         };
 
-        let worker = VideoDecoderWorker::spawn_with_options(
+        let cache_epoch = self.frame_cache.lock().epoch();
+        let worker = VideoDecoderWorker::spawn_with_options_epoch(
             asset.id,
             decode_path,
             decode_stream,
             Arc::clone(&self.frame_cache),
+            cache_epoch,
             Arc::clone(&self.repaint),
             self.budget.max_gop_frames,
             self.budget.max_gop_bytes,
@@ -1826,7 +1851,7 @@ impl PlaybackEngine {
         let mut fc = self.frame_cache.lock();
         let mut img_cache = self.image_cache.lock();
         let mut layers = Vec::new();
-        let mut hash: u64 = self.playhead.0 as u64;
+        let mut hash: u64 = (self.playhead.0 as u64) ^ self.project_gen.rotate_left(17);
 
         let mut resolve_clip = |clip: &kadr_core::Clip, src_t: Time| -> Option<ResolvedClip> {
             let asset = proj.media.get(clip.source)?;
@@ -1865,11 +1890,26 @@ impl PlaybackEngine {
                     if let Some(rc) = resolve_clip(clip, source_time) {
                         hash = hash.wrapping_mul(1315423911) ^ (rc.frame.pts.0 as u64);
                         hash = hash.rotate_left(7) ^ (Arc::as_ptr(&rc.frame) as usize as u64);
+                        let frame_w = rc.frame.width;
+                        let frame_h = rc.frame.height;
+                        let frame_rot = rc.base_rotation_deg;
                         layers.push(ResolvedLayer::Single(rc));
-                        if let Some(asset) = proj.media.get(clip.source)
-                            && is_opaque_fullscreen_geometry(clip, asset, &proj.settings)
-                        {
-                            break;
+                        if let Some(asset) = proj.media.get(clip.source) {
+                            let occludes =
+                                if self.use_proxies && self.proxy_paths.contains_key(&asset.id) {
+                                    is_opaque_fullscreen_frame(
+                                        clip,
+                                        frame_w,
+                                        frame_h,
+                                        frame_rot,
+                                        &proj.settings,
+                                    )
+                                } else {
+                                    is_opaque_fullscreen_geometry(clip, asset, &proj.settings)
+                                };
+                            if occludes {
+                                break;
+                            }
                         }
                     }
                 }
@@ -1925,6 +1965,35 @@ impl PlaybackEngine {
             content_hash: hash,
         }
     }
+}
+
+fn is_opaque_fullscreen_frame(
+    clip: &kadr_core::Clip,
+    frame_w: u32,
+    frame_h: u32,
+    base_rotation_deg: i32,
+    settings: &kadr_core::SequenceSettings,
+) -> bool {
+    if clip.opacity < 1.0 - 1e-4 || clip.transform.rotation_deg.abs() > 1e-3 {
+        return false;
+    }
+    let sw = frame_w.max(1) as f32;
+    let sh = frame_h.max(1) as f32;
+    let cw = settings.width.max(1) as f32;
+    let ch = settings.height.max(1) as f32;
+    let base_rad = (base_rotation_deg as f32).to_radians();
+    let cos_b = base_rad.cos().abs();
+    let sin_b = base_rad.sin().abs();
+    let base_w = sw * cos_b + sh * sin_b;
+    let base_h = sw * sin_b + sh * cos_b;
+    let fit = (cw / base_w.max(1.0)).min(ch / base_h.max(1.0));
+    let half_w = (base_w * fit * clip.transform.scale_x.abs()) / cw;
+    let half_h = (base_h * fit * clip.transform.scale_y.abs()) / ch;
+    let left = clip.transform.x - half_w;
+    let right = clip.transform.x + half_w;
+    let bottom = clip.transform.y - half_h;
+    let top = clip.transform.y + half_h;
+    left <= -1.0 + 1e-3 && right >= 1.0 - 1e-3 && bottom <= -1.0 + 1e-3 && top >= 1.0 - 1e-3
 }
 
 impl Drop for PlaybackEngine {

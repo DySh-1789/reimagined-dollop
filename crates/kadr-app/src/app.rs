@@ -49,6 +49,7 @@ struct MarkerEditPrompt {
     marker_id: MarkerId,
     label: String,
     color: MarkerColor,
+    focus_input: bool,
 }
 
 pub struct KadrApp {
@@ -85,6 +86,7 @@ pub struct KadrApp {
 
     pool_tab: PoolTab,
     selected_clips: BTreeSet<ClipId>,
+    primary_selected: Option<ClipId>,
     selected_transition: Option<(TrackId, TransitionId)>,
     clipboard: Vec<(TrackKind, usize, Clip)>,
     timeline_state: TimelineViewState,
@@ -171,7 +173,11 @@ impl KadrApp {
                 Err(e) => {
                     tracing::error!("failed to load project {}: {e}", path.display());
                     init_status = Some((
-                        format!("Failed to open {}: {e}", path.display()),
+                        format!(
+                            "{} {}: {e}",
+                            lang.t("Failed to open", "Не удалось открыть"),
+                            path.display()
+                        ),
                         Instant::now(),
                     ));
                     opened_path = None;
@@ -233,6 +239,7 @@ impl KadrApp {
         }
 
         let mut initial_selected = BTreeSet::new();
+        let mut initial_primary = None;
         if opened_path.is_some()
             && let Some(cid) = project
                 .timeline
@@ -242,6 +249,7 @@ impl KadrApp {
                 .map(|c| c.id)
         {
             initial_selected.insert(cid);
+            initial_primary = Some(cid);
         }
 
         let recovery_prompt = if cli.screenshot_path.is_none() {
@@ -286,6 +294,7 @@ impl KadrApp {
             media_workers: MediaWorkerPool::new(),
             pool_tab: PoolTab::Media,
             selected_clips: initial_selected,
+            primary_selected: initial_primary,
             selected_transition: None,
             clipboard: Vec::new(),
             timeline_state: TimelineViewState::default(),
@@ -331,7 +340,9 @@ impl KadrApp {
     }
 
     fn primary_selected_clip(&self) -> Option<ClipId> {
-        self.selected_clips.iter().next().copied()
+        self.primary_selected
+            .filter(|id| self.selected_clips.contains(id))
+            .or_else(|| self.selected_clips.iter().next().copied())
     }
 
     fn set_status(&mut self, msg: impl Into<String>) {
@@ -423,6 +434,12 @@ impl KadrApp {
             .retain(|id| self.project.media.assets.contains_key(id));
         self.selected_clips
             .retain(|cid| self.project.timeline.find_clip(*cid).is_some());
+        if self
+            .primary_selected
+            .is_some_and(|cid| !self.selected_clips.contains(&cid))
+        {
+            self.primary_selected = self.selected_clips.iter().next().copied();
+        }
         self.mark_dirty();
         self.playback.sync_project(&self.project);
     }
@@ -440,7 +457,10 @@ impl KadrApp {
                 }
             }
             Err(e) => {
-                self.set_status(format!("{label} blocked: {e}"));
+                self.set_status(format!(
+                    "{label} {}: {e}",
+                    self.lang.t("blocked", "заблокировано")
+                ));
             }
         }
     }
@@ -554,6 +574,8 @@ impl KadrApp {
         let has_a = asset.audio.is_some();
         let link = (has_v && has_a).then(LinkId::new);
 
+        let mut next_selected: Option<ClipId> = None;
+
         match (&asset.video, v_track_id, &asset.audio, a_track_id) {
             (Some(v), Some(v_trk), Some(a), Some(pref_a_trk)) => {
                 let candidate_t = compute_start(v_trk, at_time);
@@ -594,8 +616,7 @@ impl KadrApp {
                 vc.link = link;
                 let mut ac = Clip::new(asset.id, a.stream_index, chosen_start, Time::ZERO, dur);
                 ac.link = link;
-                self.selected_clips.clear();
-                self.selected_clips.insert(vc.id);
+                next_selected = Some(vc.id);
                 placements.push((v_trk, vc));
                 placements.push((chosen_a_trk, ac));
             }
@@ -603,23 +624,30 @@ impl KadrApp {
                 let start_t = compute_start(v_trk, at_time);
                 let mut vc = Clip::new(asset.id, v.stream_index, start_t, Time::ZERO, dur);
                 vc.link = link;
-                self.selected_clips.clear();
-                self.selected_clips.insert(vc.id);
+                next_selected = Some(vc.id);
                 placements.push((v_trk, vc));
             }
             (_, _, Some(a), Some(a_trk)) => {
                 let start_t = compute_start(a_trk, at_time);
                 let mut ac = Clip::new(asset.id, a.stream_index, start_t, Time::ZERO, dur);
                 ac.link = link;
-                self.selected_clips.clear();
-                self.selected_clips.insert(ac.id);
+                next_selected = Some(ac.id);
                 placements.push((a_trk, ac));
             }
             _ => {}
         }
 
         if !placements.is_empty() {
+            let before_rev = self.history.revision();
             self.execute_command(Box::new(AddClips::new(placements)));
+            if self.history.revision() != before_rev {
+                self.selected_clips.clear();
+                if let Some(id) = next_selected {
+                    self.selected_clips.insert(id);
+                }
+                self.primary_selected = next_selected;
+                self.selected_transition = None;
+            }
         }
     }
 
@@ -655,14 +683,22 @@ impl KadrApp {
     }
 
     fn delete_selected(&mut self) {
-        if let Some((trk_id, tr_id)) = self.selected_transition.take() {
+        if let Some((trk_id, tr_id)) = self.selected_transition {
+            let before_rev = self.history.revision();
             self.execute_command(Box::new(RemoveTransition::new(trk_id, tr_id)));
+            if self.history.revision() != before_rev {
+                self.selected_transition = None;
+            }
             return;
         }
         if !self.selected_clips.is_empty() {
             let ids: Vec<ClipId> = self.selected_clips.iter().copied().collect();
-            self.selected_clips.clear();
+            let before_rev = self.history.revision();
             self.execute_command(Box::new(RemoveClips::new(ids, false)));
+            if self.history.revision() != before_rev {
+                self.selected_clips.clear();
+                self.primary_selected = None;
+            }
         }
     }
 
@@ -671,8 +707,12 @@ impl KadrApp {
             return;
         }
         let ids: Vec<ClipId> = self.selected_clips.iter().copied().collect();
-        self.selected_clips.clear();
+        let before_rev = self.history.revision();
         self.execute_command(Box::new(RippleDelete::new(ids, false)));
+        if self.history.revision() != before_rev {
+            self.selected_clips.clear();
+            self.primary_selected = None;
+        }
     }
 
     fn copy_selected_clips(&mut self) {
@@ -726,7 +766,9 @@ impl KadrApp {
 
         let mut link_remap: HashMap<LinkId, LinkId> = HashMap::new();
         let mut placements: Vec<(TrackId, Clip)> = Vec::new();
+        let mut placed_spans: Vec<(TrackId, Time, Time)> = Vec::new();
         let mut new_selection = BTreeSet::new();
+        let mut new_primary: Option<ClipId> = None;
 
         for (kind, pref_idx, orig) in &self.clipboard {
             let offset = orig.timeline_start - min_start;
@@ -747,6 +789,10 @@ impl KadrApp {
                         .clips
                         .iter()
                         .any(|c| !(start + dur <= c.timeline_start || start >= c.timeline_end()))
+                    && !placed_spans
+                        .iter()
+                        .filter(|(tid, _, _)| *tid == trk.id)
+                        .any(|(_, s, e)| !(start + dur <= *s || start >= *e))
             };
             let chosen_trk = tracks
                 .get(*pref_idx)
@@ -757,7 +803,11 @@ impl KadrApp {
                         .find(|t| is_free(t, new_clip.timeline_start, new_clip.duration))
                 });
             if let Some(trk) = chosen_trk {
+                if new_primary.is_none() {
+                    new_primary = Some(new_clip.id);
+                }
                 new_selection.insert(new_clip.id);
+                placed_spans.push((trk.id, new_clip.timeline_start, new_clip.timeline_end()));
                 placements.push((trk.id, new_clip));
             }
         }
@@ -773,6 +823,7 @@ impl KadrApp {
         self.execute_command(Box::new(AddClips::new(placements)));
         if self.history.revision() != before_rev {
             self.selected_clips = new_selection;
+            self.primary_selected = new_primary;
             self.selected_transition = None;
         }
     }
@@ -812,7 +863,10 @@ impl KadrApp {
                     ));
                     return true;
                 }
-                Err(e) => self.set_status(format!("Save error: {e}")),
+                Err(e) => self.set_status(format!(
+                    "{}: {e}",
+                    self.lang.t("Save error", "Ошибка сохранения")
+                )),
             }
         }
         false
@@ -829,7 +883,13 @@ impl KadrApp {
         self.project_path = path;
         self.history.clear();
         self.selected_clips.clear();
+        self.primary_selected = None;
         self.selected_transition = None;
+        self.clipboard.clear();
+        self.marker_edit = None;
+        self.gizmo_state.clear();
+        self.command_palette.open = false;
+        self.command_palette.query.clear();
         self.timeline_state = TimelineViewState::default();
         self.thumbnails.clear();
         self.scrub_strips.clear();
@@ -872,7 +932,10 @@ impl KadrApp {
                             autosave_path: auto,
                         });
                     }
-                    Err(e) => self.set_status(format!("Open failed: {e}")),
+                    Err(e) => self.set_status(format!(
+                        "{}: {e}",
+                        self.lang.t("Open failed", "Не удалось открыть")
+                    )),
                 }
             } else {
                 match load_project(&path) {
@@ -884,7 +947,10 @@ impl KadrApp {
                             path.display()
                         ));
                     }
-                    Err(e) => self.set_status(format!("Open failed: {e}")),
+                    Err(e) => self.set_status(format!(
+                        "{}: {e}",
+                        self.lang.t("Open failed", "Не удалось открыть")
+                    )),
                 }
             }
         }
@@ -910,10 +976,17 @@ impl KadrApp {
             return;
         };
         if let Some(new_path) = rfd::FileDialog::new()
-            .set_title(format!("Locate missing file: {existing_name}"))
+            .set_title(format!(
+                "{}: {existing_name}",
+                self.lang.t("Locate missing file", "Укажите пропавший файл")
+            ))
             .pick_file()
         {
-            self.set_status(format!("Probing relocated file for {existing_name}..."));
+            self.set_status(format!(
+                "{} {existing_name}...",
+                self.lang
+                    .t("Probing relocated file for", "Анализ файла для")
+            ));
             self.media_workers
                 .enqueue_relocate(ctx.clone(), media_id, new_path);
         }
@@ -924,7 +997,11 @@ impl KadrApp {
         let budget = preset.budget();
         self.playback.set_memory_budget(budget);
         self.set_compact_vram(budget.compact_vram);
-        self.set_status(format!("Memory preset: {}", preset.label()));
+        self.set_status(format!(
+            "{}: {}",
+            self.lang.t("Memory preset", "Пресет памяти"),
+            preset.label()
+        ));
     }
 
     fn set_compact_vram(&mut self, compact: bool) {
@@ -1156,104 +1233,110 @@ impl eframe::App for KadrApp {
                 }
                 Err(err) => {
                     self.autosave_dirty = true;
-                    self.set_status(format!("Autosave failed: {err}"));
+                    self.set_status(format!(
+                        "{}: {err}",
+                        self.lang.t("Autosave failed", "Ошибка автосохранения")
+                    ));
                 }
             }
         }
 
-        // Drain bounded async thumbnail / scrub-strip / waveform / proxy completions
-        const MAX_THUMBS_PER_FRAME: usize = 4;
-        let mut thumbs_uploaded = 0usize;
-        while thumbs_uploaded < MAX_THUMBS_PER_FRAME
-            && let Ok((id, thumb)) = self.media_workers.try_recv_thumb()
-        {
-            if self.project.media.assets.contains_key(&id) {
-                let img = ColorImage::from_rgba_unmultiplied(
-                    [thumb.width as usize, thumb.height as usize],
-                    &thumb.rgba8,
-                );
-                let tex = ctx.load_texture(format!("thumb_{}", id.0), img, TextureOptions::LINEAR);
-                self.thumbnails.insert(id, tex);
-                thumbs_uploaded += 1;
-            }
-        }
-        let mut strips_uploaded = 0usize;
-        while strips_uploaded < 2
-            && let Ok((id, strip)) = self.media_workers.try_recv_scrub()
-        {
-            if self.project.media.assets.contains_key(&id) {
-                let img = ColorImage::from_rgba_unmultiplied(
-                    [strip.total_width() as usize, strip.frame_height as usize],
-                    &strip.rgba8,
-                );
-                let tex = ctx.load_texture(format!("scrub_{}", id.0), img, TextureOptions::LINEAR);
-                self.scrub_strips.insert(id, (tex, strip.frame_count));
-                strips_uploaded += 1;
-            }
-        }
-        if thumbs_uploaded == MAX_THUMBS_PER_FRAME || strips_uploaded == 2 {
-            ctx.request_repaint();
-        }
-        while let Ok((id, peaks)) = self.media_workers.try_recv_wave() {
-            if self.project.media.assets.contains_key(&id) {
-                self.waveforms.entries.insert(id, peaks);
-            }
-        }
-        while let Ok(ev) = self.media_workers.try_recv_proxy() {
-            match ev {
-                ProxyWorkerEvent::Progress {
-                    media_id,
-                    resolution,
-                    progress,
-                } => {
-                    if self.project.media.assets.contains_key(&media_id) {
-                        self.proxy_statuses.insert(
-                            media_id,
-                            ProxyStatus::Generating {
-                                progress,
-                                resolution,
-                            },
-                        );
-                    }
-                }
-                ProxyWorkerEvent::Ready {
-                    media_id,
-                    resolution,
-                    path,
-                } => {
-                    if self.project.media.assets.contains_key(&media_id) {
-                        self.playback.set_proxy_path(media_id, Some(path.clone()));
-                        self.proxy_statuses
-                            .insert(media_id, ProxyStatus::Ready { path, resolution });
-                        let name = self
-                            .project
-                            .media
-                            .get(media_id)
-                            .map(|a| a.name.clone())
-                            .unwrap_or_default();
-                        self.set_status(format!(
-                            "{} ({}) — {name}",
-                            self.lang.t("Proxy ready", "Прокси готов"),
-                            resolution.label()
-                        ));
-                    }
-                }
-                ProxyWorkerEvent::Failed { media_id, error } => {
-                    if self.project.media.assets.contains_key(&media_id) {
-                        self.proxy_statuses
-                            .insert(media_id, ProxyStatus::Failed(error.clone()));
-                        self.set_status(format!(
-                            "{}: {error}",
-                            self.lang.t("Proxy failed", "Ошибка прокси")
-                        ));
-                    }
-                }
-            }
-        }
-
-        // Defer applying Import / Relocate completions while export or recovery modal is active so
-        // they cannot mutate the project or rebuild playback caches during export.
+        // Drain bounded async thumbnail / scrub-strip / waveform / proxy / import / relocate
+        // completions only while not locked by an active export or recovery modal so background
+        // results cannot upload GPU textures, mutate the project, or respawn proxy decoders
+        // during export.
         if !ui_locked {
+            const MAX_THUMBS_PER_FRAME: usize = 4;
+            let mut thumbs_uploaded = 0usize;
+            while thumbs_uploaded < MAX_THUMBS_PER_FRAME
+                && let Ok((id, thumb)) = self.media_workers.try_recv_thumb()
+            {
+                if self.project.media.assets.contains_key(&id) {
+                    let img = ColorImage::from_rgba_unmultiplied(
+                        [thumb.width as usize, thumb.height as usize],
+                        &thumb.rgba8,
+                    );
+                    let tex =
+                        ctx.load_texture(format!("thumb_{}", id.0), img, TextureOptions::LINEAR);
+                    self.thumbnails.insert(id, tex);
+                    thumbs_uploaded += 1;
+                }
+            }
+            let mut strips_uploaded = 0usize;
+            while strips_uploaded < 2
+                && let Ok((id, strip)) = self.media_workers.try_recv_scrub()
+            {
+                if self.project.media.assets.contains_key(&id) {
+                    let img = ColorImage::from_rgba_unmultiplied(
+                        [strip.total_width() as usize, strip.frame_height as usize],
+                        &strip.rgba8,
+                    );
+                    let tex =
+                        ctx.load_texture(format!("scrub_{}", id.0), img, TextureOptions::LINEAR);
+                    self.scrub_strips.insert(id, (tex, strip.frame_count));
+                    strips_uploaded += 1;
+                }
+            }
+            if thumbs_uploaded == MAX_THUMBS_PER_FRAME || strips_uploaded == 2 {
+                ctx.request_repaint();
+            }
+            while let Ok((id, peaks)) = self.media_workers.try_recv_wave() {
+                if self.project.media.assets.contains_key(&id) {
+                    self.waveforms.entries.insert(id, peaks);
+                }
+            }
+            while let Ok(ev) = self.media_workers.try_recv_proxy() {
+                match ev {
+                    ProxyWorkerEvent::Progress {
+                        media_id,
+                        resolution,
+                        progress,
+                    } => {
+                        if self.project.media.assets.contains_key(&media_id) {
+                            self.proxy_statuses.insert(
+                                media_id,
+                                ProxyStatus::Generating {
+                                    progress,
+                                    resolution,
+                                },
+                            );
+                        }
+                    }
+                    ProxyWorkerEvent::Ready {
+                        media_id,
+                        resolution,
+                        path,
+                    } => {
+                        if self.project.media.assets.contains_key(&media_id) {
+                            self.playback.set_proxy_path(media_id, Some(path.clone()));
+                            self.proxy_statuses
+                                .insert(media_id, ProxyStatus::Ready { path, resolution });
+                            let name = self
+                                .project
+                                .media
+                                .get(media_id)
+                                .map(|a| a.name.clone())
+                                .unwrap_or_default();
+                            self.set_status(format!(
+                                "{} ({}) — {name}",
+                                self.lang.t("Proxy ready", "Прокси готов"),
+                                resolution.label()
+                            ));
+                        }
+                    }
+                    ProxyWorkerEvent::Failed { media_id, error } => {
+                        if self.project.media.assets.contains_key(&media_id) {
+                            self.proxy_statuses
+                                .insert(media_id, ProxyStatus::Failed(error.clone()));
+                            self.set_status(format!(
+                                "{}: {error}",
+                                self.lang.t("Proxy failed", "Ошибка прокси")
+                            ));
+                        }
+                    }
+                }
+            }
+
             let mut imported_count = 0usize;
             let mut last_imported_name = None;
             while let Ok(res) = self.media_workers.try_recv_import() {
@@ -1272,12 +1355,19 @@ impl eframe::App for KadrApp {
                                 last_imported_name = Some(name);
                             }
                             Err(e) => {
-                                self.set_status(format!("Import blocked: {e}"));
+                                self.set_status(format!(
+                                    "{}: {e}",
+                                    self.lang.t("Import blocked", "Импорт заблокирован")
+                                ));
                             }
                         }
                     }
                     Err((path, err)) => {
-                        self.set_status(format!("Failed to import {}: {err}", path.display()));
+                        self.set_status(format!(
+                            "{} {}: {err}",
+                            self.lang.t("Failed to import", "Не удалось импортировать"),
+                            path.display()
+                        ));
                     }
                 }
             }
@@ -1315,7 +1405,12 @@ impl eframe::App for KadrApp {
                         }
                     }
                     Err((_media_id, path, err)) => {
-                        self.set_status(format!("Relocate failed for {}: {err}", path.display()));
+                        self.set_status(format!(
+                            "{} {}: {err}",
+                            self.lang
+                                .t("Relocate failed for", "Не удалось восстановить"),
+                            path.display()
+                        ));
                     }
                 }
             }
@@ -1335,9 +1430,10 @@ impl eframe::App for KadrApp {
             }
         }
 
-        // Keyboard shortcuts (blocked while export, recovery, close, or marker modal is active;
-        // Command Palette itself still accepts Ctrl+Shift+P to toggle closed).
+        // Keyboard shortcuts (blocked while export dialog, recovery, close, or marker modal is
+        // active; Command Palette itself still accepts Ctrl+Shift+P to toggle closed).
         if !ui_locked
+            && self.export_dialog.is_none()
             && !self.close_confirm_open
             && self.marker_edit.is_none()
             && let Some(act) = shortcuts::poll_shortcuts(&ctx)
@@ -1353,12 +1449,17 @@ impl eframe::App for KadrApp {
                 Duration::from_secs_f64(1.0 / self.project.settings.fps.as_f64().max(1.0));
             ctx.request_repaint_after(interval);
         } else if self.workspace.show_vu_meter() {
-            let meter_snap = self.playback.audio_meter().snapshot();
-            if meter_snap.peak_l > 0.002
-                || meter_snap.peak_r > 0.002
-                || meter_snap.hold_l > 0.005
-                || meter_snap.hold_r > 0.005
+            let meter = self.playback.audio_meter();
+            let meter_snap = meter.snapshot();
+            if meter_snap.peak_l > 0.0
+                || meter_snap.peak_r > 0.0
+                || meter_snap.rms_l > 0.0
+                || meter_snap.rms_r > 0.0
+                || meter_snap.hold_l > 0.0
+                || meter_snap.hold_r > 0.0
             {
+                let dt = ctx.input(|i| i.stable_dt).clamp(0.008, 0.1);
+                meter.decay_silence_dt(dt);
                 ctx.request_repaint_after(Duration::from_millis(33));
             }
         }
@@ -1715,6 +1816,8 @@ impl eframe::App for KadrApp {
                 });
         }
 
+        let primary_selected = self.primary_selected_clip();
+
         // Right Inspector (shown per workspace preset)
         if self.workspace.show_inspector() {
             egui::Panel::right("inspector_panel")
@@ -1731,6 +1834,7 @@ impl eframe::App for KadrApp {
                             ui,
                             &self.project,
                             &self.selected_clips,
+                            primary_selected,
                             self.selected_transition,
                             self.workspace,
                             self.lang,
@@ -1764,7 +1868,6 @@ impl eframe::App for KadrApp {
         // Center GPU Preview (with interactive Transform Gizmos & Safe Margins)
         let mut desired_preview_dims = self.preview_target_dims;
         let prev_preview_quality = self.preview_quality;
-        let primary_selected = self.primary_selected_clip();
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::central_panel(&ctx.global_style()).fill(Color32::from_rgb(14, 15, 19)),
@@ -1827,69 +1930,90 @@ impl eframe::App for KadrApp {
                 .rect_filled(pill_rect, egui::CornerRadius::same(2), pill_col);
         }
 
-        // Process panel actions
-        for action in actions {
-            match action {
-                AppAction::OpenImportDialog => self.open_import_dialog(&ctx),
-                AppAction::RelocateAsset(media_id) => self.relocate_asset(&ctx, media_id),
-                AppAction::GenerateProxy(media_id, res) => {
-                    self.generate_proxy_for(&ctx, media_id, res)
-                }
-                AppAction::DeleteProxy(media_id) => self.delete_proxy_for(media_id),
-                AppAction::AddAssetToTimeline {
-                    asset_id,
-                    target_track,
-                    at_time,
-                } => self.add_asset_to_timeline(asset_id, target_track, at_time),
-                AppAction::ExecuteCommand(cmd) => self.execute_command(cmd),
-                AppAction::SelectClip(cid) => {
-                    self.selected_clips.clear();
-                    if let Some(id) = cid {
-                        self.selected_clips.insert(id);
+        // Process panel actions (strictly blocked while ui_locked so export/recovery cannot race)
+        if !ui_locked {
+            for action in actions {
+                match action {
+                    AppAction::OpenImportDialog => self.open_import_dialog(&ctx),
+                    AppAction::RelocateAsset(media_id) => self.relocate_asset(&ctx, media_id),
+                    AppAction::GenerateProxy(media_id, res) => {
+                        self.generate_proxy_for(&ctx, media_id, res)
                     }
-                    self.selected_transition = None;
-                }
-                AppAction::SelectClips(ids) => {
-                    self.selected_clips = ids.into_iter().collect();
-                    self.selected_transition = None;
-                }
-                AppAction::ToggleSelectClip(cid) => {
-                    if !self.selected_clips.remove(&cid) {
+                    AppAction::DeleteProxy(media_id) => self.delete_proxy_for(media_id),
+                    AppAction::AddAssetToTimeline {
+                        asset_id,
+                        target_track,
+                        at_time,
+                    } => self.add_asset_to_timeline(asset_id, target_track, at_time),
+                    AppAction::ExecuteCommand(cmd) => self.execute_command(cmd),
+                    AppAction::SelectClip(cid) => {
+                        self.selected_clips.clear();
+                        if let Some(id) = cid {
+                            self.selected_clips.insert(id);
+                        }
+                        self.primary_selected = cid;
+                        self.selected_transition = None;
+                    }
+                    AppAction::SelectClips(ids) => {
+                        self.primary_selected = ids.first().copied();
+                        self.selected_clips = ids.into_iter().collect();
+                        self.selected_transition = None;
+                    }
+                    AppAction::ToggleSelectClip(cid) => {
+                        if self.selected_clips.remove(&cid) {
+                            if self.primary_selected == Some(cid) {
+                                self.primary_selected = self.selected_clips.iter().next().copied();
+                            }
+                        } else {
+                            self.selected_clips.insert(cid);
+                            self.primary_selected = Some(cid);
+                        }
+                        self.selected_transition = None;
+                    }
+                    AppAction::AddSelectClip(cid) => {
                         self.selected_clips.insert(cid);
+                        self.primary_selected = Some(cid);
+                        self.selected_transition = None;
                     }
-                    self.selected_transition = None;
-                }
-                AppAction::AddSelectClip(cid) => {
-                    self.selected_clips.insert(cid);
-                    self.selected_transition = None;
-                }
-                AppAction::SelectTransition(tid) => {
-                    self.selected_transition = tid;
-                    self.selected_clips.clear();
-                }
-                AppAction::SetEditTool(tool) => self.edit_tool = tool,
-                AppAction::SplitAtPlayhead => self.split_selected_or_under_playhead(),
-                AppAction::CopySelected => self.copy_selected_clips(),
-                AppAction::PasteAt(at) => self.paste_clips_at(at),
-                AppAction::DeleteSelected => self.delete_selected(),
-                AppAction::RippleDeleteSelected => self.ripple_delete_selected(),
-                AppAction::AddMarkerAt { time, clip_id } => self.add_marker_at(time, clip_id),
-                AppAction::EditMarkerPrompt(marker_id) => {
-                    if let Some(m) = self.project.timeline.find_marker(marker_id) {
-                        self.marker_edit = Some(MarkerEditPrompt {
-                            marker_id,
-                            label: m.label.clone(),
-                            color: m.color,
-                        });
+                    AppAction::SelectTransition(tid) => {
+                        self.selected_transition = tid;
+                        self.selected_clips.clear();
+                        self.primary_selected = None;
                     }
+                    AppAction::SetEditTool(tool) => self.edit_tool = tool,
+                    AppAction::SplitAtPlayhead => self.split_selected_or_under_playhead(),
+                    AppAction::CopySelected => self.copy_selected_clips(),
+                    AppAction::PasteAt(at) => self.paste_clips_at(at),
+                    AppAction::DeleteSelected => self.delete_selected(),
+                    AppAction::RippleDeleteSelected => self.ripple_delete_selected(),
+                    AppAction::AddMarkerAt { time, clip_id } => self.add_marker_at(time, clip_id),
+                    AppAction::EditMarkerPrompt(marker_id) => {
+                        if let Some(m) = self.project.timeline.find_marker(marker_id) {
+                            self.marker_edit = Some(MarkerEditPrompt {
+                                marker_id,
+                                label: m.label.clone(),
+                                color: m.color,
+                                focus_input: true,
+                            });
+                        }
+                    }
+                    AppAction::SetStatus(msg) => self.set_status(msg),
                 }
-                AppAction::SetStatus(msg) => self.set_status(msg),
             }
         }
 
-        // Export modal (flush playback caches while exporting so RAM does not double)
+        // Export modal (flush playback caches & stop background proxy/media workers while exporting)
         match export::show(&ctx, &self.project, &mut self.export_dialog, self.lang) {
-            ExportDialogEvent::Started => self.playback.release_caches_for_export(),
+            ExportDialogEvent::Started => {
+                self.playback.release_caches_for_export();
+                self.media_workers.cancel_for_export();
+                self.proxy_statuses
+                    .retain(|_, st| !matches!(st, ProxyStatus::Generating { .. }));
+                self.marker_edit = None;
+                self.command_palette.open = false;
+                self.timeline_state.clear_interaction();
+                self.gizmo_state.clear();
+            }
             ExportDialogEvent::Finished(enc_name) => {
                 self.playback.sync_project(&self.project);
                 if let Some(enc) = enc_name {
@@ -1907,8 +2031,8 @@ impl eframe::App for KadrApp {
             self.execute_palette_command(&ctx, cmd);
         }
 
-        // Marker edit modal (label & color)
-        if let Some(mut prompt) = self.marker_edit.take() {
+        // Marker edit modal (label & color; blocked while export/recovery lock is active)
+        if !ui_locked && let Some(mut prompt) = self.marker_edit.take() {
             let mut save_marker = false;
             let mut cancel_marker = false;
             let lang = self.lang;
@@ -1922,7 +2046,14 @@ impl eframe::App for KadrApp {
                     ui.horizontal(|ui| {
                         ui.label(lang.t("Label:", "Подпись:"));
                         let resp = ui.text_edit_singleline(&mut prompt.label);
-                        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        if prompt.focus_input {
+                            resp.request_focus();
+                            prompt.focus_input = false;
+                        }
+                        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            cancel_marker = true;
+                        } else if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                        {
                             save_marker = true;
                         }
                     });
@@ -2084,7 +2215,13 @@ impl eframe::App for KadrApp {
                             "Автосохранение восстановлено — сохраните проект",
                         ));
                     }
-                    Err(e) => self.set_status(format!("Autosave load failed: {e}")),
+                    Err(e) => self.set_status(format!(
+                        "{}: {e}",
+                        self.lang.t(
+                            "Autosave load failed",
+                            "Не удалось загрузить автосохранение"
+                        )
+                    )),
                 },
                 Some(false) => {
                     remove_autosave(prompt.main_path.as_deref());

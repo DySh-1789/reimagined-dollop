@@ -1,8 +1,9 @@
-use crate::audio_decoder::decode_audio_mono_native_streaming;
+use crate::audio_decoder::decode_audio_mono_native_streaming_cancellable;
 use crate::probe::MediaError;
 use crate::pts_index::{atomic_write_bytes, cache_file_for};
 use kadr_audio::WaveformPeaks;
 use kadr_core::MediaAsset;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const DEFAULT_SAMPLES_PER_PEAK: u32 = 480; // 10 ms at 48 kHz
 
@@ -52,6 +53,18 @@ pub fn load_or_generate_waveform(
     asset: &MediaAsset,
     target_sample_rate: u32,
 ) -> Result<WaveformPeaks, MediaError> {
+    let never = AtomicBool::new(false);
+    load_or_generate_waveform_cancellable(asset, target_sample_rate, &never)
+}
+
+pub fn load_or_generate_waveform_cancellable(
+    asset: &MediaAsset,
+    target_sample_rate: u32,
+    cancel: &AtomicBool,
+) -> Result<WaveformPeaks, MediaError> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(MediaError::Cancelled);
+    }
     let Some(audio) = &asset.audio else {
         return Err(MediaError::NoAudioStream);
     };
@@ -72,9 +85,10 @@ pub fn load_or_generate_waveform(
     let mut min_v = 0.0_f32;
     let mut max_v = 0.0_f32;
 
-    decode_audio_mono_native_streaming(
+    decode_audio_mono_native_streaming_cancellable(
         &asset.path,
         audio.stream_index.0,
+        cancel,
         |native_rate, mono_chunk| {
             let spp_native = ((target_spp as f64 * native_rate as f64
                 / target_sample_rate.max(1) as f64)

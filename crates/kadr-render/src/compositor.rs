@@ -419,6 +419,9 @@ impl Compositor {
             create_present_bg(device, &self.present_bgl, &self.canvas.view, &self.sampler);
         if effective == CompositorPrecision::Compact8Unorm {
             self.preview = None;
+        } else if self.preview.is_none() {
+            let (w, h) = (self.canvas.width, self.canvas.height);
+            self.ensure_preview_target(w, h);
         }
         self.tr_a = None;
         self.tr_a_bg = None;
@@ -440,22 +443,16 @@ impl Compositor {
         if let Some(v) = &self.canvas_unorm_view {
             return v;
         }
-        &self
-            .preview
-            .as_ref()
-            .expect("call render_to_preview before preview_view")
-            .view
+        self.preview.as_ref().map_or(&self.canvas.view, |p| &p.view)
     }
 
     pub fn preview_texture(&self) -> &wgpu::Texture {
         if self.precision == CompositorPrecision::Compact8Unorm {
             return &self.canvas.texture;
         }
-        &self
-            .preview
+        self.preview
             .as_ref()
-            .expect("call render_to_preview before preview_texture")
-            .texture
+            .map_or(&self.canvas.texture, |p| &p.texture)
     }
 
     pub fn linear_view(&self) -> &wgpu::TextureView {
@@ -533,12 +530,13 @@ impl Compositor {
                 true
             }
         };
-        if resized || self.tr_a_bg.is_none() {
-            let tr_view = &self.tr_a.as_ref().unwrap().view;
+        if (resized || self.tr_a_bg.is_none())
+            && let Some(tr_a) = &self.tr_a
+        {
             self.tr_a_bg = Some(create_present_bg(
                 device,
                 &self.present_bgl,
-                tr_view,
+                &tr_a.view,
                 &self.sampler,
             ));
         }
@@ -652,35 +650,36 @@ impl Compositor {
                     let right_bg = self.prepare_clip_bind_group(w, h, right, t);
 
                     // Single RenderPass on tr_a: left*(1-t) + additive right*t = mix(left, right, t)
-                    {
-                        let tr_view = &self.tr_a.as_ref().unwrap().view;
-                        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                            label: Some("transition_scratch_pass"),
-                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                                view: tr_view,
-                                depth_slice: None,
-                                resolve_target: None,
-                                ops: wgpu::Operations {
-                                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                                    store: wgpu::StoreOp::Store,
-                                },
-                            })],
-                            depth_stencil_attachment: None,
-                            occlusion_query_set: None,
-                            timestamp_writes: None,
-                            multiview_mask: None,
-                        });
-                        pass.set_pipeline(&self.comp_pipe);
-                        pass.set_bind_group(0, &left_bg, &[]);
-                        pass.draw(0..6, 0..1);
+                    if let (Some(tr_a), Some(tr_a_bg)) = (&self.tr_a, &self.tr_a_bg) {
+                        {
+                            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                                label: Some("transition_scratch_pass"),
+                                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                    view: &tr_a.view,
+                                    depth_slice: None,
+                                    resolve_target: None,
+                                    ops: wgpu::Operations {
+                                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                        store: wgpu::StoreOp::Store,
+                                    },
+                                })],
+                                depth_stencil_attachment: None,
+                                occlusion_query_set: None,
+                                timestamp_writes: None,
+                                multiview_mask: None,
+                            });
+                            pass.set_pipeline(&self.comp_pipe);
+                            pass.set_bind_group(0, &left_bg, &[]);
+                            pass.draw(0..6, 0..1);
 
-                        pass.set_pipeline(&self.comp_add_pipe);
-                        pass.set_bind_group(0, &right_bg, &[]);
-                        pass.draw(0..6, 0..1);
+                            pass.set_pipeline(&self.comp_add_pipe);
+                            pass.set_bind_group(0, &right_bg, &[]);
+                            pass.draw(0..6, 0..1);
+                        }
+
+                        pending_draws.push(CanvasDraw::BlitTrA(tr_a_bg.clone()));
+                        tr_a_in_pending = true;
                     }
-
-                    pending_draws.push(CanvasDraw::BlitTrA(self.tr_a_bg.as_ref().unwrap().clone()));
-                    tr_a_in_pending = true;
                 }
             }
         }
@@ -769,9 +768,7 @@ impl Compositor {
             self.ctx.queue.submit([enc.finish()]);
             return (
                 &self.canvas.texture,
-                self.canvas_unorm_view
-                    .as_ref()
-                    .expect("Compact8Unorm canvas_unorm_view initialized"),
+                self.canvas_unorm_view.as_ref().unwrap_or(&self.canvas.view),
             );
         }
 
@@ -783,12 +780,11 @@ impl Compositor {
                 label: Some("kadr_preview_enc"),
             });
         self.encode_linear(&mut enc, w, h, layers);
-        {
-            let preview_view = &self.preview.as_ref().unwrap().view;
+        if let Some(preview) = &self.preview {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("present_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: preview_view,
+                    view: &preview.view,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
@@ -806,8 +802,10 @@ impl Compositor {
             pass.draw(0..3, 0..1);
         }
         self.ctx.queue.submit([enc.finish()]);
-        let preview = self.preview.as_ref().unwrap();
-        (&preview.texture, &preview.view)
+        match &self.preview {
+            Some(preview) => (&preview.texture, &preview.view),
+            None => (&self.canvas.texture, &self.canvas.view),
+        }
     }
 
     fn prepare_clip_bind_group(

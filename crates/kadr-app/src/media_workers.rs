@@ -2,8 +2,9 @@ use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded};
 use kadr_audio::WaveformPeaks;
 use kadr_core::{MediaAsset, MediaId};
 use kadr_media::{
-    ProxyResolution, ScrubStrip, Thumbnail, generate_proxy, load_or_generate_scrub_strip,
-    load_or_generate_thumbnail, load_or_generate_waveform, probe,
+    ProxyResolution, ScrubStrip, Thumbnail, generate_proxy,
+    load_or_generate_scrub_strip_cancellable, load_or_generate_thumbnail,
+    load_or_generate_waveform_cancellable, probe,
 };
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -60,12 +61,14 @@ pub enum ProxyWorkerEvent {
 struct QueueState {
     imports: VecDeque<MediaTask>,
     analyses: VecDeque<MediaTask>,
+    active_cancels: Vec<Arc<AtomicBool>>,
     quit: bool,
 }
 
 #[derive(Default)]
 struct ProxyQueueState {
     jobs: VecDeque<ProxyTask>,
+    active_cancel: Option<Arc<AtomicBool>>,
     quit: bool,
 }
 
@@ -77,8 +80,8 @@ pub type RelocateResult = Result<(MediaId, MediaAsset), (MediaId, PathBuf, Strin
 pub struct MediaWorkerPool {
     state: Arc<(Mutex<QueueState>, Condvar)>,
     proxy_state: Arc<(Mutex<ProxyQueueState>, Condvar)>,
-    proxy_cancel: Arc<AtomicBool>,
     generation: Arc<AtomicU64>,
+    proxy_generation: Arc<AtomicU64>,
     handles: Vec<JoinHandle<()>>,
     thumb_rx: Option<Receiver<(u64, MediaId, Thumbnail)>>,
     scrub_rx: Option<Receiver<(u64, MediaId, ScrubStrip)>>,
@@ -98,8 +101,8 @@ impl MediaWorkerPool {
         let (proxy_tx, proxy_rx) = bounded(256);
         let state = Arc::new((Mutex::new(QueueState::default()), Condvar::new()));
         let proxy_state = Arc::new((Mutex::new(ProxyQueueState::default()), Condvar::new()));
-        let proxy_cancel = Arc::new(AtomicBool::new(false));
         let generation = Arc::new(AtomicU64::new(1));
+        let proxy_generation = Arc::new(AtomicU64::new(1));
 
         let mut handles = Vec::with_capacity(3);
         for idx in 0..2 {
@@ -121,11 +124,10 @@ impl MediaWorkerPool {
         // Dedicated single-thread proxy transcoder so 4K proxy generation never blocks imports/thumbs
         {
             let pst = Arc::clone(&proxy_state);
-            let gen_arc = Arc::clone(&generation);
-            let cancel_arc = Arc::clone(&proxy_cancel);
+            let pgen_arc = Arc::clone(&proxy_generation);
             if let Ok(h) = thread::Builder::new()
                 .name("kadr-proxy-bg".into())
-                .spawn(move || Self::proxy_worker_loop(pst, gen_arc, cancel_arc, proxy_tx))
+                .spawn(move || Self::proxy_worker_loop(pst, pgen_arc, proxy_tx))
             {
                 handles.push(h);
             }
@@ -134,8 +136,8 @@ impl MediaWorkerPool {
         Self {
             state,
             proxy_state,
-            proxy_cancel,
             generation,
+            proxy_generation,
             handles,
             thumb_rx: Some(thumb_rx),
             scrub_rx: Some(scrub_rx),
@@ -206,7 +208,7 @@ impl MediaWorkerPool {
 
     pub fn try_recv_proxy(&self) -> Result<ProxyWorkerEvent, TryRecvError> {
         let rx = self.proxy_rx.as_ref().ok_or(TryRecvError::Disconnected)?;
-        let cur = self.generation.load(Ordering::Acquire);
+        let cur = self.proxy_generation.load(Ordering::Acquire);
         loop {
             let (g, ev) = rx.try_recv()?;
             if g == cur {
@@ -227,35 +229,44 @@ impl MediaWorkerPool {
     ) {
         let (lock, cv) = &*state;
         loop {
-            let task = {
+            let (task, task_cancel) = {
                 let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                 loop {
                     if guard.quit {
                         return;
                     }
-                    if let Some(t) = guard.imports.pop_front() {
-                        break t;
-                    }
-                    if let Some(t) = guard.analyses.pop_front() {
-                        break t;
+                    let popped = guard
+                        .imports
+                        .pop_front()
+                        .or_else(|| guard.analyses.pop_front());
+                    if let Some(t) = popped {
+                        let c = Arc::new(AtomicBool::new(false));
+                        guard.active_cancels.push(Arc::clone(&c));
+                        break (t, c);
                     }
                     guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
                 }
             };
 
-            match task {
+            let keep_running = match task {
                 MediaTask::Import { path, gen_id, ctx } => {
-                    if generation.load(Ordering::Acquire) != gen_id {
-                        continue;
+                    if generation.load(Ordering::Acquire) != gen_id
+                        || task_cancel.load(Ordering::Acquire)
+                    {
+                        true
+                    } else {
+                        let res = probe(&path).map_err(|e| (path, e.to_string()));
+                        if generation.load(Ordering::Acquire) != gen_id
+                            || task_cancel.load(Ordering::Acquire)
+                        {
+                            true
+                        } else if import_tx.send((gen_id, res)).is_err() {
+                            false
+                        } else {
+                            ctx.request_repaint();
+                            true
+                        }
                     }
-                    let res = probe(&path).map_err(|e| (path, e.to_string()));
-                    if generation.load(Ordering::Acquire) != gen_id {
-                        continue;
-                    }
-                    if import_tx.send((gen_id, res)).is_err() {
-                        return;
-                    }
-                    ctx.request_repaint();
                 }
                 MediaTask::Relocate {
                     media_id,
@@ -263,23 +274,29 @@ impl MediaWorkerPool {
                     gen_id,
                     ctx,
                 } => {
-                    if generation.load(Ordering::Acquire) != gen_id {
-                        continue;
-                    }
-                    let res = match probe(&path) {
-                        Ok(mut probed) => {
-                            probed.id = media_id;
-                            Ok((media_id, probed))
+                    if generation.load(Ordering::Acquire) != gen_id
+                        || task_cancel.load(Ordering::Acquire)
+                    {
+                        true
+                    } else {
+                        let res = match probe(&path) {
+                            Ok(mut probed) => {
+                                probed.id = media_id;
+                                Ok((media_id, probed))
+                            }
+                            Err(e) => Err((media_id, path, e.to_string())),
+                        };
+                        if generation.load(Ordering::Acquire) != gen_id
+                            || task_cancel.load(Ordering::Acquire)
+                        {
+                            true
+                        } else if relocate_tx.send((gen_id, res)).is_err() {
+                            false
+                        } else {
+                            ctx.request_repaint();
+                            true
                         }
-                        Err(e) => Err((media_id, path, e.to_string())),
-                    };
-                    if generation.load(Ordering::Acquire) != gen_id {
-                        continue;
                     }
-                    if relocate_tx.send((gen_id, res)).is_err() {
-                        return;
-                    }
-                    ctx.request_repaint();
                 }
                 MediaTask::Analyze {
                     asset,
@@ -287,79 +304,109 @@ impl MediaWorkerPool {
                     gen_id,
                     ctx,
                 } => {
-                    if generation.load(Ordering::Acquire) != gen_id || !asset.path.exists() {
-                        continue;
-                    }
-                    if let Ok(thumb) = load_or_generate_thumbnail(&asset) {
-                        if generation.load(Ordering::Acquire) != gen_id {
-                            continue;
-                        }
-                        if thumb_tx.send((gen_id, asset.id, thumb)).is_err() {
-                            return;
-                        }
-                        ctx.request_repaint();
-                    }
-                    if asset.audio.is_some()
-                        && generation.load(Ordering::Acquire) == gen_id
-                        && let Ok(peaks) = load_or_generate_waveform(&asset, sample_rate)
-                        && generation.load(Ordering::Acquire) == gen_id
+                    let mut ok = true;
+                    if generation.load(Ordering::Acquire) == gen_id
+                        && !task_cancel.load(Ordering::Acquire)
+                        && asset.path.exists()
                     {
-                        if wave_tx.send((gen_id, asset.id, peaks)).is_err() {
-                            return;
+                        if let Ok(thumb) = load_or_generate_thumbnail(&asset)
+                            && generation.load(Ordering::Acquire) == gen_id
+                            && !task_cancel.load(Ordering::Acquire)
+                        {
+                            if thumb_tx.send((gen_id, asset.id, thumb)).is_err() {
+                                ok = false;
+                            } else {
+                                ctx.request_repaint();
+                            }
                         }
-                        ctx.request_repaint();
-                    }
-                    if asset.video.is_some()
-                        && !asset.is_image
-                        && generation.load(Ordering::Acquire) == gen_id
-                        && let Ok(strip) = load_or_generate_scrub_strip(&asset)
-                        && generation.load(Ordering::Acquire) == gen_id
-                    {
-                        if scrub_tx.send((gen_id, asset.id, strip)).is_err() {
-                            return;
+                        if ok
+                            && asset.audio.is_some()
+                            && generation.load(Ordering::Acquire) == gen_id
+                            && !task_cancel.load(Ordering::Acquire)
+                            && let Ok(peaks) = load_or_generate_waveform_cancellable(
+                                &asset,
+                                sample_rate,
+                                &task_cancel,
+                            )
+                            && generation.load(Ordering::Acquire) == gen_id
+                            && !task_cancel.load(Ordering::Acquire)
+                        {
+                            if wave_tx.send((gen_id, asset.id, peaks)).is_err() {
+                                ok = false;
+                            } else {
+                                ctx.request_repaint();
+                            }
                         }
-                        ctx.request_repaint();
+                        if ok
+                            && asset.video.is_some()
+                            && !asset.is_image
+                            && generation.load(Ordering::Acquire) == gen_id
+                            && !task_cancel.load(Ordering::Acquire)
+                            && let Ok(strip) =
+                                load_or_generate_scrub_strip_cancellable(&asset, &task_cancel)
+                            && generation.load(Ordering::Acquire) == gen_id
+                            && !task_cancel.load(Ordering::Acquire)
+                        {
+                            if scrub_tx.send((gen_id, asset.id, strip)).is_err() {
+                                ok = false;
+                            } else {
+                                ctx.request_repaint();
+                            }
+                        }
                     }
+                    ok
                 }
+            };
+
+            {
+                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                guard
+                    .active_cancels
+                    .retain(|c| !Arc::ptr_eq(c, &task_cancel));
+            }
+            if !keep_running {
+                return;
             }
         }
     }
 
     fn proxy_worker_loop(
         state: Arc<(Mutex<ProxyQueueState>, Condvar)>,
-        generation: Arc<AtomicU64>,
-        cancel_flag: Arc<AtomicBool>,
+        proxy_generation: Arc<AtomicU64>,
         proxy_tx: Sender<(u64, ProxyWorkerEvent)>,
     ) {
         let (lock, cv) = &*state;
         loop {
-            let task = {
+            // Allocate & register a fresh per-task cancel token under the queue lock so a
+            // concurrent cancel_proxies()/cancel_pending_tasks() can never race with resetting it.
+            let (task, task_cancel) = {
                 let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                 loop {
                     if guard.quit {
                         return;
                     }
                     if let Some(t) = guard.jobs.pop_front() {
-                        break t;
+                        if proxy_generation.load(Ordering::Acquire) != t.gen_id {
+                            continue;
+                        }
+                        let c = Arc::new(AtomicBool::new(false));
+                        guard.active_cancel = Some(Arc::clone(&c));
+                        break (t, c);
                     }
                     guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
                 }
             };
 
-            if generation.load(Ordering::Acquire) != task.gen_id {
-                continue;
-            }
-            cancel_flag.store(false, Ordering::Release);
             let media_id = task.asset.id;
             let res = task.resolution;
             let ctx = task.ctx.clone();
             let tx_prog = proxy_tx.clone();
             let gen_id = task.gen_id;
-            let gen_check = Arc::clone(&generation);
-            let cancel_check = Arc::clone(&cancel_flag);
+            let gen_check = Arc::clone(&proxy_generation);
+            let cancel_check = Arc::clone(&task_cancel);
             let mut last_sent = -1.0_f32;
 
-            let result = generate_proxy(&task.asset, res, &cancel_flag, |p| {
+            let result = generate_proxy(&task.asset, res, &task_cancel, |p| {
                 if gen_check.load(Ordering::Acquire) != gen_id {
                     cancel_check.store(true, Ordering::Release);
                     return;
@@ -378,7 +425,20 @@ impl MediaWorkerPool {
                 }
             });
 
-            if generation.load(Ordering::Acquire) != gen_id {
+            {
+                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if guard
+                    .active_cancel
+                    .as_ref()
+                    .is_some_and(|c| Arc::ptr_eq(c, &task_cancel))
+                {
+                    guard.active_cancel = None;
+                }
+            }
+
+            if proxy_generation.load(Ordering::Acquire) != gen_id
+                || task_cancel.load(Ordering::Acquire)
+            {
                 continue;
             }
             let event = match result {
@@ -442,7 +502,7 @@ impl MediaWorkerPool {
         asset: MediaAsset,
         resolution: ProxyResolution,
     ) {
-        let gen_id = self.generation.load(Ordering::Acquire);
+        let gen_id = self.proxy_generation.load(Ordering::Acquire);
         let (lock, cv) = &*self.proxy_state;
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         guard
@@ -457,19 +517,56 @@ impl MediaWorkerPool {
         cv.notify_one();
     }
 
+    /// Cancels any active/queued proxy transcodes (used when starting an export so proxy
+    /// transcoding does not compete for CPU/RAM with the export encoder).
+    pub fn cancel_proxies(&self) {
+        self.proxy_generation.fetch_add(1, Ordering::AcqRel);
+        {
+            let (lock, _) = &*self.proxy_state;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            guard.jobs.clear();
+            if let Some(c) = &guard.active_cancel {
+                c.store(true, Ordering::Release);
+            }
+        }
+        if let Some(rx) = &self.proxy_rx {
+            while rx.try_recv().is_ok() {}
+        }
+    }
+
+    /// Cancels all queued & in-flight background analysis and proxy jobs during export.
+    pub fn cancel_for_export(&self) {
+        self.cancel_proxies();
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        {
+            let (lock, _) = &*self.state;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            guard.analyses.clear();
+            for c in &guard.active_cancels {
+                c.store(true, Ordering::Release);
+            }
+        }
+    }
+
     pub fn cancel_pending_tasks(&self) {
         self.generation.fetch_add(1, Ordering::AcqRel);
-        self.proxy_cancel.store(true, Ordering::Release);
+        self.proxy_generation.fetch_add(1, Ordering::AcqRel);
         {
             let (lock, _) = &*self.state;
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             guard.imports.clear();
             guard.analyses.clear();
+            for c in &guard.active_cancels {
+                c.store(true, Ordering::Release);
+            }
         }
         {
             let (lock, _) = &*self.proxy_state;
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             guard.jobs.clear();
+            if let Some(c) = &guard.active_cancel {
+                c.store(true, Ordering::Release);
+            }
         }
         if let Some(rx) = &self.thumb_rx {
             while rx.try_recv().is_ok() {}
@@ -495,13 +592,16 @@ impl MediaWorkerPool {
 impl Drop for MediaWorkerPool {
     fn drop(&mut self) {
         self.generation.fetch_add(1, Ordering::AcqRel);
-        self.proxy_cancel.store(true, Ordering::Release);
+        self.proxy_generation.fetch_add(1, Ordering::AcqRel);
         {
             let (lock, cv) = &*self.state;
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             guard.quit = true;
             guard.imports.clear();
             guard.analyses.clear();
+            for c in &guard.active_cancels {
+                c.store(true, Ordering::Release);
+            }
             cv.notify_all();
         }
         {
@@ -509,6 +609,9 @@ impl Drop for MediaWorkerPool {
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             guard.quit = true;
             guard.jobs.clear();
+            if let Some(c) = &guard.active_cancel {
+                c.store(true, Ordering::Release);
+            }
             cv.notify_all();
         }
         // Drop receivers BEFORE joining workers so any thread blocked on a full bounded

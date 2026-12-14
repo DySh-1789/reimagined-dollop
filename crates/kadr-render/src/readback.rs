@@ -224,10 +224,9 @@ impl YuvReadback {
         if width == 0 || height == 0 {
             return Err(RenderError::InvalidDimensions(width, height));
         }
-        assert!(
-            self.pending.len() < self.staging.slots.len(),
-            "YUV readback staging pool is full; collect_oldest before enqueue_convert"
-        );
+        if self.pending.len() >= self.staging.slots.len() {
+            return Err(RenderError::StagingPoolExhausted);
+        }
         let uv_w = width.div_ceil(2);
         let uv_h = height.div_ceil(2);
         let y_stride = align_bytes_per_row(width);
@@ -352,7 +351,10 @@ impl YuvReadback {
             return Ok(None);
         };
         let slot = &self.staging.slots[req.slot_idx];
-        await_map_rx(ctx, &req.rx)?;
+        if let Err(e) = await_map_rx(ctx, &req.rx) {
+            slot.buf.unmap();
+            return Err(e);
+        }
 
         let copy_res = (|| -> Result<(), RenderError> {
             let slice = slot.buf.slice(0..req.total_size);
@@ -393,9 +395,8 @@ impl YuvReadback {
     pub fn discard_pending(&mut self, ctx: &GpuContext) {
         while let Some(req) = self.pending.pop_front() {
             let slot = &self.staging.slots[req.slot_idx];
-            if await_map_rx(ctx, &req.rx).is_ok() {
-                slot.buf.unmap();
-            }
+            let _ = await_map_rx(ctx, &req.rx);
+            slot.buf.unmap();
         }
     }
 
@@ -606,20 +607,21 @@ impl RgbaReadback {
         let padded_bpr = align_bytes_per_row(row_bytes);
         let total_size = (padded_bpr as u64) * (height as u64);
 
-        let needs_alloc = match &self.staging {
-            Some((_, sz)) => *sz < total_size,
-            None => true,
-        };
-        if needs_alloc {
+        let needs_alloc = self.staging.as_ref().is_none_or(|(_, sz)| *sz < total_size);
+        let staging = if needs_alloc {
             let buf = ctx.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("rgba8_readback_staging"),
                 size: total_size,
                 usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
-            self.staging = Some((buf, total_size));
-        }
-        let staging = &self.staging.as_ref().unwrap().0;
+            &self.staging.insert((buf, total_size)).0
+        } else {
+            &self
+                .staging
+                .get_or_insert_with(|| unreachable!("checked above"))
+                .0
+        };
 
         let mut enc = ctx
             .device

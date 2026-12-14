@@ -2,10 +2,13 @@ use crate::encoder::available_h264_encoders;
 use crate::probe::MediaError;
 use crate::pts_index::{cache_file_for, discard_other_streams};
 use crate::ts::ff_ts_to_time;
-use ffmpeg_next::{Dictionary, Packet, codec, color, encoder, format, frame, software};
+use ffmpeg_next::{Dictionary, Packet, codec, color, encoder, ffi, format, frame, software};
 use kadr_core::MediaAsset;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
+
+static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Target proxy video resolution preset (bounds long/short edge while preserving aspect ratio).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -106,11 +109,65 @@ pub fn delete_proxies_for(source_path: &Path) {
     }
 }
 
+/// Sweeps stale orphaned `*.tmp.mp4` files left behind by crashed proxy jobs (older than 1 hour).
+fn sweep_stale_tmp_files(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let stale_age = Duration::from_secs(3600);
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.ends_with(".tmp.mp4") {
+            continue;
+        }
+        if let Ok(meta) = entry.metadata()
+            && let Ok(modified) = meta.modified()
+            && let Ok(age) = modified.elapsed()
+            && age >= stale_age
+        {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Replaces `dest` with `tmp_path` without permanently deleting a valid `dest` if rename fails
+/// on Windows (preserves the original `std::io::Error`).
+fn replace_file_safely(tmp_path: &Path, dest: &Path) -> Result<(), std::io::Error> {
+    match std::fs::rename(tmp_path, dest) {
+        Ok(()) => Ok(()),
+        Err(first_err) => {
+            if !dest.exists() {
+                return Err(first_err);
+            }
+            let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let mut bak_os = dest.as_os_str().to_os_string();
+            bak_os.push(format!(".{}.{}.bak", std::process::id(), seq));
+            let bak_path = PathBuf::from(bak_os);
+
+            std::fs::rename(dest, &bak_path)?;
+            match std::fs::rename(tmp_path, dest) {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(&bak_path);
+                    Ok(())
+                }
+                Err(rename_err) => {
+                    // Restore the previous valid proxy file if moving the new one failed.
+                    let _ = std::fs::rename(&bak_path, dest);
+                    Err(rename_err)
+                }
+            }
+        }
+    }
+}
+
 /// Generates a lightweight, fast-scrubbing short-GOP editing proxy MP4 (video-only; audio is
 /// always decoded from the original asset and final export always uses the original file).
 ///
-/// Writes to a temporary sibling file and atomically renames on completion so cancellation or
-/// crashes never leave a corrupted proxy in the disk cache.
+/// Writes to a uniquely named sibling temporary file and atomically replaces on completion so
+/// cancellation or crashes never leave a corrupted proxy in the disk cache.
 pub fn generate_proxy<F>(
     asset: &MediaAsset,
     res: ProxyResolution,
@@ -140,10 +197,12 @@ where
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent)?;
+        sweep_stale_tmp_files(parent);
     }
 
+    let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let mut tmp_os = dest.as_os_str().to_os_string();
-    tmp_os.push(format!(".{}.tmp.mp4", std::process::id()));
+    tmp_os.push(format!(".{}.{}.tmp.mp4", std::process::id(), seq));
     let tmp_path = PathBuf::from(tmp_os);
     let _ = std::fs::remove_file(&tmp_path);
 
@@ -166,14 +225,9 @@ where
                 let _ = std::fs::remove_file(&tmp_path);
                 return Err(MediaError::Cancelled);
             }
-            if let Err(e) = std::fs::rename(&tmp_path, &dest) {
-                // On Windows rename over existing file can fail; remove dest and retry once.
-                let _ = std::fs::remove_file(&dest);
-                if let Err(e2) = std::fs::rename(&tmp_path, &dest) {
-                    let _ = std::fs::remove_file(&tmp_path);
-                    return Err(MediaError::Io(e2.kind().into()));
-                }
-                let _ = e;
+            if let Err(e) = replace_file_safely(&tmp_path, &dest) {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(MediaError::Io(e));
             }
             on_progress(1.0);
             Ok(dest)
@@ -181,6 +235,74 @@ where
         Err(e) => {
             let _ = std::fs::remove_file(&tmp_path);
             Err(e)
+        }
+    }
+}
+
+fn configure_scaler_colorspace(
+    scaler: &mut software::scaling::Context,
+    src_cs: color::Space,
+    src_range: color::Range,
+    src_pix_fmt: format::Pixel,
+) {
+    let cs_id = match src_cs {
+        color::Space::BT470BG | color::Space::SMPTE170M | color::Space::FCC => ffi::SWS_CS_ITU601,
+        _ => ffi::SWS_CS_ITU709,
+    };
+    let src_full: std::ffi::c_int = i32::from(
+        src_range == color::Range::JPEG
+            || matches!(
+                src_pix_fmt,
+                format::Pixel::YUVJ420P | format::Pixel::YUVJ422P | format::Pixel::YUVJ444P
+            ),
+    );
+    let dst_full: std::ffi::c_int = 0; // MPEG limited range matching encoder settings
+    unsafe {
+        let inv_table = ffi::sws_getCoefficients(cs_id);
+        let table = ffi::sws_getCoefficients(ffi::SWS_CS_ITU709);
+        if !inv_table.is_null() && !table.is_null() {
+            ffi::sws_setColorspaceDetails(
+                scaler.as_mut_ptr(),
+                inv_table,
+                src_full,
+                table,
+                dst_full,
+                0,
+                1 << 16,
+                1 << 16,
+            );
+        }
+    }
+}
+
+/// Copies `AV_PKT_DATA_DISPLAYMATRIX` (rotation/flip metadata) from input stream parameters to
+/// output stream parameters so rotated smartphone/camera clips preserve orientation in proxies.
+fn copy_display_matrix_side_data(
+    in_params: &codec::Parameters,
+    out_stream: &mut format::stream::StreamMut<'_>,
+) {
+    unsafe {
+        let in_par = in_params.as_ptr();
+        let out_par = (*out_stream.as_mut_ptr()).codecpar;
+        if in_par.is_null() || out_par.is_null() {
+            return;
+        }
+        let sd = ffi::av_packet_side_data_get(
+            (*in_par).coded_side_data,
+            (*in_par).nb_coded_side_data,
+            ffi::AVPacketSideDataType::AV_PKT_DATA_DISPLAYMATRIX,
+        );
+        if !sd.is_null() && !(*sd).data.is_null() && (*sd).size > 0 {
+            let new_sd = ffi::av_packet_side_data_new(
+                &mut (*out_par).coded_side_data,
+                &mut (*out_par).nb_coded_side_data,
+                ffi::AVPacketSideDataType::AV_PKT_DATA_DISPLAYMATRIX,
+                (*sd).size,
+                0,
+            );
+            if !new_sd.is_null() && !(*new_sd).data.is_null() {
+                std::ptr::copy_nonoverlapping((*sd).data, (*new_sd).data, (*sd).size);
+            }
         }
     }
 }
@@ -207,7 +329,9 @@ where
         .stream(stream_index)
         .ok_or(MediaError::InvalidStream(stream_index))?;
     let in_tb = stream.time_base();
-    let mut dec_ctx = codec::context::Context::from_parameters(stream.parameters())?;
+    let in_params = stream.parameters();
+    let in_rotate_meta = stream.metadata().get("rotate").map(str::to_string);
+    let mut dec_ctx = codec::context::Context::from_parameters(in_params.clone())?;
     let threads = std::thread::available_parallelism()
         .map(|n| n.get().clamp(1, 4))
         .unwrap_or(2);
@@ -216,16 +340,31 @@ where
         count: threads,
     });
     let mut decoder = dec_ctx.decoder().video()?;
+    let in_sar = decoder.aspect_ratio();
+    let default_src_cs = decoder.color_space();
+    let default_src_range = decoder.color_range();
     discard_other_streams(&mut ictx, stream_index);
 
-    let (dst_w, dst_h) =
-        compute_proxy_dims(decoder.width().max(src_w), decoder.height().max(src_h), res);
+    let eff_src_w = decoder.width().max(src_w);
+    let eff_src_h = decoder.height().max(src_h);
+    if eff_src_w == 0 || eff_src_h == 0 {
+        return Err(MediaError::NoVideoStream);
+    }
+    let (dst_w, dst_h) = compute_proxy_dims(eff_src_w, eff_src_h, res);
 
     let mut octx = format::output(out_path)?;
     let global_header = octx.format().flags().contains(format::Flags::GLOBAL_HEADER);
 
     // Use a fast software/hardware H.264 encoder with short GOP (keyframe every 12 frames,
     // zero B-frames) for instantaneous random scrubbing in the timeline.
+    // Standard 90 kHz timebase avoids HW encoder failures on MKV/WebM (1/1e9 ns timebases).
+    const ENC_TB_DEN: i32 = 90_000;
+    let enc_tb = ffmpeg_next::Rational(1, ENC_TB_DEN);
+    let fps_num = fps.num.max(1);
+    let fps_den = fps.den.max(1);
+    let fps_rat = ffmpeg_next::Rational(fps_num as i32, fps_den as i32);
+    let frame_step_enc: i64 = ((ENC_TB_DEN as i64 * fps_den) / fps_num).max(1);
+
     let pref = vec![
         "libx264".into(),
         "h264_nvenc".into(),
@@ -237,8 +376,6 @@ where
     let candidates = available_h264_encoders(&pref);
     let mut opened = None;
     let mut last_err = None;
-    let enc_tb = in_tb;
-    let fps_rat = ffmpeg_next::Rational(fps.num.max(1) as i32, fps.den.max(1) as i32);
 
     for name in candidates {
         let Some(c) = encoder::find_by_name(&name) else {
@@ -261,6 +398,9 @@ where
         enc.set_format(pix_fmt);
         enc.set_frame_rate(Some(fps_rat));
         enc.set_time_base(enc_tb);
+        if in_sar.numerator() > 0 && in_sar.denominator() > 0 {
+            enc.set_aspect_ratio(in_sar);
+        }
         // Short GOP (12 frames, no B-frames) = fast backward & forward scrubbing.
         enc.set_gop(12);
         enc.set_max_b_frames(0);
@@ -301,18 +441,35 @@ where
     let out_stream_idx = ost.index();
     ost.set_parameters(&v_encoder);
     ost.set_time_base(enc_tb);
+    copy_display_matrix_side_data(&in_params, &mut ost);
+    if let Some(rot) = &in_rotate_meta {
+        let mut meta = Dictionary::new();
+        meta.set("rotate", rot);
+        ost.set_metadata(meta);
+    }
 
     let mut mov_opts = Dictionary::new();
     mov_opts.set("movflags", "+faststart");
     let _ = octx.write_header_with(mov_opts)?;
-    let out_tb = octx.stream(out_stream_idx).unwrap().time_base();
+    let out_tb = octx
+        .stream(out_stream_idx)
+        .ok_or(MediaError::InvalidStream(out_stream_idx))?
+        .time_base();
 
-    let mut scaler: Option<(format::Pixel, u32, u32, software::scaling::Context)> = None;
+    let mut scaler: Option<(
+        format::Pixel,
+        u32,
+        u32,
+        color::Space,
+        color::Range,
+        software::scaling::Context,
+    )> = None;
     let mut ff_frame = frame::Video::empty();
     let mut scaled_frame = frame::Video::empty();
     let mut pkt = Packet::empty();
     let mut out_pkt = Packet::empty();
-    let mut last_pts: Option<i64> = None;
+    let mut base_in_pts: Option<i64> = None;
+    let mut last_enc_pts: Option<i64> = None;
     let mut frames_done: u64 = 0;
 
     let drain_enc = |enc: &mut encoder::Video,
@@ -336,61 +493,116 @@ where
         Ok(())
     };
 
-    let mut process_decoded =
-        |ff_frame: &frame::Video,
-         scaler: &mut Option<(format::Pixel, u32, u32, software::scaling::Context)>,
-         scaled_frame: &mut frame::Video,
-         v_encoder: &mut encoder::Video,
-         octx: &mut format::context::Output,
-         out_pkt: &mut Packet|
-         -> Result<(), MediaError> {
-            let fw = ff_frame.width();
-            let fh = ff_frame.height();
-            let ffmt = ff_frame.format();
+    let mut process_decoded = |ff_frame: &frame::Video,
+                               scaler: &mut Option<(
+        format::Pixel,
+        u32,
+        u32,
+        color::Space,
+        color::Range,
+        software::scaling::Context,
+    )>,
+                               scaled_frame: &mut frame::Video,
+                               v_encoder: &mut encoder::Video,
+                               octx: &mut format::context::Output,
+                               out_pkt: &mut Packet|
+     -> Result<(), MediaError> {
+        let fw = ff_frame.width();
+        let fh = ff_frame.height();
+        if fw == 0 || fh == 0 {
+            return Ok(());
+        }
+        let ffmt = ff_frame.format();
 
-            let raw_pts = ff_frame.timestamp().or_else(|| ff_frame.pts()).unwrap_or(0);
-            let mono_pts = match last_pts {
-                Some(prev) if raw_pts <= prev => prev + 1,
-                _ => raw_pts,
+        let enc_pts = if let Some(raw_pts) = ff_frame.timestamp().or_else(|| ff_frame.pts()) {
+            let base = *base_in_pts.get_or_insert(raw_pts);
+            let rel_in = raw_pts.saturating_sub(base).max(0);
+            let rescaled = unsafe {
+                ffi::av_rescale_q(
+                    rel_in,
+                    ffi::AVRational {
+                        num: in_tb.numerator(),
+                        den: in_tb.denominator().max(1),
+                    },
+                    ffi::AVRational {
+                        num: enc_tb.numerator(),
+                        den: enc_tb.denominator(),
+                    },
+                )
             };
-            last_pts = Some(mono_pts);
-
-            let needs_scale = fw != dst_w || fh != dst_h || ffmt != dst_pix_fmt;
-            if needs_scale {
-                let rebuild = match scaler {
-                    Some((pf, sw, sh, _)) => *pf != ffmt || *sw != fw || *sh != fh,
-                    None => true,
-                };
-                if rebuild {
-                    let s = software::scaling::Context::get(
-                        ffmt,
-                        fw,
-                        fh,
-                        dst_pix_fmt,
-                        dst_w,
-                        dst_h,
-                        software::scaling::Flags::FAST_BILINEAR,
-                    )?;
-                    *scaler = Some((ffmt, fw, fh, s));
-                }
-                let (_, _, _, s) = scaler.as_mut().unwrap();
-                s.run(ff_frame, scaled_frame)?;
-                scaled_frame.set_pts(Some(mono_pts));
-                v_encoder.send_frame(scaled_frame)?;
-            } else {
-                let mut copy = ff_frame.clone();
-                copy.set_pts(Some(mono_pts));
-                v_encoder.send_frame(&copy)?;
+            match last_enc_pts {
+                Some(prev) if rescaled <= prev => prev + frame_step_enc,
+                _ => rescaled.max(0),
             }
-            drain_enc(v_encoder, octx, out_pkt)?;
-
-            frames_done += 1;
-            if frames_done.is_multiple_of(8) {
-                let secs = ff_ts_to_time(mono_pts, in_tb).as_secs_f64();
-                on_progress((secs / total_secs).clamp(0.0, 0.99) as f32);
-            }
-            Ok(())
+        } else {
+            last_enc_pts.map_or(0, |prev| prev + frame_step_enc)
         };
+        last_enc_pts = Some(enc_pts);
+
+        let frame_cs = match ff_frame.color_space() {
+            color::Space::Unspecified => default_src_cs,
+            other => other,
+        };
+        let frame_range = match ff_frame.color_range() {
+            color::Range::Unspecified => default_src_range,
+            other => other,
+        };
+
+        let needs_color_conv = matches!(
+            frame_cs,
+            color::Space::BT470BG | color::Space::SMPTE170M | color::Space::FCC
+        ) || frame_range == color::Range::JPEG
+            || matches!(
+                ffmt,
+                format::Pixel::YUVJ420P | format::Pixel::YUVJ422P | format::Pixel::YUVJ444P
+            );
+        let needs_scale = fw != dst_w || fh != dst_h || ffmt != dst_pix_fmt || needs_color_conv;
+        if needs_scale {
+            let rebuild = match scaler {
+                Some((pf, sw, sh, cs, rng, _)) => {
+                    *pf != ffmt || *sw != fw || *sh != fh || *cs != frame_cs || *rng != frame_range
+                }
+                None => true,
+            };
+            if rebuild {
+                let mut s = software::scaling::Context::get(
+                    ffmt,
+                    fw,
+                    fh,
+                    dst_pix_fmt,
+                    dst_w,
+                    dst_h,
+                    software::scaling::Flags::FAST_BILINEAR,
+                )?;
+                configure_scaler_colorspace(&mut s, frame_cs, frame_range, ffmt);
+                *scaler = Some((ffmt, fw, fh, frame_cs, frame_range, s));
+            }
+            // Guard against data race with encoder lookahead threads holding refs on previous
+            // `scaled_frame` buffers (mirrors encoder.rs writable check).
+            unsafe {
+                let ptr = scaled_frame.as_mut_ptr();
+                if ffi::av_frame_is_writable(ptr) == 0 {
+                    ffi::av_frame_unref(ptr);
+                }
+            }
+            let (_, _, _, _, _, s) = scaler.as_mut().ok_or(MediaError::FrameNotFound)?;
+            s.run(ff_frame, scaled_frame)?;
+            scaled_frame.set_pts(Some(enc_pts));
+            v_encoder.send_frame(scaled_frame)?;
+        } else {
+            let mut copy = ff_frame.clone();
+            copy.set_pts(Some(enc_pts));
+            v_encoder.send_frame(&copy)?;
+        }
+        drain_enc(v_encoder, octx, out_pkt)?;
+
+        frames_done += 1;
+        if frames_done.is_multiple_of(8) {
+            let secs = ff_ts_to_time(enc_pts, enc_tb).as_secs_f64();
+            on_progress((secs / total_secs).clamp(0.0, 0.99) as f32);
+        }
+        Ok(())
+    };
 
     while crate::read_packet(&mut ictx, &mut pkt).is_ok() {
         if cancel.load(Ordering::Acquire) {

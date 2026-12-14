@@ -89,6 +89,8 @@ pub enum ExportError {
     ThreadPanicked,
     #[error("missing media file '{name}' at {path}")]
     MissingMedia { name: String, path: String },
+    #[error("invalid export settings: {0}")]
+    InvalidSettings(String),
     #[error("i/o error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -188,6 +190,45 @@ impl ExportSettings {
             self.fps = fps;
         }
     }
+
+    pub fn validate(&self) -> Result<(), ExportError> {
+        if self.output_path.as_os_str().is_empty() {
+            return Err(ExportError::InvalidSettings(
+                "output path cannot be empty".into(),
+            ));
+        }
+        if self.width < 2 || !self.width.is_multiple_of(2) {
+            return Err(ExportError::InvalidSettings(format!(
+                "width {} must be an even integer >= 2",
+                self.width
+            )));
+        }
+        if self.height < 2 || !self.height.is_multiple_of(2) {
+            return Err(ExportError::InvalidSettings(format!(
+                "height {} must be an even integer >= 2",
+                self.height
+            )));
+        }
+        if self.fps.num <= 0 || self.fps.den <= 0 {
+            return Err(ExportError::InvalidSettings(format!(
+                "fps {}/{} must be strictly positive",
+                self.fps.num, self.fps.den
+            )));
+        }
+        if self.sample_rate == 0 {
+            return Err(ExportError::InvalidSettings(
+                "sample_rate must be > 0".into(),
+            ));
+        }
+        if let Some(kbps) = self.bitrate_kbps
+            && kbps == 0
+        {
+            return Err(ExportError::InvalidSettings(
+                "bitrate_kbps must be > 0 when specified".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -205,6 +246,7 @@ pub struct ExportHandle {
     pub progress_rx: Receiver<ExportProgress>,
     pub cancel: Arc<AtomicBool>,
     join: Option<JoinHandle<Result<(), ExportError>>>,
+    spawn_error: Option<String>,
 }
 
 impl ExportHandle {
@@ -217,6 +259,9 @@ impl ExportHandle {
     }
 
     pub fn join_ref(&mut self) -> Result<(), ExportError> {
+        if let Some(msg) = self.spawn_error.take() {
+            return Err(ExportError::Io(std::io::Error::other(msg)));
+        }
         match self.join.take() {
             Some(j) => j.join().unwrap_or(Err(ExportError::ThreadPanicked)),
             None => Ok(()),
@@ -240,8 +285,10 @@ pub fn spawn_export_with_repaint(
     let (tx, rx) = unbounded();
     let cancel = Arc::new(AtomicBool::new(false));
     let cancel_bg = Arc::clone(&cancel);
+    let tx_err = tx.clone();
+    let on_progress_err = on_progress.clone();
 
-    let join = thread::Builder::new()
+    match thread::Builder::new()
         .name("kadr-export".into())
         .spawn(move || {
             let res = export_project_sync_inner(
@@ -266,13 +313,34 @@ pub fn spawn_export_with_repaint(
                 }
             }
             res
-        })
-        .expect("spawn export thread");
-
-    ExportHandle {
-        progress_rx: rx,
-        cancel,
-        join: Some(join),
+        }) {
+        Ok(join) => ExportHandle {
+            progress_rx: rx,
+            cancel,
+            join: Some(join),
+            spawn_error: None,
+        },
+        Err(err) => {
+            let msg = format!("failed to spawn export thread: {err}");
+            let _ = tx_err.send(ExportProgress {
+                current_frame: 0,
+                total_frames: 1,
+                fraction: 0.0,
+                eta_secs: 0.0,
+                encoder_name: None,
+                done: true,
+                error: Some(msg.clone()),
+            });
+            if let Some(cb) = &on_progress_err {
+                cb();
+            }
+            ExportHandle {
+                progress_rx: rx,
+                cancel,
+                join: None,
+                spawn_error: Some(msg),
+            }
+        }
     }
 }
 
@@ -337,6 +405,8 @@ fn export_project_sync_inner(
     progress_tx: Option<&Sender<ExportProgress>>,
     on_progress: Option<&(dyn Fn() + Send + Sync)>,
 ) -> Result<(), ExportError> {
+    settings.validate()?;
+
     // Verify all referenced timeline media assets and files exist before starting GPU/encoder setup.
     for trk in project
         .timeline

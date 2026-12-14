@@ -59,17 +59,17 @@ pub use proxy::{
 pub use pts_index::{PtsEntry, PtsIndex};
 pub use thumbnails::{
     SCRUB_STRIP_FRAMES, ScrubStrip, THUMB_HEIGHT, THUMB_WIDTH, Thumbnail,
-    load_or_generate_scrub_strip, load_or_generate_thumbnail,
+    load_or_generate_scrub_strip, load_or_generate_scrub_strip_cancellable,
+    load_or_generate_thumbnail,
 };
 pub use video_decoder::{
     DEFAULT_MAX_GOP_BYTES, DEFAULT_MAX_GOP_FRAMES, RepaintCallback, VideoDecoder,
     VideoDecoderWorker,
 };
-pub use waveform_extract::load_or_generate_waveform;
+pub use waveform_extract::{load_or_generate_waveform, load_or_generate_waveform_cancellable};
 
 /// Pre-generates thumbnails in parallel using a bounded thread pool (max 4 threads).
 pub fn warm_thumbnails(assets: &[kadr_core::MediaAsset]) -> Vec<(kadr_core::MediaId, Thumbnail)> {
-    use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     if assets.is_empty() {
@@ -87,7 +87,7 @@ pub fn warm_thumbnails(assets: &[kadr_core::MediaAsset]) -> Vec<(kadr_core::Medi
     }
 
     let next_idx = AtomicUsize::new(0);
-    let results = Mutex::new(Vec::with_capacity(assets.len()));
+    let results = parking_lot::Mutex::new(Vec::with_capacity(assets.len()));
     std::thread::scope(|scope| {
         for _ in 0..threads {
             scope.spawn(|| {
@@ -98,13 +98,13 @@ pub fn warm_thumbnails(assets: &[kadr_core::MediaAsset]) -> Vec<(kadr_core::Medi
                     }
                     let asset = &assets[i];
                     if let Ok(thumb) = load_or_generate_thumbnail(asset) {
-                        results.lock().unwrap().push((asset.id, thumb));
+                        results.lock().push((asset.id, thumb));
                     }
                 }
             });
         }
     });
-    results.into_inner().unwrap()
+    results.into_inner()
 }
 
 #[cfg(test)]

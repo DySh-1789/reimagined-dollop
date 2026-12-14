@@ -15,6 +15,8 @@ pub enum RenderError {
     Poll(#[from] wgpu::PollError),
     #[error("invalid render dimensions {0}x{1}")]
     InvalidDimensions(u32, u32),
+    #[error("YUV readback staging pool is full; collect pending frames before enqueuing more")]
+    StagingPoolExhausted,
 }
 
 #[derive(Clone)]

@@ -41,35 +41,37 @@ pub fn poll_shortcuts(ctx: &egui::Context) -> Option<ShortcutAction> {
     ctx.input(|i| {
         let m: Modifiers = i.modifiers;
         let cmd = m.command;
-        if cmd && m.shift && i.key_pressed(Key::Z) {
+        if cmd && m.shift && !m.alt && i.key_pressed(Key::Z) {
             return Some(ShortcutAction::Redo);
         }
-        if cmd && i.key_pressed(Key::Z) {
-            return Some(ShortcutAction::Undo);
-        }
-        if cmd && i.key_pressed(Key::Y) {
-            return Some(ShortcutAction::Redo);
-        }
-        if cmd && i.key_pressed(Key::S) {
-            return Some(ShortcutAction::Save);
-        }
-        if cmd && i.key_pressed(Key::O) {
-            return Some(ShortcutAction::Open);
-        }
-        if cmd && i.key_pressed(Key::E) {
-            return Some(ShortcutAction::Export);
-        }
-        if cmd && i.key_pressed(Key::I) {
-            return Some(ShortcutAction::Import);
-        }
-        if cmd && i.key_pressed(Key::K) {
-            return Some(ShortcutAction::SplitAtPlayhead);
-        }
-        if cmd && i.key_pressed(Key::C) {
-            return Some(ShortcutAction::Copy);
-        }
-        if cmd && i.key_pressed(Key::V) {
-            return Some(ShortcutAction::Paste);
+        if cmd && !m.shift && !m.alt {
+            if i.key_pressed(Key::Z) {
+                return Some(ShortcutAction::Undo);
+            }
+            if i.key_pressed(Key::Y) {
+                return Some(ShortcutAction::Redo);
+            }
+            if i.key_pressed(Key::S) {
+                return Some(ShortcutAction::Save);
+            }
+            if i.key_pressed(Key::O) {
+                return Some(ShortcutAction::Open);
+            }
+            if i.key_pressed(Key::E) {
+                return Some(ShortcutAction::Export);
+            }
+            if i.key_pressed(Key::I) {
+                return Some(ShortcutAction::Import);
+            }
+            if i.key_pressed(Key::K) {
+                return Some(ShortcutAction::SplitAtPlayhead);
+            }
+            if i.key_pressed(Key::C) {
+                return Some(ShortcutAction::Copy);
+            }
+            if i.key_pressed(Key::V) {
+                return Some(ShortcutAction::Paste);
+            }
         }
         if !cmd
             && !m.ctrl

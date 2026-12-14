@@ -221,4 +221,41 @@ mod tests {
         let snap3 = meter.snapshot();
         assert!(snap3.peak_r < 0.1);
     }
+
+    #[test]
+    fn audit_meter_denormal_flush_nan_guard_and_dt_ballistics() {
+        let meter = AudioMeterState::new();
+        // NaN / Inf inputs must not poison peak/rms/hold
+        meter.record_block_dt(f32::NAN, f32::INFINITY, f32::NAN, f32::NEG_INFINITY, 0.01);
+        let snap_nan = meter.snapshot();
+        assert_eq!(snap_nan.peak_l, 0.0);
+        assert_eq!(snap_nan.peak_r, 0.0);
+        assert_eq!(snap_nan.rms_l, 0.0);
+        assert_eq!(snap_nan.rms_r, 0.0);
+
+        // Push a full-scale signal, then decay with explicit dt until exact 0.0 (no subnormals)
+        meter.record_block_dt(0.8, 0.8, 0.6, 0.6, 0.02);
+        for _ in 0..200 {
+            meter.decay_silence_dt(0.033);
+        }
+        let snap_zero = meter.snapshot();
+        assert_eq!(snap_zero.peak_l, 0.0);
+        assert_eq!(snap_zero.peak_r, 0.0);
+        assert_eq!(snap_zero.rms_l, 0.0);
+        assert_eq!(snap_zero.rms_r, 0.0);
+        assert_eq!(snap_zero.hold_l, 0.0);
+        assert_eq!(snap_zero.hold_r, 0.0);
+
+        // Buffer-size invariance: 10 x 10ms silence decays == 1 x 100ms silence decay
+        let m_small = AudioMeterState::new();
+        let m_large = AudioMeterState::new();
+        m_small.record_block_dt(0.9, 0.9, 0.5, 0.5, 0.01);
+        m_large.record_block_dt(0.9, 0.9, 0.5, 0.5, 0.01);
+        for _ in 0..10 {
+            m_small.decay_silence_dt(0.01);
+        }
+        m_large.decay_silence_dt(0.10);
+        assert!((m_small.snapshot().peak_l - m_large.snapshot().peak_l).abs() < 1e-4);
+        assert!((m_small.snapshot().rms_l - m_large.snapshot().rms_l).abs() < 1e-4);
+    }
 }

@@ -65,10 +65,9 @@ impl MarkerColor {
 /// Timeline or clip marker (`M` shortcut) with color and comment label.
 ///
 /// When `clip_id` is `None`, `time` is a timeline timestamp.
-/// When `clip_id` is `Some(id)`, `time` is an offset relative to the clip's `source_in`
-/// (Wait: stored as timeline offset from clip `timeline_start`? Storing offset from
-/// `clip.source_in` means the marker travels with the clip content across moves, trims,
-/// and slips; we map it to timeline space via `clip.timeline_start + (offset / speed)`).
+/// When `clip_id` is `Some(id)`, `time` is a source-media timestamp so the marker travels with
+/// the clip's content across moves, trims, splits, and slips (mapped into timeline space via
+/// `clip.timeline_start + (time - clip.source_in) / clip.speed`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Marker {
     pub id: MarkerId,

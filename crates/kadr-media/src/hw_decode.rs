@@ -1,5 +1,5 @@
 use ffmpeg_next::ffi;
-use ffmpeg_next::{codec, format, frame};
+use ffmpeg_next::{codec, frame};
 use std::ptr;
 
 /// Active video hardware decoding backend (or CPU software fallback).
@@ -81,17 +81,11 @@ pub fn probe_preferred_hw_backend() -> HwDecodeBackend {
     HwDecodeBackend::Cpu
 }
 
-/// Owns the boxed `AVPixelFormat` referenced by `AVCodecContext.opaque` during HW decoding.
-///
-/// **Drop order:** Must be dropped *after* the `codec::decoder::Video` that holds the
-/// `AVCodecContext` referencing `opaque_pix_fmt`.
+/// Holds active hardware decoding metadata for a [`VideoDecoder`](crate::VideoDecoder).
 pub(crate) struct HwDecodeState {
     pub backend: HwDecodeBackend,
     pub hw_pix_fmt: ffi::AVPixelFormat,
-    _opaque_pix_fmt: Box<ffi::AVPixelFormat>,
 }
-
-unsafe impl Send for HwDecodeState {}
 
 unsafe extern "C" fn hw_get_format(
     ctx: *mut ffi::AVCodecContext,
@@ -100,29 +94,56 @@ unsafe extern "C" fn hw_get_format(
     if pix_fmts.is_null() {
         return ffi::AVPixelFormat::AV_PIX_FMT_NONE;
     }
-    let desired = if !ctx.is_null() && !unsafe { (*ctx).opaque }.is_null() {
-        unsafe { *((*ctx).opaque as *const ffi::AVPixelFormat) }
+    let desired_raw: Option<std::ffi::c_int> = if !ctx.is_null() {
+        let addr = unsafe { (*ctx).opaque }.addr();
+        if addr > 0 {
+            Some((addr as isize - 1) as std::ffi::c_int)
+        } else {
+            None
+        }
     } else {
-        ffi::AVPixelFormat::AV_PIX_FMT_NONE
+        None
     };
 
-    let mut first = ffi::AVPixelFormat::AV_PIX_FMT_NONE;
+    if let Some(desired) = desired_raw {
+        let mut p = pix_fmts;
+        loop {
+            let fmt = unsafe { *p };
+            if fmt == ffi::AVPixelFormat::AV_PIX_FMT_NONE {
+                break;
+            }
+            if fmt as std::ffi::c_int == desired {
+                return fmt;
+            }
+            p = unsafe { p.add(1) };
+        }
+    }
+
+    // Desired HW format unavailable — use FFmpeg's default software format selector so we never
+    // accidentally pick an unrelated HWACCEL format from the head of `pix_fmts`.
+    if !ctx.is_null() {
+        let fallback = unsafe { ffi::avcodec_default_get_format(ctx, pix_fmts) };
+        if fallback != ffi::AVPixelFormat::AV_PIX_FMT_NONE {
+            return fallback;
+        }
+    }
+
+    // Secondary safeguard: pick the first non-HWACCEL pixel format in `pix_fmts`.
     let mut p = pix_fmts;
     loop {
         let fmt = unsafe { *p };
         if fmt == ffi::AVPixelFormat::AV_PIX_FMT_NONE {
             break;
         }
-        if first == ffi::AVPixelFormat::AV_PIX_FMT_NONE {
-            first = fmt;
-        }
-        if desired != ffi::AVPixelFormat::AV_PIX_FMT_NONE && fmt == desired {
+        let desc = unsafe { ffi::av_pix_fmt_desc_get(fmt) };
+        if !desc.is_null()
+            && (unsafe { (*desc).flags } & (ffi::AV_PIX_FMT_FLAG_HWACCEL as u64)) == 0
+        {
             return fmt;
         }
         p = unsafe { p.add(1) };
     }
-    // Transparent fallback to the first software format offered by the decoder.
-    first
+    ffi::AVPixelFormat::AV_PIX_FMT_NONE
 }
 
 /// Attempts to attach a platform `AVHWDeviceContext` to `ctx` for the given codec.
@@ -157,8 +178,9 @@ pub(crate) fn try_attach_hw_device(
             continue;
         }
 
-        let mut boxed_fmt = Box::new(hw_pix_fmt);
-        let fmt_ptr: *mut ffi::AVPixelFormat = &mut *boxed_fmt;
+        // Encode `hw_pix_fmt` directly into `opaque` as a provenance-free integer (+1 so 0/null
+        // means unset), avoiding heap allocation or Stacked Borrows aliasing when structs move.
+        let encoded_fmt = ((hw_pix_fmt as std::ffi::c_int as isize) + 1) as usize;
         unsafe {
             let avctx = ctx.as_mut_ptr();
             (*avctx).hw_device_ctx = ffi::av_buffer_ref(dev_ctx);
@@ -166,7 +188,7 @@ pub(crate) fn try_attach_hw_device(
             if (*avctx).hw_device_ctx.is_null() {
                 continue;
             }
-            (*avctx).opaque = fmt_ptr.cast();
+            (*avctx).opaque = std::ptr::without_provenance_mut(encoded_fmt);
             (*avctx).get_format = Some(hw_get_format);
         }
 
@@ -178,7 +200,6 @@ pub(crate) fn try_attach_hw_device(
         return Some(HwDecodeState {
             backend: candidate,
             hw_pix_fmt,
-            _opaque_pix_fmt: boxed_fmt,
         });
     }
 
@@ -216,8 +237,9 @@ pub(crate) fn transfer_if_hw_frame(
     sw_frame: &mut frame::Video,
     hw_pix_fmt: ffi::AVPixelFormat,
 ) -> Result<bool, i32> {
-    let src_fmt: ffi::AVPixelFormat = unsafe { std::mem::transmute((*src.as_ptr()).format) };
-    if src_fmt != hw_pix_fmt {
+    // Compare raw c_int directly without transmuting an arbitrary integer into a Rust enum.
+    let src_fmt_raw: std::ffi::c_int = unsafe { (*src.as_ptr()).format };
+    if src_fmt_raw != hw_pix_fmt as std::ffi::c_int {
         return Ok(false);
     }
 
@@ -229,14 +251,10 @@ pub(crate) fn transfer_if_hw_frame(
         if rc < 0 {
             return Err(rc);
         }
-        // Preserve color metadata & timestamps from the HW surface frame.
-        (*sw_ptr).pts = (*src_ptr).pts;
-        (*sw_ptr).best_effort_timestamp = (*src_ptr).best_effort_timestamp;
-        (*sw_ptr).colorspace = (*src_ptr).colorspace;
-        (*sw_ptr).color_range = (*src_ptr).color_range;
-        (*sw_ptr).color_primaries = (*src_ptr).color_primaries;
-        (*sw_ptr).color_trc = (*src_ptr).color_trc;
+        let copy_rc = ffi::av_frame_copy_props(sw_ptr, src_ptr);
+        if copy_rc < 0 {
+            return Err(copy_rc);
+        }
     }
-    let _ = format::Pixel::NV12;
     Ok(true)
 }

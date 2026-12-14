@@ -185,9 +185,12 @@ where
     T: cpal::SizedSample + cpal::FromSample<f32>,
 {
     let mut local_ack = 0u64;
+    let sample_rate_f = config.sample_rate.max(1) as f32;
     let stream = device.build_output_stream(
         *config,
         move |data: &mut [T], _| {
+            let out_frames = data.len() / channels;
+            let block_dt = out_frames.max(1) as f32 / sample_rate_f;
             let target_gen = seek_gen_cb.load(Ordering::Acquire);
             if target_gen != local_ack {
                 let avail = consumer.slots();
@@ -202,10 +205,9 @@ where
             }
             if !playing_cb.load(Ordering::Acquire) {
                 data.fill(T::EQUILIBRIUM);
-                meter_cb.decay_silence();
+                meter_cb.decay_silence_dt(block_dt);
                 return;
             }
-            let out_frames = data.len() / channels;
             let avail_frames = (consumer.slots() / 2).min(out_frames);
             let mut pk_l = 0.0_f32;
             let mut pk_r = 0.0_f32;
@@ -220,18 +222,11 @@ where
                     for f in 0..avail_frames {
                         let raw_l = next_ring_sample(s1, s2, &mut cursor);
                         let raw_r = next_ring_sample(s1, s2, &mut cursor);
-                        let l = if raw_l.is_finite() {
-                            raw_l.clamp(-1.0, 1.0)
-                        } else {
-                            0.0
-                        };
-                        let r = if raw_r.is_finite() {
-                            raw_r.clamp(-1.0, 1.0)
-                        } else {
-                            0.0
-                        };
-                        let al = l.abs();
-                        let ar = r.abs();
+                        // Measure pre-clamp levels for true 0 dBFS clip detection matching NullSink.
+                        let fin_l = if raw_l.is_finite() { raw_l } else { 0.0 };
+                        let fin_r = if raw_r.is_finite() { raw_r } else { 0.0 };
+                        let al = fin_l.abs();
+                        let ar = fin_r.abs();
                         if al > pk_l {
                             pk_l = al;
                         }
@@ -240,6 +235,8 @@ where
                         }
                         sum_sq_l += al * al;
                         sum_sq_r += ar * ar;
+                        let l = fin_l.clamp(-1.0, 1.0);
+                        let r = fin_r.clamp(-1.0, 1.0);
                         let base = f * channels;
                         if channels == 1 {
                             data[base] = T::from_sample((l + r) * 0.5);
@@ -257,14 +254,16 @@ where
             data[avail_frames * channels..].fill(T::EQUILIBRIUM);
             if avail_frames > 0 {
                 let inv_n = 1.0 / avail_frames as f32;
-                meter_cb.record_block(
+                let dt = avail_frames as f32 / sample_rate_f;
+                meter_cb.record_block_dt(
                     pk_l,
                     pk_r,
                     (sum_sq_l * inv_n).sqrt(),
                     (sum_sq_r * inv_n).sqrt(),
+                    dt,
                 );
             } else {
-                meter_cb.decay_silence();
+                meter_cb.decay_silence_dt(block_dt);
             }
             if avail_frames > 0 && seek_gen_cb.load(Ordering::Acquire) == local_ack {
                 played_cb.fetch_add(avail_frames as u64, Ordering::Release);
@@ -379,11 +378,13 @@ impl NullSink {
                 }
                 if frames > 0 {
                     let inv_n = 1.0 / frames as f32;
-                    self.meter.record_block(
+                    let dt = frames as f32 / self.sample_rate.max(1) as f32;
+                    self.meter.record_block_dt(
                         pk_l,
                         pk_r,
                         (sum_sq_l * inv_n).sqrt(),
                         (sum_sq_r * inv_n).sqrt(),
+                        dt,
                     );
                 }
             }

@@ -998,3 +998,236 @@ fn v020_markers_crud_clip_tracking_and_legacy_ron_compat() {
     let loaded = migrate_ron(&without_markers).expect("v0.1.x RON without markers must load");
     assert!(loaded.timeline.markers.is_empty());
 }
+
+#[test]
+fn audit_split_at_and_remove_track_clip_markers_and_undo() {
+    let mut proj = Project::new("audit_markers");
+    let mut hist = History::new();
+    let asset = sample_video_audio_asset("clip", 10.0);
+    hist.execute(&mut proj, Box::new(ImportMedia::new(asset.clone())))
+        .unwrap();
+
+    // Add a second video track so we can also test RemoveTrack
+    hist.execute(&mut proj, Box::new(AddTrack::new(TrackKind::Video, "V2")))
+        .unwrap();
+    let v2 = proj.timeline.video_tracks[1].id;
+    let c = Clip::new(
+        asset.id,
+        StreamIndex(0),
+        Time::from_secs_f64(1.0),
+        Time::from_secs_f64(0.5),
+        Time::from_secs_f64(4.0),
+    );
+    let cid = c.id;
+    hist.execute(&mut proj, Box::new(AddClips::new(vec![(v2, c)])))
+        .unwrap();
+
+    // Two clip markers: one in left half (source_t = 1.0s), one in right half (source_t = 3.5s)
+    let m_left = Marker::on_clip(cid, Time::from_secs_f64(1.0), "L", MarkerColor::Cyan);
+    let m_right = Marker::on_clip(cid, Time::from_secs_f64(3.5), "R", MarkerColor::Yellow);
+    let m_left_id = m_left.id;
+    let m_right_id = m_right.id;
+    hist.execute(&mut proj, Box::new(AddMarker::new(m_left)))
+        .unwrap();
+    hist.execute(&mut proj, Box::new(AddMarker::new(m_right)))
+        .unwrap();
+
+    // P1-6: SplitAt at t=3.0s (right_source_in = 2.5s) migrates m_right to right clip
+    hist.execute(
+        &mut proj,
+        Box::new(SplitAt::new(cid, Time::from_secs_f64(3.0), true)),
+    )
+    .unwrap();
+    let right_id = proj.timeline.video_tracks[1].clips[1].id;
+    assert_eq!(
+        proj.timeline.find_marker(m_left_id).unwrap().clip_id,
+        Some(cid)
+    );
+    assert_eq!(
+        proj.timeline.find_marker(m_right_id).unwrap().clip_id,
+        Some(right_id)
+    );
+    assert_eq!(
+        proj.timeline
+            .marker_timeline_time(proj.timeline.find_marker(m_right_id).unwrap()),
+        Some(Time::from_secs_f64(4.0))
+    );
+    proj.validate().expect("valid after split");
+
+    // Undo restores m_right back to original clip id
+    assert!(hist.undo(&mut proj));
+    assert_eq!(
+        proj.timeline.find_marker(m_right_id).unwrap().clip_id,
+        Some(cid)
+    );
+
+    // P1-7: RemoveTrack prunes orphan clip markers and undo restores them
+    hist.execute(&mut proj, Box::new(RemoveTrack::new(v2)))
+        .unwrap();
+    assert!(proj.timeline.markers.is_empty());
+    proj.validate().expect("valid after remove track");
+    assert!(hist.undo(&mut proj));
+    assert_eq!(proj.timeline.markers.len(), 2);
+    proj.validate().expect("valid after undo remove track");
+}
+
+#[test]
+fn audit_ripple_delete_av_sync_move_transition_and_marker_validation() {
+    let mut proj = Project::new("audit_ripple_sync");
+    let mut hist = History::new();
+    let asset = sample_video_audio_asset("src", 20.0);
+    hist.execute(&mut proj, Box::new(ImportMedia::new(asset.clone())))
+        .unwrap();
+
+    let v1 = proj.timeline.video_tracks[0].id;
+    // Place a video-only clip at [0..2s] on V1 (nothing on A1 at 0..2s),
+    // followed by a linked A/V pair at [2..5s] on V1+A1.
+    let intro = Clip::new(
+        asset.id,
+        StreamIndex(0),
+        Time::ZERO,
+        Time::ZERO,
+        Time::from_secs_f64(2.0),
+    );
+    let intro_id = intro.id;
+    hist.execute(&mut proj, Box::new(AddClips::new(vec![(v1, intro)])))
+        .unwrap();
+    let (v_pair, a_pair, _) = setup_linked_pair(&mut proj, &mut hist, &asset, 2.0, 0.0, 3.0);
+
+    // P1-8: RippleDelete of video-only `intro` shifts BOTH v_pair AND a_pair by -2.0s to keep A/V sync!
+    hist.execute(
+        &mut proj,
+        Box::new(RippleDelete::new(vec![intro_id], false)),
+    )
+    .unwrap();
+    assert_eq!(
+        proj.timeline.find_clip(v_pair).unwrap().1.timeline_start,
+        Time::ZERO
+    );
+    assert_eq!(
+        proj.timeline.find_clip(a_pair).unwrap().1.timeline_start,
+        Time::ZERO
+    );
+    assert!(hist.undo(&mut proj));
+    assert_eq!(
+        proj.timeline.find_clip(v_pair).unwrap().1.timeline_start,
+        Time::from_secs_f64(2.0)
+    );
+    assert_eq!(
+        proj.timeline.find_clip(a_pair).unwrap().1.timeline_start,
+        Time::from_secs_f64(2.0)
+    );
+
+    // P2: MoveClips preserves internal transition when moving both adjacent clips to V2
+    hist.execute(&mut proj, Box::new(AddTrack::new(TrackKind::Video, "V2")))
+        .unwrap();
+    let v2 = proj.timeline.video_tracks[1].id;
+    let c1 = Clip::new(
+        asset.id,
+        StreamIndex(0),
+        Time::from_secs_f64(10.0),
+        Time::from_secs_f64(1.0),
+        Time::from_secs_f64(2.0),
+    );
+    let c2 = Clip::new(
+        asset.id,
+        StreamIndex(0),
+        Time::from_secs_f64(12.0),
+        Time::from_secs_f64(1.0),
+        Time::from_secs_f64(2.0),
+    );
+    let (c1_id, c2_id) = (c1.id, c2.id);
+    hist.execute(&mut proj, Box::new(AddClips::new(vec![(v1, c1), (v1, c2)])))
+        .unwrap();
+    hist.execute(
+        &mut proj,
+        Box::new(AddTransition::new(
+            v1,
+            c1_id,
+            c2_id,
+            TransitionKind::CrossDissolve,
+            Time::from_secs_f64(0.5),
+        )),
+    )
+    .unwrap();
+    hist.execute(
+        &mut proj,
+        Box::new(MoveClips::new(
+            vec![
+                ClipMove {
+                    clip_id: c1_id,
+                    new_track: v2,
+                    new_start: Time::from_secs_f64(1.0),
+                },
+                ClipMove {
+                    clip_id: c2_id,
+                    new_track: v2,
+                    new_start: Time::from_secs_f64(3.0),
+                },
+            ],
+            true,
+        )),
+    )
+    .unwrap();
+    assert!(proj.timeline.video_tracks[0].transitions.is_empty());
+    assert_eq!(proj.timeline.video_tracks[1].transitions.len(), 1);
+    proj.validate().expect("valid after cross-track group move");
+
+    // P2: TrackLocked blocks clip-attached markers & P3: UpdateMarker merges consecutive updates
+    let cm = Marker::on_clip(c1_id, Time::from_secs_f64(1.5), "A", MarkerColor::Cyan);
+    let cm_id = cm.id;
+    hist.execute(&mut proj, Box::new(AddMarker::new(cm)))
+        .unwrap();
+    hist.execute(
+        &mut proj,
+        Box::new(UpdateMarker::new(cm_id, None, Some("B".into()), None)),
+    )
+    .unwrap();
+    hist.execute(
+        &mut proj,
+        Box::new(UpdateMarker::new(
+            cm_id,
+            None,
+            Some("C".into()),
+            Some(MarkerColor::Red),
+        )),
+    )
+    .unwrap();
+    assert_eq!(proj.timeline.find_marker(cm_id).unwrap().label, "C");
+    assert_eq!(
+        proj.timeline.find_marker(cm_id).unwrap().color,
+        MarkerColor::Red
+    );
+    // Single undo reverts both merged UpdateMarker calls back to "A" / Cyan
+    assert!(hist.undo(&mut proj));
+    assert_eq!(proj.timeline.find_marker(cm_id).unwrap().label, "A");
+    assert_eq!(
+        proj.timeline.find_marker(cm_id).unwrap().color,
+        MarkerColor::Cyan
+    );
+
+    // Lock V2 -> RemoveMarker on clip-attached marker must fail with TrackLocked
+    hist.execute(
+        &mut proj,
+        Box::new(SetTrackFlags::new(v2, None, Some(true), None)),
+    )
+    .unwrap();
+    let lock_err = hist
+        .execute(&mut proj, Box::new(RemoveMarker::new(cm_id)))
+        .unwrap_err();
+    assert!(matches!(lock_err, EditError::TrackLocked(_)));
+
+    // P2: Timeline::validate detects orphan clip marker and negative timestamp
+    let mut bad = proj.clone();
+    bad.timeline.markers.push(Marker::on_clip(
+        ClipId::new(),
+        Time::ZERO,
+        "orphan",
+        MarkerColor::Red,
+    ));
+    assert!(matches!(
+        bad.timeline.validate(&bad.media),
+        Err(ValidationError::OrphanClipMarker(_, _))
+    ));
+    assert!(bad.validate().is_err());
+}

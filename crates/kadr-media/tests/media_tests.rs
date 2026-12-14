@@ -458,3 +458,43 @@ fn v020_hover_scrub_strip_generates_and_caches() {
     assert_eq!(cached.frame_width, strip.frame_width);
     assert_eq!(cached.frame_height, strip.frame_height);
 }
+
+#[test]
+fn audit_frame_cache_epoch_and_evict_media() {
+    use kadr_core::{ColorInfo, MediaId, PixelFormat, Plane, VideoFrame};
+
+    let mut cache = FrameCache::new(16 * 1024 * 1024);
+    let m1 = MediaId::new();
+    let m2 = MediaId::new();
+    let mk = |pts_ms: i64| {
+        std::sync::Arc::new(VideoFrame {
+            width: 4,
+            height: 4,
+            format: PixelFormat::Rgba8,
+            planes: vec![Plane {
+                data: vec![0u8; 64],
+                stride: 16,
+            }],
+            pts: Time::from_millis(pts_ms),
+            color: ColorInfo::default(),
+            frame_id: 1,
+        })
+    };
+
+    let ep0 = cache.epoch();
+    assert!(cache.insert_if_epoch(ep0, m1, mk(100)));
+    assert!(cache.insert_if_epoch(ep0, m2, mk(100)));
+
+    // Evicting only m1 keeps m2 intact
+    cache.evict_media(m1);
+    assert!(cache.get_at(m1, Time::from_millis(100)).is_none());
+    assert!(cache.get_at(m2, Time::from_millis(100)).is_some());
+
+    // Bumping epoch rejects stale inserts from retired decoder workers (P0-4)
+    let ep1 = cache.clear_and_bump_epoch();
+    assert!(ep1 > ep0);
+    assert!(!cache.insert_if_epoch(ep0, m1, mk(200)));
+    assert!(cache.get_at(m1, Time::from_millis(200)).is_none());
+    assert!(cache.insert_if_epoch(ep1, m1, mk(200)));
+    assert!(cache.get_at(m1, Time::from_millis(200)).is_some());
+}

@@ -7,10 +7,12 @@ use kadr_core::{
 };
 use std::collections::BTreeSet;
 
+#[allow(clippy::too_many_arguments)]
 pub fn show(
     ui: &mut egui::Ui,
     project: &Project,
     selected_clips: &BTreeSet<ClipId>,
+    primary_selected: Option<ClipId>,
     selected_transition: Option<(TrackId, TransitionId)>,
     workspace: WorkspacePreset,
     lang: Language,
@@ -101,7 +103,10 @@ pub fn show(
         ui.separator();
     }
 
-    let Some(&clip_id) = selected_clips.iter().next() else {
+    let Some(clip_id) = primary_selected
+        .filter(|id| selected_clips.contains(id))
+        .or_else(|| selected_clips.iter().next().copied())
+    else {
         return;
     };
 
@@ -117,7 +122,7 @@ pub fn show(
         .media
         .get(clip.source)
         .map(|a| a.name.as_str())
-        .unwrap_or("Unknown");
+        .unwrap_or(lang.t("Unknown", "Неизвестно"));
     ui.strong(asset_name);
     ui.small(format!(
         "{}: {} · {}: {} · {}: {}",
@@ -138,6 +143,7 @@ pub fn show(
 
     egui::ScrollArea::vertical().show(ui, |ui| {
         egui::CollapsingHeader::new(lang.t("Transform", "Трансформация"))
+            .id_salt(("insp_transform", workspace.as_key()))
             .default_open(matches!(workspace, WorkspacePreset::Edit))
             .show(ui, |ui| {
                 changed |= ui
@@ -187,6 +193,7 @@ pub fn show(
             });
 
         egui::CollapsingHeader::new(lang.t("Color Adjust", "Цветокоррекция"))
+            .id_salt(("insp_color", workspace.as_key()))
             .default_open(matches!(
                 workspace,
                 WorkspacePreset::Edit | WorkspacePreset::Color
@@ -222,6 +229,7 @@ pub fn show(
             });
 
         egui::CollapsingHeader::new(lang.t("Audio", "Аудио"))
+            .id_salt(("insp_audio", workspace.as_key()))
             .default_open(matches!(
                 workspace,
                 WorkspacePreset::Edit | WorkspacePreset::Audio

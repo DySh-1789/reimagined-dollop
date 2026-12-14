@@ -124,8 +124,14 @@ impl Mp4Encoder {
         mov_opts.set("movflags", "+faststart");
         let _ = octx.write_header_with(mov_opts)?;
 
-        let v_ost_tb = octx.stream(v_stream_idx).unwrap().time_base();
-        let a_ost_tb = octx.stream(a_stream_idx).unwrap().time_base();
+        let v_ost_tb = octx
+            .stream(v_stream_idx)
+            .ok_or(MediaError::InvalidStream(v_stream_idx))?
+            .time_base();
+        let a_ost_tb = octx
+            .stream(a_stream_idx)
+            .ok_or(MediaError::InvalidStream(a_stream_idx))?
+            .time_base();
         let v_frame = frame::Video::new(v_pix_fmt, cfg.width, cfg.height);
         let mut a_frame = frame::Audio::new(
             format::Sample::F32(format::sample::Type::Planar),

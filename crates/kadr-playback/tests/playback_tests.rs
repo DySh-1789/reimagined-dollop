@@ -516,3 +516,70 @@ fn v020_proxy_switch_hw_toggle_and_audio_vu_meter() {
         "expected VU meter to register audio level during playback"
     );
 }
+
+#[test]
+fn audit_clear_proxy_paths_and_offline_original_proxy_playback() {
+    let blue_path = fixture("clip_blue_30fps.mp4");
+    let mut proj = Project::new("offline_proxy");
+    let v1 = proj.timeline.video_tracks[0].id;
+    let offline_id = MediaId::new();
+    proj.media.insert(MediaAsset {
+        id: offline_id,
+        name: "missing_orig.mp4".into(),
+        path: PathBuf::from("/nonexistent/original/missing_orig.mp4"),
+        duration: Time::from_secs_f64(2.0),
+        is_image: false,
+        video: Some(VideoStreamInfo {
+            stream_index: StreamIndex(0),
+            width: 320,
+            height: 180,
+            fps: Rational::fps(30, 1),
+            is_vfr: false,
+            color: ColorInfo::default(),
+            rotation_deg: 0,
+        }),
+        audio: None,
+    });
+    let mut hist = History::new();
+    hist.execute(
+        &mut proj,
+        Box::new(AddClips::new(vec![(
+            v1,
+            Clip::new(
+                offline_id,
+                StreamIndex(0),
+                Time::ZERO,
+                Time::ZERO,
+                Time::from_secs_f64(2.0),
+            ),
+        )])),
+    )
+    .unwrap();
+
+    let mut engine = PlaybackEngine::new(proj, Box::new(NullSink::new(48_000)), Arc::new(|| {}));
+    // Original is offline and no proxy yet -> 0 workers
+    assert_eq!(engine.active_worker_count(), 0);
+
+    // P2: Register local proxy and enable Use Proxies -> plays proxy even while original is offline
+    engine.set_proxy_path(offline_id, Some(blue_path));
+    engine.set_use_proxies(true);
+    engine.seek(Time::from_secs_f64(0.1));
+    assert_eq!(engine.active_worker_count(), 1);
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut got_frame = false;
+    while std::time::Instant::now() < deadline {
+        let (_, snap) = engine.tick_and_snapshot();
+        if !snap.layers.is_empty() {
+            got_frame = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert!(got_frame, "offline original with ready proxy should decode");
+
+    // P1-12: clear_proxy_paths() while use_proxies == true must flush active proxy workers & cache
+    engine.clear_proxy_paths();
+    assert_eq!(engine.active_worker_count(), 0);
+    assert_eq!(engine.frame_cache().lock().total_bytes(), 0);
+}
