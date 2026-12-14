@@ -172,6 +172,21 @@ pub fn generate_proxy<F>(
     asset: &MediaAsset,
     res: ProxyResolution,
     cancel: &AtomicBool,
+    on_progress: F,
+) -> Result<PathBuf, MediaError>
+where
+    F: FnMut(f32),
+{
+    generate_proxy_with_hw(asset, res, true, cancel, on_progress)
+}
+
+/// Generates an editing proxy MP4, prioritizing hardware H.264 encoders (`h264_nvenc`,
+/// `h264_qsv`, `h264_mf`, `h264_videotoolbox`) ahead of `libx264` when `hw_encode` is enabled.
+pub fn generate_proxy_with_hw<F>(
+    asset: &MediaAsset,
+    res: ProxyResolution,
+    hw_encode: bool,
+    cancel: &AtomicBool,
     mut on_progress: F,
 ) -> Result<PathBuf, MediaError>
 where
@@ -215,6 +230,7 @@ where
         asset.duration.as_secs_f64().max(0.01),
         &tmp_path,
         res,
+        hw_encode,
         cancel,
         &mut on_progress,
     );
@@ -317,6 +333,7 @@ fn transcode_proxy_video<F>(
     total_secs: f64,
     out_path: &Path,
     res: ProxyResolution,
+    hw_encode: bool,
     cancel: &AtomicBool,
     on_progress: &mut F,
 ) -> Result<(), MediaError>
@@ -325,6 +342,7 @@ where
 {
     crate::init();
     let mut ictx = format::input(src_path)?;
+    let container_origin = crate::ts::container_start_time(&ictx);
     let stream = ictx
         .stream(stream_index)
         .ok_or(MediaError::InvalidStream(stream_index))?;
@@ -355,7 +373,7 @@ where
     let mut octx = format::output(out_path)?;
     let global_header = octx.format().flags().contains(format::Flags::GLOBAL_HEADER);
 
-    // Use a fast software/hardware H.264 encoder with short GOP (keyframe every 12 frames,
+    // Use a fast hardware/software H.264 encoder with short GOP (keyframe every 12 frames,
     // zero B-frames) for instantaneous random scrubbing in the timeline.
     // Standard 90 kHz timebase avoids HW encoder failures on MKV/WebM (1/1e9 ns timebases).
     const ENC_TB_DEN: i32 = 90_000;
@@ -365,14 +383,25 @@ where
     let fps_rat = ffmpeg_next::Rational(fps_num as i32, fps_den as i32);
     let frame_step_enc: i64 = ((ENC_TB_DEN as i64 * fps_den) / fps_num).max(1);
 
-    let pref = vec![
-        "libx264".into(),
-        "h264_nvenc".into(),
-        "h264_qsv".into(),
-        "h264_mf".into(),
-        "h264_videotoolbox".into(),
-        "libopenh264".into(),
-    ];
+    let pref: Vec<String> = if hw_encode {
+        vec![
+            "h264_nvenc".into(),
+            "h264_qsv".into(),
+            "h264_mf".into(),
+            "h264_videotoolbox".into(),
+            "libx264".into(),
+            "libopenh264".into(),
+        ]
+    } else {
+        vec![
+            "libx264".into(),
+            "h264_nvenc".into(),
+            "h264_qsv".into(),
+            "h264_mf".into(),
+            "h264_videotoolbox".into(),
+            "libopenh264".into(),
+        ]
+    };
     let candidates = available_h264_encoders(&pref);
     let mut opened = None;
     let mut last_err = None;
@@ -448,8 +477,14 @@ where
         ost.set_metadata(meta);
     }
 
+    // Mark proxy container as already PTS-normalized relative to the original container origin so
+    // `PtsIndex` preserves any small sub-frame A/V lead without double-normalizing.
+    let mut out_meta = Dictionary::new();
+    out_meta.set("kadr_pts_normalized", "1");
+    octx.set_metadata(out_meta);
+
     let mut mov_opts = Dictionary::new();
-    mov_opts.set("movflags", "+faststart");
+    mov_opts.set("movflags", "+faststart+use_metadata_tags");
     let _ = octx.write_header_with(mov_opts)?;
     let out_tb = octx
         .stream(out_stream_idx)
@@ -468,7 +503,7 @@ where
     let mut scaled_frame = frame::Video::empty();
     let mut pkt = Packet::empty();
     let mut out_pkt = Packet::empty();
-    let mut base_in_pts: Option<i64> = None;
+    let mut base_origin: Option<kadr_core::Time> = None;
     let mut last_enc_pts: Option<i64> = None;
     let mut frames_done: u64 = 0;
 
@@ -515,21 +550,14 @@ where
         let ffmt = ff_frame.format();
 
         let enc_pts = if let Some(raw_pts) = ff_frame.timestamp().or_else(|| ff_frame.pts()) {
-            let base = *base_in_pts.get_or_insert(raw_pts);
-            let rel_in = raw_pts.saturating_sub(base).max(0);
-            let rescaled = unsafe {
-                ffi::av_rescale_q(
-                    rel_in,
-                    ffi::AVRational {
-                        num: in_tb.numerator(),
-                        den: in_tb.denominator().max(1),
-                    },
-                    ffi::AVRational {
-                        num: enc_tb.numerator(),
-                        den: enc_tb.denominator(),
-                    },
-                )
-            };
+            let frame_time = crate::ts::ff_ts_to_time(raw_pts, in_tb);
+            let origin = *base_origin.get_or_insert_with(|| {
+                container_origin
+                    .map(|st| st.min(frame_time))
+                    .unwrap_or(frame_time)
+            });
+            let rel_time = kadr_core::Time((frame_time.0 - origin.0).max(0));
+            let rescaled = crate::ts::time_to_ff_ts(rel_time, enc_tb);
             match last_enc_pts {
                 Some(prev) if rescaled <= prev => prev + frame_step_enc,
                 _ => rescaled.max(0),

@@ -1,13 +1,12 @@
-use kadr_audio::{
-    AudioMeterState, AudioSink, CpalSink, NullSink, render_timeline_audio_block_streaming,
-};
+use crate::workers;
+use kadr_audio::{AudioMeterState, AudioSink, CpalSink, NullSink};
 use kadr_core::{
     ActiveVideoSource, MediaId, MemoryBudget, Project, Time, Transform, TransitionKind, VideoFrame,
     is_opaque_fullscreen_geometry,
 };
 use kadr_media::{
-    FrameCache, HwDecodeBackend, PtsIndex, RepaintCallback, StreamingAudioDecoder,
-    VideoDecoderWorker, load_image_frame_capped, probe_preferred_hw_backend,
+    FrameCache, HwDecodeBackend, PtsIndex, RepaintCallback, VideoDecoderWorker,
+    probe_preferred_hw_backend,
 };
 use kadr_render::{LayerClipInput, RenderLayer};
 use parking_lot::{Condvar, Mutex, RwLock};
@@ -15,7 +14,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
-use std::thread::{self, JoinHandle};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 const IDLE_WORKER_EVICT_SECS: u64 = 15;
@@ -25,7 +24,7 @@ fn video_frame_bytes(vf: &VideoFrame) -> usize {
     vf.planes.iter().map(|p| p.data.len()).sum()
 }
 
-struct ImageCache {
+pub(crate) struct ImageCache {
     entries: HashMap<MediaId, (Arc<VideoFrame>, usize, u64)>,
     total_bytes: usize,
     max_bytes: usize,
@@ -81,7 +80,7 @@ impl ImageCache {
         Some(Arc::clone(&entry.0))
     }
 
-    fn insert(&mut self, id: MediaId, frame: Arc<VideoFrame>) {
+    pub(crate) fn insert(&mut self, id: MediaId, frame: Arc<VideoFrame>) {
         let bytes = video_frame_bytes(&frame);
         if let Some((_, old_bytes, _)) = self.entries.remove(&id) {
             self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
@@ -127,7 +126,7 @@ struct AudioChunkEntry {
     last_used: u64,
 }
 
-struct AudioChunkCache {
+pub(crate) struct AudioChunkCache {
     entries: HashMap<(MediaId, u64), AudioChunkEntry>,
     total_bytes: usize,
     max_bytes: usize,
@@ -165,11 +164,11 @@ impl AudioChunkCache {
         }
     }
 
-    fn contains(&self, key: (MediaId, u64)) -> bool {
+    pub(crate) fn contains(&self, key: (MediaId, u64)) -> bool {
         self.entries.contains_key(&key)
     }
 
-    fn get(&mut self, key: (MediaId, u64)) -> Option<Arc<Vec<i16>>> {
+    pub(crate) fn get(&mut self, key: (MediaId, u64)) -> Option<Arc<Vec<i16>>> {
         self.tick = self.tick.wrapping_add(1);
         let t = self.tick;
         let entry = self.entries.get_mut(&key)?;
@@ -177,7 +176,7 @@ impl AudioChunkCache {
         Some(Arc::clone(&entry.pcm))
     }
 
-    fn insert(&mut self, key: (MediaId, u64), pcm: Arc<Vec<i16>>) {
+    pub(crate) fn insert(&mut self, key: (MediaId, u64), pcm: Arc<Vec<i16>>) {
         let bytes = pcm.len() * std::mem::size_of::<i16>();
         if let Some(old) = self.entries.remove(&key) {
             self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
@@ -215,25 +214,25 @@ impl AudioChunkCache {
     }
 }
 
-struct AudioChunkReq {
-    media_id: MediaId,
-    path: PathBuf,
-    stream_index: usize,
-    chunk_idx: u64,
+pub(crate) struct AudioChunkReq {
+    pub(crate) media_id: MediaId,
+    pub(crate) path: PathBuf,
+    pub(crate) stream_index: usize,
+    pub(crate) chunk_idx: u64,
 }
 
 #[derive(Default)]
-struct AudioDecQueueState {
-    pending: VecDeque<AudioChunkReq>,
-    in_flight: HashSet<(MediaId, u64)>,
-    retain_media: Option<HashSet<MediaId>>,
-    clear_all: bool,
-    quit: bool,
+pub(crate) struct AudioDecQueueState {
+    pub(crate) pending: VecDeque<AudioChunkReq>,
+    pub(crate) in_flight: HashSet<(MediaId, u64)>,
+    pub(crate) retain_media: Option<HashSet<MediaId>>,
+    pub(crate) clear_all: bool,
+    pub(crate) quit: bool,
 }
 
-struct AudioDecQueue {
-    state: Mutex<AudioDecQueueState>,
-    cv: Condvar,
+pub(crate) struct AudioDecQueue {
+    pub(crate) state: Mutex<AudioDecQueueState>,
+    pub(crate) cv: Condvar,
 }
 
 impl AudioDecQueue {
@@ -244,7 +243,7 @@ impl AudioDecQueue {
         }
     }
 
-    fn enqueue_many(&self, reqs: Vec<AudioChunkReq>) {
+    pub(crate) fn enqueue_many(&self, reqs: Vec<AudioChunkReq>) {
         if reqs.is_empty() {
             return;
         }
@@ -358,38 +357,38 @@ impl ResolvedFrameSet {
     }
 }
 
-struct ImageLoadReq {
-    media_id: MediaId,
-    path: PathBuf,
-    max_w: u32,
-    max_h: u32,
-    epoch: u64,
+pub(crate) struct ImageLoadReq {
+    pub(crate) media_id: MediaId,
+    pub(crate) path: PathBuf,
+    pub(crate) max_w: u32,
+    pub(crate) max_h: u32,
+    pub(crate) epoch: u64,
 }
 
-struct AudioSharedState {
-    project: Arc<RwLock<Arc<Project>>>,
+pub(crate) struct AudioSharedState {
+    pub(crate) project: Arc<RwLock<Arc<Project>>>,
     /// Bounded LRU of 2-second stereo `i16` chunks decoded lazily on demand.
-    audio_chunks: Arc<Mutex<AudioChunkCache>>,
-    audio_dec_queue: Arc<AudioDecQueue>,
+    pub(crate) audio_chunks: Arc<Mutex<AudioChunkCache>>,
+    pub(crate) audio_dec_queue: Arc<AudioDecQueue>,
     /// Active audio media IDs around the playhead that must not be evicted by `kadr-audio-dec`.
-    protected_audio: RwLock<HashSet<MediaId>>,
+    pub(crate) protected_audio: RwLock<HashSet<MediaId>>,
     /// Epoch bumped by `release_caches_for_export` so in-flight background decodes do not
     /// repopulate cleared caches during export.
-    cache_epoch: Arc<AtomicU64>,
+    pub(crate) cache_epoch: Arc<AtomicU64>,
     /// Lock-free flush barrier `(seek_gen, ack_gen)` shared with `CpalSink` so `kadr-audio-feed`
     /// never pushes new audio into the ring buffer while the RT callback is still draining old samples.
-    flush_gate: Option<(Arc<AtomicU64>, Arc<AtomicU64>)>,
-    feed_sample: AtomicU64,
-    playing_unity: AtomicBool,
-    quit: AtomicBool,
+    pub(crate) flush_gate: Option<(Arc<AtomicU64>, Arc<AtomicU64>)>,
+    pub(crate) feed_sample: AtomicU64,
+    pub(crate) playing_unity: AtomicBool,
+    pub(crate) quit: AtomicBool,
     /// Condvar pair so `kadr-audio-feed` sleeps with 0% CPU while paused instead of polling.
-    feed_lock: Mutex<()>,
-    feed_cv: Condvar,
-    sample_rate: u32,
-    chunk_frames: usize,
-    max_audio_decoders: AtomicUsize,
+    pub(crate) feed_lock: Mutex<()>,
+    pub(crate) feed_cv: Condvar,
+    pub(crate) sample_rate: u32,
+    pub(crate) chunk_frames: usize,
+    pub(crate) max_audio_decoders: AtomicUsize,
     /// Bumped whenever seek/scrub/shuttle resets audio position.
-    reset_generation: AtomicU32,
+    pub(crate) reset_generation: AtomicU32,
 }
 
 impl AudioSharedState {
@@ -514,352 +513,17 @@ impl PlaybackEngine {
             reset_generation: AtomicU32::new(0),
         });
 
-        let (reaper_tx, reaper_rx) = mpsc::channel::<VideoDecoderWorker>();
-        let reaper_thread = thread::Builder::new()
-            .name("kadr-vdec-reaper".into())
-            .spawn(move || {
-                while let Ok(worker) = reaper_rx.recv() {
-                    drop(worker);
-                }
-            })
-            .ok();
-
-        let (img_loader_tx, img_loader_rx) = mpsc::channel::<ImageLoadReq>();
-        let img_loader_thread = {
-            let image_cache = Arc::clone(&image_cache);
-            let loading_images = Arc::clone(&loading_images);
-            let proj_arc = Arc::clone(&project_arc);
-            let cache_epoch = Arc::clone(&cache_epoch);
-            let repaint = Arc::clone(&repaint);
-            thread::Builder::new()
-                .name("kadr-img-loader".into())
-                .spawn(move || {
-                    while let Ok(req) = img_loader_rx.recv() {
-                        if cache_epoch.load(Ordering::Acquire) == req.epoch
-                            && let Ok(vf) = load_image_frame_capped(&req.path, req.max_w, req.max_h)
-                        {
-                            let still_used = cache_epoch.load(Ordering::Acquire) == req.epoch && {
-                                let p = proj_arc.read();
-                                p.media.get(req.media_id).is_some()
-                                    && p.timeline
-                                        .video_tracks
-                                        .iter()
-                                        .any(|t| t.clips.iter().any(|c| c.source == req.media_id))
-                            };
-                            if still_used {
-                                image_cache.lock().insert(req.media_id, vf);
-                                (repaint)();
-                            }
-                        }
-                        loading_images.lock().remove(&req.media_id);
-                    }
-                })
-                .ok()
-        };
-
-        let audio_dec_thread = {
-            let shared = Arc::clone(&audio_shared);
-            match thread::Builder::new()
-                .name("kadr-audio-dec".into())
-                .spawn(move || {
-                    let mut decoders: HashMap<MediaId, (StreamingAudioDecoder, u64)> =
-                        HashMap::new();
-                    let mut failed_media: HashSet<MediaId> = HashSet::new();
-                    let mut dec_tick: u64 = 0;
-
-                    loop {
-                        let req = {
-                            let mut st = shared.audio_dec_queue.state.lock();
-                            loop {
-                                if st.quit {
-                                    return;
-                                }
-                                if st.clear_all {
-                                    st.clear_all = false;
-                                    decoders.clear();
-                                    failed_media.clear();
-                                }
-                                if let Some(keep) = st.retain_media.take() {
-                                    decoders.retain(|id, _| keep.contains(id));
-                                    // Reset failed cache on project sync so relocated media retries cleanly.
-                                    failed_media.clear();
-                                }
-                                if let Some(r) = st.pending.pop_front() {
-                                    break r;
-                                }
-                                shared.audio_dec_queue.cv.wait(&mut st);
-                            }
-                        };
-
-                        let epoch = shared.cache_epoch.load(Ordering::Acquire);
-                        let key = (req.media_id, req.chunk_idx);
-                        let already_cached = shared.audio_chunks.lock().contains(key);
-                        if !already_cached && !failed_media.contains(&req.media_id) {
-                            if !req.path.exists() {
-                                failed_media.insert(req.media_id);
-                            } else {
-                                let still_used = {
-                                    let p = shared.project.read();
-                                    p.media.get(req.media_id).is_some()
-                                        && p.timeline.audio_tracks.iter().any(|t| {
-                                            t.clips.iter().any(|c| c.source == req.media_id)
-                                        })
-                                };
-                                if still_used {
-                                    dec_tick = dec_tick.wrapping_add(1);
-                                    let cap =
-                                        shared.max_audio_decoders.load(Ordering::Relaxed).max(1);
-                                    {
-                                        let protected = shared.protected_audio.read();
-                                        while decoders.len() > cap {
-                                            let oldest = decoders
-                                                .iter()
-                                                .filter(|(id, _)| {
-                                                    **id != req.media_id && !protected.contains(id)
-                                                })
-                                                .min_by_key(|(_, (_, last))| *last)
-                                                .map(|(k, _)| *k);
-                                            if let Some(oldest) = oldest {
-                                                decoders.remove(&oldest);
-                                            } else {
-                                                break;
-                                            }
-                                        }
-                                    }
-                                    if !decoders.contains_key(&req.media_id) {
-                                        if decoders.len() >= cap {
-                                            let protected = shared.protected_audio.read();
-                                            if let Some(oldest) = decoders
-                                                .iter()
-                                                .filter(|(id, _)| !protected.contains(id))
-                                                .min_by_key(|(_, (_, last))| *last)
-                                                .map(|(k, _)| *k)
-                                            {
-                                                decoders.remove(&oldest);
-                                            }
-                                        }
-                                        match StreamingAudioDecoder::open(
-                                            &req.path,
-                                            req.stream_index,
-                                            shared.sample_rate,
-                                        ) {
-                                            Ok(d) => {
-                                                decoders.insert(req.media_id, (d, dec_tick));
-                                            }
-                                            Err(e) => {
-                                                tracing::warn!(
-                                                    "audio decode open failed for {}: {e}",
-                                                    req.path.display()
-                                                );
-                                                failed_media.insert(req.media_id);
-                                            }
-                                        }
-                                    }
-                                    if let Some((dec, last)) = decoders.get_mut(&req.media_id) {
-                                        *last = dec_tick;
-                                        let pcm = dec
-                                            .decode_chunk_i16(req.chunk_idx, shared.chunk_frames);
-                                        let still_valid =
-                                            shared.cache_epoch.load(Ordering::Acquire) == epoch
-                                                && {
-                                                    let p = shared.project.read();
-                                                    p.media.get(req.media_id).is_some()
-                                                        && p.timeline.audio_tracks.iter().any(|t| {
-                                                            t.clips
-                                                                .iter()
-                                                                .any(|c| c.source == req.media_id)
-                                                        })
-                                                };
-                                        if still_valid {
-                                            shared.audio_chunks.lock().insert(key, Arc::new(pcm));
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        shared.audio_dec_queue.state.lock().in_flight.remove(&key);
-                    }
-                }) {
-                Ok(h) => Some(h),
-                Err(e) => {
-                    tracing::error!("failed to spawn audio decoder thread: {e}");
-                    None
-                }
-            }
-        };
-
-        let audio_thread = producer.and_then(|mut prod| {
-            let shared = Arc::clone(&audio_shared);
-            match thread::Builder::new()
-                .name("kadr-audio-feed".into())
-                .spawn(move || {
-                    const BLOCK_FRAMES: usize = 512;
-                    let mut mix_buf = vec![0.0_f32; BLOCK_FRAMES * 2];
-                    let mut clip_scratch: Vec<f32> = Vec::new();
-                    let mut missing_keys: Vec<(MediaId, u64)> = Vec::new();
-                    let mut to_enqueue: Vec<AudioChunkReq> = Vec::new();
-                    let mut chunk_refs: Vec<(u64, Arc<Vec<i16>>)> = Vec::with_capacity(4);
-                    let chunk_frames = shared.chunk_frames;
-                    let ring_cap = prod.buffer().capacity();
-                    // High-water mark (~80 ms) bounds audio latency while avoiding underruns.
-                    let high_water_samples = ((shared.sample_rate as usize * 80 / 1000) * 2)
-                        .min(ring_cap.saturating_sub(BLOCK_FRAMES * 2))
-                        .max(BLOCK_FRAMES * 2);
-
-                    while !shared.quit.load(Ordering::Acquire) {
-                        if !shared.playing_unity.load(Ordering::Acquire) {
-                            let mut g = shared.feed_lock.lock();
-                            while !shared.quit.load(Ordering::Acquire)
-                                && !shared.playing_unity.load(Ordering::Acquire)
-                            {
-                                shared.feed_cv.wait(&mut g);
-                            }
-                            continue;
-                        }
-                        if let Some((seek_gen, ack_gen)) = &shared.flush_gate
-                            && seek_gen.load(Ordering::Acquire) != ack_gen.load(Ordering::Acquire)
-                        {
-                            thread::sleep(Duration::from_millis(2));
-                            continue;
-                        }
-                        let free_slots = prod.slots();
-                        let buffered = ring_cap.saturating_sub(free_slots);
-                        if buffered >= high_water_samples || free_slots < BLOCK_FRAMES * 2 {
-                            thread::sleep(Duration::from_millis(4));
-                            continue;
-                        }
-                        let gen_before = shared.reset_generation.load(Ordering::Acquire);
-                        let start_sample = shared.feed_sample.load(Ordering::Acquire);
-                        missing_keys.clear();
-                        to_enqueue.clear();
-                        {
-                            let proj = Arc::clone(&shared.project.read());
-                            render_timeline_audio_block_streaming(
-                                &proj.timeline,
-                                shared.sample_rate,
-                                start_sample,
-                                BLOCK_FRAMES,
-                                &mut clip_scratch,
-                                |_clip_id, media_id, s_min, win_frames, dst| {
-                                    if win_frames == 0 {
-                                        return false;
-                                    }
-                                    let first_c = s_min / chunk_frames as u64;
-                                    let last_c =
-                                        (s_min + win_frames as u64 - 1) / chunk_frames as u64;
-                                    let max_chunk = proj
-                                        .media
-                                        .get(media_id)
-                                        .map(|a| {
-                                            ((a.duration.as_secs_f64() * shared.sample_rate as f64)
-                                                .ceil()
-                                                as u64)
-                                                / chunk_frames as u64
-                                        })
-                                        .unwrap_or(last_c);
-
-                                    // Hold audio_chunks lock ONLY for quick HashMap lookups, then
-                                    // release immediately before converting i16->f32 and mixing.
-                                    chunk_refs.clear();
-                                    {
-                                        let mut chunks = shared.audio_chunks.lock();
-                                        for c_idx in first_c..=last_c {
-                                            if let Some(pcm) = chunks.get((media_id, c_idx)) {
-                                                chunk_refs.push((c_idx, pcm));
-                                            } else {
-                                                missing_keys.push((media_id, c_idx));
-                                            }
-                                        }
-                                        for ahead in 1..=2_u64 {
-                                            let nc = last_c + ahead;
-                                            if nc <= max_chunk && !chunks.contains((media_id, nc)) {
-                                                missing_keys.push((media_id, nc));
-                                            }
-                                        }
-                                    }
-
-                                    let any_hit = !chunk_refs.is_empty();
-                                    for (c_idx, pcm) in &chunk_refs {
-                                        let c_start = *c_idx * chunk_frames as u64;
-                                        let c_end = c_start + (pcm.len() / 2) as u64;
-                                        let copy_lo = s_min.max(c_start);
-                                        let copy_hi = (s_min + win_frames as u64).min(c_end);
-                                        if copy_hi > copy_lo {
-                                            let src_f = (copy_lo - c_start) as usize;
-                                            let dst_f = (copy_lo - s_min) as usize;
-                                            let count = (copy_hi - copy_lo) as usize;
-                                            let src_slice = &pcm[src_f * 2..(src_f + count) * 2];
-                                            let dst_slice =
-                                                &mut dst[dst_f * 2..(dst_f + count) * 2];
-                                            for (d, &s) in dst_slice.iter_mut().zip(src_slice) {
-                                                *d = s as f32 * (1.0 / 32768.0);
-                                            }
-                                        }
-                                    }
-                                    any_hit
-                                },
-                                &mut mix_buf,
-                            );
-                            for &(media_id, chunk_idx) in &missing_keys {
-                                if let Some(asset) = proj.media.get(media_id)
-                                    && let Some(a) = &asset.audio
-                                {
-                                    to_enqueue.push(AudioChunkReq {
-                                        media_id,
-                                        path: asset.path.clone(),
-                                        stream_index: a.stream_index.0,
-                                        chunk_idx,
-                                    });
-                                }
-                            }
-                        }
-                        if !to_enqueue.is_empty() {
-                            shared
-                                .audio_dec_queue
-                                .enqueue_many(std::mem::take(&mut to_enqueue));
-                        }
-                        // Discard block if seek/shuttle bumped reset_generation or flush is pending.
-                        if shared.reset_generation.load(Ordering::Acquire) != gen_before
-                            || !shared.playing_unity.load(Ordering::Acquire)
-                        {
-                            continue;
-                        }
-                        if let Some((seek_gen, ack_gen)) = &shared.flush_gate
-                            && seek_gen.load(Ordering::Acquire) != ack_gen.load(Ordering::Acquire)
-                        {
-                            continue;
-                        }
-                        if shared
-                            .feed_sample
-                            .compare_exchange(
-                                start_sample,
-                                start_sample + BLOCK_FRAMES as u64,
-                                Ordering::AcqRel,
-                                Ordering::Acquire,
-                            )
-                            .is_err()
-                        {
-                            continue;
-                        }
-                        if let Ok(mut chunk) = prod.write_chunk(BLOCK_FRAMES * 2) {
-                            let (s1, s2) = chunk.as_mut_slices();
-                            let n1 = s1.len();
-                            s1.copy_from_slice(&mix_buf[..n1]);
-                            if !s2.is_empty() {
-                                s2.copy_from_slice(&mix_buf[n1..]);
-                            }
-                            chunk.commit_all();
-                        }
-                    }
-                }) {
-                Ok(h) => Some(h),
-                Err(e) => {
-                    tracing::error!("failed to spawn audio feeder thread: {e}");
-                    None
-                }
-            }
-        });
+        let (reaper_tx, reaper_thread) = workers::spawn_reaper_thread();
+        let (img_loader_tx, img_loader_thread) = workers::spawn_image_loader_thread(
+            Arc::clone(&image_cache),
+            Arc::clone(&loading_images),
+            Arc::clone(&project_arc),
+            Arc::clone(&cache_epoch),
+            Arc::clone(&repaint),
+        );
+        let audio_dec_thread = workers::spawn_audio_decode_thread(Arc::clone(&audio_shared));
+        let audio_thread = producer
+            .and_then(|prod| workers::spawn_audio_feed_thread(Arc::clone(&audio_shared), prod));
 
         let mut engine = Self {
             state: PlaybackState::Paused,

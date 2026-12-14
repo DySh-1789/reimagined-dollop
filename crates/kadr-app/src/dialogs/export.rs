@@ -24,12 +24,13 @@ pub struct ExportDialogState {
 }
 
 impl ExportDialogState {
-    pub fn new(project: &Project, compact_vram: bool) -> Self {
+    pub fn new(project: &Project, compact_vram: bool, hw_decode: bool) -> Self {
         let default_out = std::env::current_dir()
             .unwrap_or_else(|_| PathBuf::from("."))
             .join(format!("{}.mp4", project.name.replace(' ', "_")));
         let mut settings = ExportSettings::from_project(project, default_out);
         settings.compact_vram = compact_vram;
+        settings.hw_decode = hw_decode;
         let encoders = available_h264_encoders(&settings.encoder_preference);
         let selected_encoder = encoders
             .first()
@@ -222,6 +223,16 @@ pub fn show(
                             lang.t(
                                 "8-bit sRGB compositing (lower VRAM for iGPU)",
                                 "8-бит sRGB композитинг (меньше VRAM для iGPU)",
+                            ),
+                        );
+                        ui.end_row();
+
+                        ui.label(lang.t("HW Decode:", "HW декодер:"));
+                        ui.checkbox(
+                            &mut dlg.settings.hw_decode,
+                            lang.t(
+                                "Hardware video decoding (D3D11VA / VAAPI / CUDA / VideoToolbox)",
+                                "Аппаратное декодирование (D3D11VA / VAAPI / CUDA / VideoToolbox)",
                             ),
                         );
                         ui.end_row();

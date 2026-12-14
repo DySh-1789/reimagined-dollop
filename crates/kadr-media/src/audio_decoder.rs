@@ -365,6 +365,8 @@ pub struct StreamingAudioDecoder {
     covered_from_frame: i64,
     /// Fallback timestamp (`pts` or `dts`) from the most recent packet fed to the decoder.
     last_pkt_ts: Option<i64>,
+    /// Container PTS origin subtracted so audio frame 0 aligns with normalized video PTS 0.
+    pts_offset: Time,
     pts_synced: bool,
     eof: bool,
 }
@@ -373,6 +375,7 @@ impl StreamingAudioDecoder {
     pub fn open(path: &Path, stream_index: usize, target_rate: u32) -> Result<Self, MediaError> {
         crate::init();
         let mut ictx = format::input(path)?;
+        let pts_offset = crate::ts::container_start_time(&ictx).unwrap_or(Time::ZERO);
         let stream = ictx
             .stream(stream_index)
             .ok_or(MediaError::InvalidStream(stream_index))?;
@@ -411,6 +414,7 @@ impl StreamingAudioDecoder {
             buf_start_frame: 0,
             covered_from_frame: 0,
             last_pkt_ts: None,
+            pts_offset,
             pts_synced: false, // sync from first decoded frame PTS (handles priming & non-zero start)
             eof: false,
         })
@@ -429,8 +433,11 @@ impl StreamingAudioDecoder {
     fn seek_before(&mut self, target_frame: u64) {
         let target_us = ((target_frame as f64 / self.target_rate as f64) * 1_000_000.0) as i64;
         // Seek ~200 ms early so codec preroll / frame priming settles before target_frame.
-        let seek_us = target_us.saturating_sub(200_000).max(0);
-        let _ = self.ictx.seek(seek_us, ..seek_us);
+        let rel_seek_us = target_us.saturating_sub(200_000).max(0);
+        let container_seek_us = rel_seek_us
+            .saturating_add(self.pts_offset.to_micros())
+            .max(0);
+        let _ = self.ictx.seek(container_seek_us, ..container_seek_us);
         self.decoder.flush();
         if let Ok(r) = software::resampling::Context::get(
             self.in_format,
@@ -444,9 +451,14 @@ impl StreamingAudioDecoder {
         }
         self.buf.clear();
         self.buf_offset = 0;
-        let seek_frame = ((seek_us as f64 / 1_000_000.0) * self.target_rate as f64).round() as i64;
+        let seek_frame =
+            ((rel_seek_us as f64 / 1_000_000.0) * self.target_rate as f64).round() as i64;
         self.buf_start_frame = seek_frame;
-        self.covered_from_frame = if seek_us == 0 { 0 } else { target_frame as i64 };
+        self.covered_from_frame = if rel_seek_us == 0 {
+            0
+        } else {
+            target_frame as i64
+        };
         self.last_pkt_ts = None;
         self.pts_synced = false;
         self.eof = false;
@@ -509,7 +521,9 @@ impl StreamingAudioDecoder {
                     .or_else(|| self.in_frame.pts())
                     .or(self.last_pkt_ts);
                 if let Some(raw_pts) = raw_pts {
-                    let t = crate::ts::ff_ts_to_time(raw_pts, self.time_base);
+                    let t = Time(
+                        crate::ts::ff_ts_to_time(raw_pts, self.time_base).0 - self.pts_offset.0,
+                    );
                     let frame_pos = (t.as_secs_f64() * self.target_rate as f64).round() as i64;
                     self.buf_start_frame = frame_pos;
                     self.covered_from_frame = self.covered_from_frame.min(frame_pos.max(0));

@@ -55,8 +55,8 @@ pub(crate) fn discard_other_streams(ictx: &mut format::context::Input, keep_stre
 }
 
 const PTS_CACHE_MAGIC: &[u8; 4] = b"KPTS";
-const PTS_CACHE_VERSION: u32 = 1;
-const PTS_HEADER_LEN: usize = 20;
+const PTS_CACHE_VERSION: u32 = 2;
+const PTS_HEADER_LEN: usize = 28;
 const PTS_ENTRY_LEN: usize = 9;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,6 +70,10 @@ pub struct PtsIndex {
     pub stream_index: usize,
     pub entries: Vec<PtsEntry>,
     pub is_vfr: bool,
+    /// Original container/stream PTS origin subtracted from `entries` so all normalized timestamps
+    /// start near `Time::ZERO`, matching proxy files and 0-based `Clip::source_in`.
+    #[serde(default)]
+    pub pts_offset: Time,
 }
 
 impl PtsIndex {
@@ -81,6 +85,7 @@ impl PtsIndex {
         out.push(u8::from(self.is_vfr));
         out.extend_from_slice(&[0u8; 3]);
         out.extend_from_slice(&(self.entries.len() as u32).to_le_bytes());
+        out.extend_from_slice(&self.pts_offset.0.to_le_bytes());
         for e in &self.entries {
             out.extend_from_slice(&e.pts.0.to_le_bytes());
             out.push(u8::from(e.is_keyframe));
@@ -102,6 +107,7 @@ impl PtsIndex {
         }
         let is_vfr = bytes[12] != 0;
         let count = u32::from_le_bytes(bytes[16..20].try_into().ok()?) as usize;
+        let pts_offset = Time(i64::from_le_bytes(bytes[20..28].try_into().ok()?));
         let expected_len = PTS_HEADER_LEN.checked_add(count.checked_mul(PTS_ENTRY_LEN)?)?;
         if bytes.len() != expected_len {
             return None;
@@ -121,6 +127,7 @@ impl PtsIndex {
             stream_index,
             entries,
             is_vfr,
+            pts_offset,
         })
     }
 
@@ -137,7 +144,7 @@ impl PtsIndex {
         if cancel.load(Ordering::Acquire) {
             return Err(MediaError::Cancelled);
         }
-        let cache_name = format!("pts_v3_{stream_index}.bin");
+        let cache_name = format!("pts_v4_{stream_index}.bin");
         if let Some(cache_path) = cache_file_for(path, &cache_name)
             && let Ok(raw) = std::fs::read(&cache_path)
             && let Some(idx) = Self::from_binary(&raw, stream_index)
@@ -167,6 +174,8 @@ impl PtsIndex {
         }
         crate::init();
         let mut ictx = format::input(path)?;
+        let already_normalized = ictx.metadata().get("kadr_pts_normalized") == Some("1");
+        let container_origin = crate::ts::container_start_time(&ictx);
         let tb = ictx
             .stream(stream_index)
             .ok_or(MediaError::InvalidStream(stream_index))?
@@ -193,6 +202,20 @@ impl PtsIndex {
         }
         entries.sort_by_key(|e| e.pts);
 
+        let first_pts = entries.first().map(|e| e.pts).unwrap_or(Time::ZERO);
+        let pts_offset = if already_normalized {
+            Time::ZERO
+        } else {
+            container_origin
+                .map(|st| st.min(first_pts))
+                .unwrap_or(first_pts)
+        };
+        if pts_offset != Time::ZERO {
+            for e in &mut entries {
+                e.pts = Time((e.pts.0 - pts_offset.0).max(0));
+            }
+        }
+
         let is_vfr = if entries.len() >= 3 {
             let mut min_delta = i64::MAX;
             let mut max_delta = i64::MIN;
@@ -212,6 +235,7 @@ impl PtsIndex {
             stream_index,
             entries,
             is_vfr,
+            pts_offset,
         })
     }
 

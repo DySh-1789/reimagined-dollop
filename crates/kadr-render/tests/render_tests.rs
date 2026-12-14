@@ -628,13 +628,17 @@ fn frame_id_upload_cache_skips_reupload_and_single_submit_yuv_matches() {
         .unwrap();
     assert_eq!(comp.uploader().upload_count(), 1);
     assert_eq!(comp.uploader().cache_hit_count(), 0);
+    assert_eq!(comp.bind_group_creates(), 1);
+    assert_eq!(comp.bind_group_cache_hits(), 0);
     let (_, gpu_yuv) = yuv_rb.collect_oldest(&ctx).unwrap().unwrap();
 
-    // Second render of the exact same frame_id must hit texture cache with zero re-uploads.
+    // Second render of the exact same frame_id must hit both texture and BindGroup caches.
     comp.render_and_enqueue_yuv(&mut yuv_rb, w, h, &layer, 1)
         .unwrap();
     assert_eq!(comp.uploader().upload_count(), 1);
     assert_eq!(comp.uploader().cache_hit_count(), 1);
+    assert_eq!(comp.bind_group_creates(), 1);
+    assert_eq!(comp.bind_group_cache_hits(), 1);
     let (_, gpu_yuv_2) = yuv_rb.collect_oldest(&ctx).unwrap().unwrap();
     assert_eq!(gpu_yuv.y, gpu_yuv_2.y);
     assert_eq!(gpu_yuv.u, gpu_yuv_2.u);

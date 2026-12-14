@@ -33,3 +33,15 @@ pub fn ff_rat_to_core(r: ffmpeg_next::Rational) -> Rational {
         Rational::fps(30, 1)
     }
 }
+
+/// Returns the container's `start_time` as a `Time`, or `None` when `AV_NOPTS_VALUE`.
+/// Used to normalize streams with non-zero initial timestamps (MPEG-TS, OBS, stream-copied clips)
+/// consistently across `PtsIndex`, `VideoDecoder`, `StreamingAudioDecoder`, and proxy transcoding.
+pub fn container_start_time(ictx: &ffmpeg_next::format::context::Input) -> Option<Time> {
+    let st = unsafe { (*ictx.as_ptr()).start_time };
+    if st == ffmpeg_next::ffi::AV_NOPTS_VALUE {
+        None
+    } else {
+        Some(Time::from_micros(st))
+    }
+}

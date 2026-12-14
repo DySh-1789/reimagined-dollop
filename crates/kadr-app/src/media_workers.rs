@@ -2,7 +2,7 @@ use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded};
 use kadr_audio::WaveformPeaks;
 use kadr_core::{MediaAsset, MediaId};
 use kadr_media::{
-    ProxyResolution, ScrubStrip, Thumbnail, generate_proxy,
+    ProxyResolution, ScrubStrip, Thumbnail, generate_proxy_with_hw,
     load_or_generate_scrub_strip_cancellable, load_or_generate_thumbnail,
     load_or_generate_waveform_cancellable, probe,
 };
@@ -35,6 +35,7 @@ enum MediaTask {
 struct ProxyTask {
     asset: MediaAsset,
     resolution: ProxyResolution,
+    hw_encode: bool,
     gen_id: u64,
     ctx: egui::Context,
 }
@@ -406,24 +407,25 @@ impl MediaWorkerPool {
             let cancel_check = Arc::clone(&task_cancel);
             let mut last_sent = -1.0_f32;
 
-            let result = generate_proxy(&task.asset, res, &task_cancel, |p| {
-                if gen_check.load(Ordering::Acquire) != gen_id {
-                    cancel_check.store(true, Ordering::Release);
-                    return;
-                }
-                if (p - last_sent).abs() >= 0.04 || p >= 0.99 {
-                    last_sent = p;
-                    let _ = tx_prog.try_send((
-                        gen_id,
-                        ProxyWorkerEvent::Progress {
-                            media_id,
-                            resolution: res,
-                            progress: p,
-                        },
-                    ));
-                    ctx.request_repaint();
-                }
-            });
+            let result =
+                generate_proxy_with_hw(&task.asset, res, task.hw_encode, &task_cancel, |p| {
+                    if gen_check.load(Ordering::Acquire) != gen_id {
+                        cancel_check.store(true, Ordering::Release);
+                        return;
+                    }
+                    if (p - last_sent).abs() >= 0.04 || p >= 0.99 {
+                        last_sent = p;
+                        let _ = tx_prog.try_send((
+                            gen_id,
+                            ProxyWorkerEvent::Progress {
+                                media_id,
+                                resolution: res,
+                                progress: p,
+                            },
+                        ));
+                        ctx.request_repaint();
+                    }
+                });
 
             {
                 let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -501,6 +503,7 @@ impl MediaWorkerPool {
         ctx: egui::Context,
         asset: MediaAsset,
         resolution: ProxyResolution,
+        hw_encode: bool,
     ) {
         let gen_id = self.proxy_generation.load(Ordering::Acquire);
         let (lock, cv) = &*self.proxy_state;
@@ -511,6 +514,7 @@ impl MediaWorkerPool {
         guard.jobs.push_back(ProxyTask {
             asset,
             resolution,
+            hw_encode,
             gen_id,
             ctx,
         });

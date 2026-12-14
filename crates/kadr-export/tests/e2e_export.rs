@@ -347,3 +347,153 @@ fn audit_export_settings_validation_rejects_invalid_params() {
         Err(kadr_export::ExportError::InvalidSettings(_))
     ));
 }
+
+#[test]
+fn v022_export_mid_render_cancellation_cleans_temp_file() {
+    let red = probe(&fixture("clip_red_30fps.mp4")).unwrap();
+    let red_id = red.id;
+
+    let mut proj = Project::new("mid_cancel");
+    proj.settings.width = 320;
+    proj.settings.height = 180;
+    proj.settings.fps = Rational::fps(30, 1);
+
+    let mut hist = History::new();
+    hist.execute(&mut proj, Box::new(ImportMedia::new(red)))
+        .unwrap();
+    let v1 = proj.timeline.video_tracks[0].id;
+    // Place 4 sequential clips (8 seconds = 240 frames) so mid-render cancellation triggers reliably.
+    let mut clips = Vec::new();
+    for i in 0..4 {
+        clips.push((
+            v1,
+            Clip::new(
+                red_id,
+                StreamIndex(0),
+                Time::from_secs_f64(i as f64 * 2.0),
+                Time::ZERO,
+                Time::from_secs_f64(2.0),
+            ),
+        ));
+    }
+    hist.execute(&mut proj, Box::new(AddClips::new(clips)))
+        .unwrap();
+
+    let dir = std::env::temp_dir().join(format!("kadr_mid_cancel_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let out_mp4 = dir.join("cancelled.mp4");
+    let mut settings = ExportSettings::from_project(&proj, out_mp4.clone());
+    settings.video_preset = "medium".into();
+
+    let mut handle = kadr_export::spawn_export(proj, settings);
+    // Wait until at least frame 1 has been encoded, then cancel mid-render.
+    let mut saw_frame = false;
+    while let Ok(p) = handle.progress_rx.recv() {
+        if p.current_frame >= 1 && !p.done {
+            saw_frame = true;
+            handle.request_cancel();
+            break;
+        }
+        if p.done {
+            break;
+        }
+    }
+    if !saw_frame {
+        handle.request_cancel();
+    }
+    let res = handle.join_ref();
+    if saw_frame {
+        assert!(
+            matches!(res, Err(kadr_export::ExportError::Cancelled)),
+            "expected Cancelled after mid-render cancel, got {res:?}"
+        );
+        assert!(
+            !out_mp4.exists(),
+            "final MP4 must not exist after mid-render cancellation"
+        );
+    }
+    // Verify TempFileGuard cleaned up every `.part.mp4` file in the target directory.
+    let leftover_parts: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().contains(".part."))
+        .collect();
+    assert!(
+        leftover_parts.is_empty(),
+        "TempFileGuard left .part files behind: {leftover_parts:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v022_export_rgba_readback_cpu_yuv_fallback_and_hw_decode() {
+    let red = probe(&fixture("clip_red_30fps.mp4")).unwrap();
+    let blue = probe(&fixture("clip_blue_30fps.mp4")).unwrap();
+    let red_id = red.id;
+    let blue_id = blue.id;
+
+    let mut proj = Project::new("rgba_fallback");
+    proj.settings.width = 320;
+    proj.settings.height = 180;
+    proj.settings.fps = Rational::fps(30, 1);
+
+    let mut hist = History::new();
+    hist.execute(&mut proj, Box::new(ImportMedia::new(red)))
+        .unwrap();
+    hist.execute(&mut proj, Box::new(ImportMedia::new(blue)))
+        .unwrap();
+
+    let v1 = proj.timeline.video_tracks[0].id;
+    let c1 = Clip::new(
+        red_id,
+        StreamIndex(0),
+        Time::ZERO,
+        Time::from_secs_f64(0.5),
+        Time::from_secs_f64(1.0),
+    );
+    let c1_id = c1.id;
+    let c2 = Clip::new(
+        blue_id,
+        StreamIndex(0),
+        Time::from_secs_f64(1.0),
+        Time::from_secs_f64(0.5),
+        Time::from_secs_f64(1.0),
+    );
+    let c2_id = c2.id;
+    hist.execute(&mut proj, Box::new(AddClips::new(vec![(v1, c1), (v1, c2)])))
+        .unwrap();
+    hist.execute(
+        &mut proj,
+        Box::new(AddTransition::new(
+            v1,
+            c1_id,
+            c2_id,
+            TransitionKind::CrossDissolve,
+            Time::from_secs_f64(0.5),
+        )),
+    )
+    .unwrap();
+
+    let out_mp4 =
+        std::env::temp_dir().join(format!("kadr_rgba_fallback_{}.mp4", uuid::Uuid::new_v4()));
+    let mut settings = ExportSettings::from_project(&proj, out_mp4.clone());
+    settings.video_preset = "ultrafast".into();
+    settings.crf = 18;
+    settings.hw_decode = true;
+    settings.compact_vram = true;
+    settings.force_cpu_yuv_readback = true;
+
+    let cancel = AtomicBool::new(false);
+    export_project_sync(&proj, &settings, &cancel, None).unwrap();
+
+    // Decode mid-dissolve frame (t=1.0s) and verify blended red+blue pixels from CPU YUV fallback
+    let mut dec = VideoDecoder::open(&out_mp4, 0).unwrap();
+    let mid = dec.decode_at(Time::from_secs_f64(1.0)).unwrap();
+    let (r_avg, g_avg, b_avg) = avg_yuv_to_rgb(&mid);
+    assert!(
+        r_avg > 110.0 && b_avg > 110.0 && g_avg < 35.0,
+        "RGBA fallback dissolve midpoint expected blended red+blue, got R={r_avg:.1}, G={g_avg:.1}, B={b_avg:.1}"
+    );
+    drop(dec);
+    let _ = std::fs::remove_file(&out_mp4);
+}

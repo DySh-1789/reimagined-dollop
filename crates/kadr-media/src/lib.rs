@@ -54,7 +54,7 @@ pub use image_source::{load_image_frame, load_image_frame_capped};
 pub use probe::{MediaError, is_image_extension, probe};
 pub use proxy::{
     ProxyResolution, ProxyStatus, compute_proxy_dims, delete_proxies_for, find_existing_proxy,
-    find_proxy_for_resolution, generate_proxy, proxy_cache_path,
+    find_proxy_for_resolution, generate_proxy, generate_proxy_with_hw, proxy_cache_path,
 };
 pub use pts_index::{PtsEntry, PtsIndex};
 pub use thumbnails::{

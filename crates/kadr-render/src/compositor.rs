@@ -4,6 +4,7 @@ use crate::readback::YuvReadback;
 use crate::upload::{FrameUploader, UploadedFrame};
 use crate::wgpu;
 use kadr_core::{ColorRange, ColorSpace, PixelFormat, Transform, TransitionKind, VideoFrame};
+use std::collections::HashMap;
 
 const TRANSITION_IDLE_FRAMES_RELEASE: u32 = 120;
 
@@ -223,6 +224,11 @@ pub struct Compositor {
 
     comp_ubufs: Vec<wgpu::Buffer>,
     comp_u_cursor: usize,
+    /// Cached composite `wgpu::BindGroup`s keyed by `(frame_id, ubuf_slot)`, pruned whenever
+    /// `FrameUploader` evicts a frame so we avoid calling `create_bind_group` every frame.
+    comp_bg_cache: HashMap<(u64, usize), wgpu::BindGroup>,
+    comp_bg_hits: u64,
+    comp_bg_creates: u64,
 }
 
 impl Compositor {
@@ -363,6 +369,9 @@ impl Compositor {
             frames_without_transition: 0,
             comp_ubufs: Vec::new(),
             comp_u_cursor: 0,
+            comp_bg_cache: HashMap::new(),
+            comp_bg_hits: 0,
+            comp_bg_creates: 0,
         }
     }
 
@@ -372,6 +381,14 @@ impl Compositor {
 
     pub fn uploader(&self) -> &FrameUploader {
         &self.uploader
+    }
+
+    pub fn bind_group_cache_hits(&self) -> u64 {
+        self.comp_bg_hits
+    }
+
+    pub fn bind_group_creates(&self) -> u64 {
+        self.comp_bg_creates
     }
 
     pub fn set_precision(&mut self, requested: CompositorPrecision) {
@@ -554,6 +571,8 @@ impl Compositor {
 
     fn begin_frame(&mut self, has_transition: bool) {
         self.uploader.begin_frame();
+        self.comp_bg_cache
+            .retain(|&(fid, _), _| self.uploader.has_cached_frame(fid));
         self.comp_u_cursor = 0;
         if has_transition {
             self.frames_without_transition = 0;
@@ -847,6 +866,7 @@ impl Compositor {
             _pad1: 0,
             _pad2: 0,
         };
+        let ubuf_slot = self.comp_u_cursor;
         let ubuf = acquire_uniform_buf(
             &mut self.comp_ubufs,
             &mut self.comp_u_cursor,
@@ -855,7 +875,23 @@ impl Compositor {
             "comp_u",
             bytemuck::bytes_of(&u),
         );
-        self.ctx
+        let fid = clip.frame.frame_id;
+        if fid != 0 {
+            if uploaded.cache_hit
+                && let Some(cached_bg) = self.comp_bg_cache.get(&(fid, ubuf_slot))
+            {
+                self.comp_bg_hits = self.comp_bg_hits.saturating_add(1);
+                return cached_bg.clone();
+            }
+            if !uploaded.cache_hit {
+                // Fresh upload replaced textures for `fid` (or recycled an evicted frame).
+                self.comp_bg_cache.retain(|&(cached_fid, _), _| {
+                    cached_fid != fid && self.uploader.has_cached_frame(cached_fid)
+                });
+            }
+        }
+        let bg = self
+            .ctx
             .device
             .create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("comp_bg"),
@@ -882,7 +918,12 @@ impl Compositor {
                         resource: wgpu::BindingResource::Sampler(&self.sampler),
                     },
                 ],
-            })
+            });
+        self.comp_bg_creates = self.comp_bg_creates.saturating_add(1);
+        if fid != 0 {
+            self.comp_bg_cache.insert((fid, ubuf_slot), bg.clone());
+        }
+        bg
     }
 }
 

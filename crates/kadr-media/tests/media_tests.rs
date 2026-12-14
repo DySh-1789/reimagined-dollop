@@ -498,3 +498,112 @@ fn audit_frame_cache_epoch_and_evict_media() {
     assert!(cache.insert_if_epoch(ep1, m1, mk(200)));
     assert!(cache.get_at(m1, Time::from_millis(200)).is_some());
 }
+
+#[test]
+fn v022_nonzero_start_time_pts_sync_original_proxy_and_audio() {
+    // Verify CUDA backend is registered on Linux
+    assert_eq!(HwDecodeBackend::Cuda.label(), "CUDA");
+    #[cfg(target_os = "linux")]
+    assert!(HwDecodeBackend::platform_candidates().contains(&HwDecodeBackend::Cuda));
+
+    // Create a clip with a non-zero 10.0s initial PTS (simulating MPEG-TS / OBS / -copyts)
+    let src = fixture("clip_bars_60fps.mp4");
+    let offset_ts =
+        std::env::temp_dir().join(format!("kadr_v022_offset_{}.ts", uuid::Uuid::new_v4()));
+    let status = std::process::Command::new("ffmpeg")
+        .args(["-y", "-v", "error", "-i"])
+        .arg(&src)
+        .args(["-c", "copy", "-output_ts_offset", "10.0", "-f", "mpegts"])
+        .arg(&offset_ts)
+        .status()
+        .expect("run ffmpeg to build offset MPEG-TS");
+    assert!(status.success(), "ffmpeg failed to create offset TS");
+
+    let asset = probe(&offset_ts).expect("probe offset TS");
+    let vinfo = asset.video.as_ref().expect("video stream");
+    let ainfo = asset.audio.as_ref().expect("audio stream");
+
+    // 1. Original PtsIndex normalizes entries to ~0 while storing pts_offset ~= 10s
+    let orig_idx = PtsIndex::build(&offset_ts, vinfo.stream_index.0).expect("build orig PtsIndex");
+    assert!(
+        orig_idx.pts_offset.as_secs_f64() > 9.0,
+        "expected pts_offset ~10s, got {:?}",
+        orig_idx.pts_offset
+    );
+    assert!(
+        orig_idx.entries[0].pts.as_secs_f64() < 0.2,
+        "normalized orig first PTS should be near 0, got {:?}",
+        orig_idx.entries[0].pts
+    );
+
+    // 2. Binary cache v2 round-trips pts_offset accurately
+    let decoded_idx =
+        PtsIndex::from_binary(&orig_idx.to_binary(), vinfo.stream_index.0).expect("v2 binary");
+    assert_eq!(decoded_idx.pts_offset, orig_idx.pts_offset);
+    assert_eq!(decoded_idx.entries, orig_idx.entries);
+
+    // 3. Proxy generated from offset TS aligns to the exact same normalized PTS timeline
+    delete_proxies_for(&asset.path);
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let proxy_path = generate_proxy_with_hw(&asset, ProxyResolution::P720, true, &cancel, |_| {})
+        .expect("generate proxy from offset TS");
+    let proxy_idx = PtsIndex::build(&proxy_path, 0).expect("build proxy PtsIndex");
+    assert_eq!(orig_idx.entries.len(), proxy_idx.entries.len());
+
+    let mut orig_dec = VideoDecoder::open_with_options(
+        &offset_ts,
+        vinfo.stream_index.0,
+        std::sync::Arc::new(orig_idx),
+        DEFAULT_MAX_GOP_FRAMES,
+        DEFAULT_MAX_GOP_BYTES,
+        1,
+        false,
+    )
+    .expect("open orig decoder");
+    let mut proxy_dec = VideoDecoder::open_with_options(
+        &proxy_path,
+        0,
+        std::sync::Arc::new(proxy_idx),
+        DEFAULT_MAX_GOP_FRAMES,
+        DEFAULT_MAX_GOP_BYTES,
+        1,
+        false,
+    )
+    .expect("open proxy decoder");
+
+    // Decoding at t = 0.5s must advance past frame 0 and match between original and proxy
+    let f_orig = orig_dec
+        .decode_at(Time::from_secs_f64(0.5))
+        .expect("decode orig 0.5s");
+    let f_proxy = proxy_dec
+        .decode_at(Time::from_secs_f64(0.5))
+        .expect("decode proxy 0.5s");
+    assert!(
+        (f_orig.pts.as_secs_f64() - 0.5).abs() < 0.05,
+        "orig decoded PTS at 0.5s should be ~0.5s, got {:?}",
+        f_orig.pts
+    );
+    assert!(
+        (f_orig.pts.as_secs_f64() - f_proxy.pts.as_secs_f64()).abs() < 0.05,
+        "orig ({:?}) and proxy ({:?}) PTS must stay aligned",
+        f_orig.pts,
+        f_proxy.pts
+    );
+    drop(orig_dec);
+    drop(proxy_dec);
+
+    // 4. StreamingAudioDecoder also normalizes by container start_time and returns audible PCM at 0.5s
+    let mut adec = StreamingAudioDecoder::open(&offset_ts, ainfo.stream_index.0, 48_000)
+        .expect("open streaming audio");
+    let mut pcm = vec![0.0_f32; 4800 * 2];
+    adec.read_frames(24_000, 4800, &mut pcm);
+    let peak = pcm.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
+    assert!(
+        peak > 0.01,
+        "expected audible normalized audio at 0.5s on offset TS, peak={peak}"
+    );
+    drop(adec);
+
+    delete_proxies_for(&asset.path);
+    let _ = std::fs::remove_file(&offset_ts);
+}

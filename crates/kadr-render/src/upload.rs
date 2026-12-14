@@ -10,6 +10,9 @@ pub struct UploadedFrame {
     pub p0: wgpu::TextureView,
     pub p1: wgpu::TextureView,
     pub p2: wgpu::TextureView,
+    /// `true` when `p0`/`p1`/`p2` came straight from `FrameUploader`'s cached frame map without
+    /// re-uploading or reallocating textures, allowing `Compositor` to reuse cached `BindGroup`s.
+    pub cache_hit: bool,
 }
 
 const MAX_UPLOAD_POOL_BYTES: usize = 64 * 1024 * 1024;
@@ -106,6 +109,10 @@ impl FrameUploader {
 
     pub fn cache_hit_count(&self) -> u64 {
         self.cache_hit_count
+    }
+
+    pub fn has_cached_frame(&self, frame_id: u64) -> bool {
+        frame_id != 0 && self.cached_frames.contains_key(&frame_id)
     }
 
     pub fn begin_frame(&mut self) {
@@ -246,6 +253,7 @@ impl FrameUploader {
                     p0,
                     p1,
                     p2,
+                    cache_hit: true,
                 };
             }
             if let Some(old) = self.cached_frames.remove(&frame.frame_id) {
@@ -402,6 +410,7 @@ impl FrameUploader {
             p0,
             p1,
             p2,
+            cache_hit: false,
         }
     }
 

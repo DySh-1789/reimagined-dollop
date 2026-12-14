@@ -1,6 +1,9 @@
 use ffmpeg_next::ffi;
 use ffmpeg_next::{codec, frame};
+use parking_lot::Mutex;
+use std::collections::HashMap;
 use std::ptr;
+use std::sync::OnceLock;
 
 /// Active video hardware decoding backend (or CPU software fallback).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -10,6 +13,7 @@ pub enum HwDecodeBackend {
     D3d11va,
     Dxva2,
     Vaapi,
+    Cuda,
     VideoToolbox,
 }
 
@@ -20,6 +24,7 @@ impl HwDecodeBackend {
             Self::D3d11va => "D3D11VA",
             Self::Dxva2 => "DXVA2",
             Self::Vaapi => "VAAPI",
+            Self::Cuda => "CUDA",
             Self::VideoToolbox => "VideoToolbox",
         }
     }
@@ -34,6 +39,7 @@ impl HwDecodeBackend {
             Self::D3d11va => Some(ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_D3D11VA),
             Self::Dxva2 => Some(ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_DXVA2),
             Self::Vaapi => Some(ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI),
+            Self::Cuda => Some(ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_CUDA),
             Self::VideoToolbox => Some(ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_VIDEOTOOLBOX),
         }
     }
@@ -46,7 +52,7 @@ impl HwDecodeBackend {
         }
         #[cfg(target_os = "linux")]
         {
-            &[Self::Vaapi]
+            &[Self::Vaapi, Self::Cuda]
         }
         #[cfg(target_os = "macos")]
         {
@@ -59,21 +65,56 @@ impl HwDecodeBackend {
     }
 }
 
+/// Process-wide shared `AVHWDeviceContext` handle. FFmpeg's `AVBufferRef` uses atomic reference
+/// counting internally, so cloning references via `av_buffer_ref` under the cache mutex is safe
+/// across decoder threads and prevents allocating redundant D3D11/VAAPI/CUDA contexts per clip.
+struct SharedHwDevice(*mut ffi::AVBufferRef);
+
+// SAFETY: Access to the cached `AVBufferRef` pointer is serialized by the global `Mutex`, and
+// FFmpeg guarantees `av_buffer_ref` / `av_buffer_unref` are thread-safe atomic refcount ops.
+unsafe impl Send for SharedHwDevice {}
+
+static HW_DEVICE_CACHE: OnceLock<Mutex<HashMap<HwDecodeBackend, Option<SharedHwDevice>>>> =
+    OnceLock::new();
+
+fn acquire_shared_hw_device(backend: HwDecodeBackend) -> Option<*mut ffi::AVBufferRef> {
+    let hw_type = backend.to_ffmpeg_type()?;
+    let cache = HW_DEVICE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = cache.lock();
+
+    if let Some(entry) = map.get(&backend) {
+        return entry.as_ref().and_then(|dev| {
+            let r = unsafe { ffi::av_buffer_ref(dev.0) };
+            if r.is_null() { None } else { Some(r) }
+        });
+    }
+
+    let mut dev_ctx: *mut ffi::AVBufferRef = ptr::null_mut();
+    let rc = unsafe {
+        ffi::av_hwdevice_ctx_create(&mut dev_ctx, hw_type, ptr::null(), ptr::null_mut(), 0)
+    };
+    if rc >= 0 && !dev_ctx.is_null() {
+        let cloned = unsafe { ffi::av_buffer_ref(dev_ctx) };
+        map.insert(backend, Some(SharedHwDevice(dev_ctx)));
+        if cloned.is_null() { None } else { Some(cloned) }
+    } else {
+        tracing::debug!(
+            "hw decode device init unavailable for {} (rc={rc})",
+            backend.label()
+        );
+        map.insert(backend, None);
+        None
+    }
+}
+
 /// Probes the first platform hardware decode device that FFmpeg can initialize on this machine.
 /// Returns `HwDecodeBackend::Cpu` when no hardware decode device is available.
 pub fn probe_preferred_hw_backend() -> HwDecodeBackend {
     crate::init();
     for &candidate in HwDecodeBackend::platform_candidates() {
-        let Some(hw_type) = candidate.to_ffmpeg_type() else {
-            continue;
-        };
-        let mut dev_ctx: *mut ffi::AVBufferRef = ptr::null_mut();
-        let rc = unsafe {
-            ffi::av_hwdevice_ctx_create(&mut dev_ctx, hw_type, ptr::null(), ptr::null_mut(), 0)
-        };
-        if rc >= 0 && !dev_ctx.is_null() {
+        if let Some(mut dev_ref) = acquire_shared_hw_device(candidate) {
             unsafe {
-                ffi::av_buffer_unref(&mut dev_ctx);
+                ffi::av_buffer_unref(&mut dev_ref);
             }
             return candidate;
         }
@@ -146,7 +187,7 @@ unsafe extern "C" fn hw_get_format(
     ffi::AVPixelFormat::AV_PIX_FMT_NONE
 }
 
-/// Attempts to attach a platform `AVHWDeviceContext` to `ctx` for the given codec.
+/// Attempts to attach a shared platform `AVHWDeviceContext` to `ctx` for the given codec.
 /// Returns `Some(HwDecodeState)` on success, or `None` to fall back cleanly to CPU decoding.
 pub(crate) fn try_attach_hw_device(
     ctx: &mut codec::context::Context,
@@ -166,34 +207,22 @@ pub(crate) fn try_attach_hw_device(
             continue;
         };
 
-        let mut dev_ctx: *mut ffi::AVBufferRef = ptr::null_mut();
-        let rc = unsafe {
-            ffi::av_hwdevice_ctx_create(&mut dev_ctx, hw_type, ptr::null(), ptr::null_mut(), 0)
-        };
-        if rc < 0 || dev_ctx.is_null() {
-            tracing::debug!(
-                "hw decode init failed for {} (rc={rc}), trying next candidate",
-                candidate.label()
-            );
+        let Some(dev_ref) = acquire_shared_hw_device(candidate) else {
             continue;
-        }
+        };
 
         // Encode `hw_pix_fmt` directly into `opaque` as a provenance-free integer (+1 so 0/null
         // means unset), avoiding heap allocation or Stacked Borrows aliasing when structs move.
         let encoded_fmt = ((hw_pix_fmt as std::ffi::c_int as isize) + 1) as usize;
         unsafe {
             let avctx = ctx.as_mut_ptr();
-            (*avctx).hw_device_ctx = ffi::av_buffer_ref(dev_ctx);
-            ffi::av_buffer_unref(&mut dev_ctx);
-            if (*avctx).hw_device_ctx.is_null() {
-                continue;
-            }
+            (*avctx).hw_device_ctx = dev_ref;
             (*avctx).opaque = std::ptr::without_provenance_mut(encoded_fmt);
             (*avctx).get_format = Some(hw_get_format);
         }
 
         tracing::info!(
-            "attached hardware decoder backend {} for codec {:?}",
+            "attached shared hardware decoder backend {} for codec {:?}",
             candidate.label(),
             codec_id
         );

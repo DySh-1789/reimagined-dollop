@@ -285,7 +285,7 @@ impl VideoDecoder {
 
         let seeking = !can_step_forward;
         if seeking {
-            let seek_us = kf_target.to_micros().max(0);
+            let seek_us = (kf_target + self.pts_index.pts_offset).to_micros().max(0);
             let _ = self.ictx.seek(seek_us, ..seek_us);
             self.decoder.flush();
             self.gop_buffer.clear();
@@ -365,7 +365,9 @@ impl VideoDecoder {
     ) {
         while self.decoder.receive_frame(ff_frame).is_ok() {
             let raw_pts = ff_frame.timestamp().or_else(|| ff_frame.pts()).unwrap_or(0);
-            let pts = ff_ts_to_time(raw_pts, self.time_base);
+            let pts = Time(
+                (ff_ts_to_time(raw_pts, self.time_base).0 - self.pts_index.pts_offset.0).max(0),
+            );
             self.last_decoded_pts = Some(pts);
 
             // On random seek across long GOPs (especially 4K), skip allocating & copying early

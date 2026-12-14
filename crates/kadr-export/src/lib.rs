@@ -157,6 +157,12 @@ pub struct ExportSettings {
     pub video_preset: String,
     pub encoder_preference: Vec<String>,
     pub compact_vram: bool,
+    /// Use platform hardware video decoding (D3D11VA/VAAPI/CUDA/VideoToolbox with CPU fallback)
+    /// when decoding source clips during export.
+    pub hw_decode: bool,
+    /// Force the `RgbaReadback` + CPU `rgba8_to_yuv420p_bt709` path instead of GPU `YuvReadback`.
+    /// Normally `false` (automatic fallback only when adapter lacks compute storage limits).
+    pub force_cpu_yuv_readback: bool,
 }
 
 impl ExportSettings {
@@ -179,6 +185,8 @@ impl ExportSettings {
             video_preset: def.preset,
             encoder_preference: def.encoder_preference,
             compact_vram: false,
+            hw_decode: true,
+            force_cpu_yuv_readback: false,
         }
     }
 
@@ -398,16 +406,7 @@ fn has_audible_audio_in_window(
     false
 }
 
-fn export_project_sync_inner(
-    project: &Project,
-    settings: &ExportSettings,
-    cancel: &AtomicBool,
-    progress_tx: Option<&Sender<ExportProgress>>,
-    on_progress: Option<&(dyn Fn() + Send + Sync)>,
-) -> Result<(), ExportError> {
-    settings.validate()?;
-
-    // Verify all referenced timeline media assets and files exist before starting GPU/encoder setup.
+fn validate_referenced_media(project: &Project) -> Result<(), ExportError> {
     for trk in project
         .timeline
         .visible_video_tracks()
@@ -428,340 +427,174 @@ fn export_project_sync_inner(
             }
         }
     }
+    Ok(())
+}
 
-    if let Some(parent) = settings.output_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
+/// Precomputed end times and max scales for clips/assets so decoders, PTS indexes, and images are
+/// opened lazily and evicted immediately once their last timeline usage finishes.
+struct ExportLifetimes {
+    clip_eff_end: HashMap<ClipId, Time>,
+    pts_last_end: HashMap<(MediaId, usize), Time>,
+    image_last_end: HashMap<MediaId, Time>,
+    image_max_scale: HashMap<MediaId, f32>,
+    audio_clip_eff_end: HashMap<ClipId, Time>,
+}
 
-    let dur = project.timeline.duration();
-    let total_frames = dur.to_frame_ceil(settings.fps).max(1) as u64;
+impl ExportLifetimes {
+    fn compute(project: &Project) -> Self {
+        let mut clip_eff_end: HashMap<ClipId, Time> = HashMap::new();
+        let mut pts_last_end: HashMap<(MediaId, usize), Time> = HashMap::new();
+        let mut image_last_end: HashMap<MediaId, Time> = HashMap::new();
+        let mut image_max_scale: HashMap<MediaId, f32> = HashMap::new();
+        let mut audio_clip_eff_end: HashMap<ClipId, Time> = HashMap::new();
 
-    let gpu = GpuContext::new_headless()?;
-    let precision = if settings.compact_vram {
-        CompositorPrecision::Compact8Unorm
-    } else {
-        CompositorPrecision::Linear16Float
-    };
-    let mut compositor =
-        Compositor::new_with_precision(gpu.clone(), settings.width, settings.height, precision);
-    let mut yuv_rb = YuvReadback::try_new(&gpu.device);
-    let mut rgba_rb = RgbaReadback::new();
-    let mut rgba_buf: Vec<u8> = Vec::new();
-    if yuv_rb.is_none() {
-        tracing::warn!(
-            "GPU adapter lacks compute storage buffer limits for YuvReadback; falling back to RGBA8 readback + CPU YUV420P conversion"
-        );
-    }
-
-    let codec_cfg = ExportCodecConfig {
-        width: settings.width,
-        height: settings.height,
-        fps: settings.fps,
-        sample_rate: settings.sample_rate,
-        crf: settings.crf,
-        bitrate_kbps: settings.bitrate_kbps,
-        preset: settings.video_preset.clone(),
-        encoder_preference: settings.encoder_preference.clone(),
-    };
-    // Stage into a unique temporary file in the target directory so cancelling or failing never
-    // leaves a corrupted output or overwrites an existing file. Declared before `encoder` so
-    // LIFO drop order closes the encoder file handle before `TempFileGuard` removes it.
-    let temp_path = temp_export_path(&settings.output_path);
-    let mut temp_guard = TempFileGuard::new(temp_path.clone());
-    let mut encoder = Mp4Encoder::create(&temp_path, &codec_cfg)?;
-    let opened_encoder = encoder.encoder_name().to_string();
-    tracing::info!(
-        "starting export {}x{}@{} using {}",
-        settings.width,
-        settings.height,
-        settings.fps.as_f64(),
-        opened_encoder
-    );
-    if let Some(tx) = progress_tx {
-        let _ = tx.send(ExportProgress {
-            current_frame: 0,
-            total_frames,
-            fraction: 0.0,
-            eta_secs: 0.0,
-            encoder_name: Some(opened_encoder.clone()),
-            done: false,
-            error: None,
-        });
-        if let Some(cb) = on_progress {
-            cb();
-        }
-    }
-
-    // Compute effective end times for visible video clips, images, PTS indexes, and audible audio clips so
-    // decoders, PTS indexes & decoded images are opened lazily and dropped as soon as their last clip finishes.
-    let mut clip_eff_end: HashMap<ClipId, Time> = HashMap::new();
-    let mut pts_last_end: HashMap<(MediaId, usize), Time> = HashMap::new();
-    let mut image_last_end: HashMap<MediaId, Time> = HashMap::new();
-    let mut image_max_scale: HashMap<MediaId, f32> = HashMap::new();
-    let mut audio_clip_eff_end: HashMap<ClipId, Time> = HashMap::new();
-
-    for trk in project.timeline.visible_video_tracks() {
-        for clip in &trk.clips {
-            let mut eff_end = clip.timeline_end();
-            for tr in &trk.transitions {
-                if tr.left == clip.id {
-                    let (_, tr_end) = tr.span_at_junction(clip.timeline_end());
-                    eff_end = eff_end.max(tr_end);
-                }
-            }
-            clip_eff_end.insert(clip.id, eff_end);
-            if let Some(asset) = project.media.get(clip.source) {
-                if asset.is_image {
-                    image_last_end
-                        .entry(asset.id)
-                        .and_modify(|e| *e = (*e).max(eff_end))
-                        .or_insert(eff_end);
-                    let s = clip
-                        .transform
-                        .scale_x
-                        .abs()
-                        .max(clip.transform.scale_y.abs())
-                        .clamp(1.0, 4.0);
-                    image_max_scale
-                        .entry(asset.id)
-                        .and_modify(|m| *m = m.max(s))
-                        .or_insert(s);
-                } else {
-                    pts_last_end
-                        .entry((clip.source, clip.stream.0))
-                        .and_modify(|e| *e = (*e).max(eff_end))
-                        .or_insert(eff_end);
-                }
-            }
-        }
-    }
-    for trk in project.timeline.audible_audio_tracks() {
-        for clip in &trk.clips {
-            let mut eff_end = clip.timeline_end();
-            for tr in &trk.transitions {
-                if tr.left == clip.id {
-                    let (_, tr_end) = tr.span_at_junction(clip.timeline_end());
-                    eff_end = eff_end.max(tr_end);
-                }
-            }
-            audio_clip_eff_end.insert(clip.id, eff_end);
-        }
-    }
-
-    let export_canvas_settings = SequenceSettings {
-        width: settings.width,
-        height: settings.height,
-        fps: settings.fps,
-        sample_rate: settings.sample_rate,
-    };
-
-    // Lazily opened clip-keyed decoders & images (supports same-file transitions without ping-pong
-    // and keeps peak RAM constant regardless of timeline length or media pool size).
-    let mut images: HashMap<MediaId, Arc<VideoFrame>> = HashMap::new();
-    let mut pts_indexes: HashMap<(MediaId, usize), Arc<PtsIndex>> = HashMap::new();
-    let mut decoders: HashMap<ClipId, VideoDecoder> = HashMap::new();
-    let mut audio_decoders: HashMap<ClipId, StreamingAudioDecoder> = HashMap::new();
-
-    let t_start = Instant::now();
-    let mut last_progress_sent = Instant::now()
-        .checked_sub(Duration::from_millis(PROGRESS_THROTTLE_MS))
-        .unwrap_or_else(Instant::now);
-    let mut audio_samples_emitted: u64 = 0;
-    let mut audio_buf: Vec<f32> = Vec::new();
-    let mut audio_clip_scratch: Vec<f32> = Vec::new();
-    let mut yuv_planes = Yuv420pPlanes::default();
-    let mut owned_layers: Vec<DecodedLayerMeta> = Vec::with_capacity(8);
-    let fps_f64 = settings.fps.as_f64();
-    let sr_f64 = settings.sample_rate as f64;
-
-    let mut emit_frame = |done_idx: i64,
-                          planes: &Yuv420pPlanes,
-                          encoder: &mut Mp4Encoder,
-                          audio_decoders: &mut HashMap<ClipId, StreamingAudioDecoder>,
-                          audio_samples_emitted: &mut u64,
-                          audio_buf: &mut Vec<f32>,
-                          audio_clip_scratch: &mut Vec<f32>|
-     -> Result<(), ExportError> {
-        encoder.write_video_yuv420(&planes.y, &planes.u, &planes.v, done_idx)?;
-
-        let target_samples = (((done_idx as u64 + 1) as f64 / fps_f64) * sr_f64).round() as u64;
-        let frame_audio_count = target_samples.saturating_sub(*audio_samples_emitted) as usize;
-        if frame_audio_count > 0 {
-            let needed = frame_audio_count * 2;
-            audio_buf.resize(needed, 0.0);
-            let block_t0 = Time::from_secs_f64(*audio_samples_emitted as f64 / sr_f64);
-            let block_t1 = Time::from_secs_f64(target_samples as f64 / sr_f64);
-
-            if has_audible_audio_in_window(&project.timeline, block_t0, block_t1) {
-                let mut audio_err: Option<ExportError> = None;
-                render_timeline_audio_block_streaming(
-                    &project.timeline,
-                    settings.sample_rate,
-                    *audio_samples_emitted,
-                    frame_audio_count,
-                    audio_clip_scratch,
-                    |clip_id, media_id, s_min, win_frames, dst| {
-                        if audio_err.is_some() {
-                            return false;
-                        }
-                        let Some(asset) = project.media.get(media_id) else {
-                            return false;
-                        };
-                        let Some(a) = &asset.audio else {
-                            return false;
-                        };
-                        let dec = match audio_decoders.entry(clip_id) {
-                            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                            std::collections::hash_map::Entry::Vacant(v) => {
-                                match StreamingAudioDecoder::open(
-                                    &asset.path,
-                                    a.stream_index.0,
-                                    settings.sample_rate,
-                                ) {
-                                    Ok(d) => v.insert(d),
-                                    Err(e) => {
-                                        audio_err = Some(ExportError::Media(e));
-                                        return false;
-                                    }
-                                }
-                            }
-                        };
-                        dec.read_frames(s_min, win_frames, dst);
-                        true
-                    },
-                    audio_buf,
-                );
-                if let Some(err) = audio_err {
-                    return Err(err);
-                }
-            } else {
-                audio_buf[..needed].fill(0.0);
-            }
-            encoder.write_audio_interleaved(&audio_buf[..needed])?;
-            *audio_samples_emitted = target_samples;
-            audio_decoders.retain(|id, _| {
-                audio_clip_eff_end
-                    .get(id)
-                    .is_some_and(|&end| end > block_t1)
-            });
-        }
-
-        if let Some(tx) = progress_tx {
-            let done_n = done_idx as u64 + 1;
-            let now = Instant::now();
-            if done_n == 1
-                || done_n >= total_frames
-                || now.duration_since(last_progress_sent)
-                    >= Duration::from_millis(PROGRESS_THROTTLE_MS)
-            {
-                last_progress_sent = now;
-                let frac = done_n as f32 / total_frames as f32;
-                let elapsed = t_start.elapsed().as_secs_f64();
-                let eta = if done_n > 0 {
-                    elapsed * ((total_frames - done_n) as f64 / done_n as f64)
-                } else {
-                    0.0
-                };
-                let _ = tx.send(ExportProgress {
-                    current_frame: done_n,
-                    total_frames,
-                    fraction: frac,
-                    eta_secs: eta,
-                    encoder_name: Some(opened_encoder.clone()),
-                    done: false,
-                    error: None,
-                });
-                if let Some(cb) = on_progress {
-                    cb();
-                }
-            }
-        }
-        Ok(())
-    };
-
-    for frame_idx in 0..total_frames {
-        if cancel.load(Ordering::Acquire) {
-            if let Some(rb) = yuv_rb.as_mut() {
-                rb.discard_pending(&gpu);
-            }
-            drop(encoder);
-            return Err(ExportError::Cancelled);
-        }
-
-        if let Some(rb) = yuv_rb.as_mut()
-            && rb.pending_len() >= rb.capacity()
-            && let Some(done_idx) = rb.collect_oldest_into(&gpu, &mut yuv_planes)?
-        {
-            emit_frame(
-                done_idx,
-                &yuv_planes,
-                &mut encoder,
-                &mut audio_decoders,
-                &mut audio_samples_emitted,
-                &mut audio_buf,
-                &mut audio_clip_scratch,
-            )?;
-        }
-
-        let t = Time::from_frames(frame_idx as i64, settings.fps);
-        let active_layers = project.timeline.active_video_layers_at(t);
-
-        let mut fetch_frame = |clip: &kadr_core::Clip,
-                               src_t: Time|
-         -> Result<Option<(Arc<VideoFrame>, i32)>, ExportError> {
-            let Some(asset) = project.media.get(clip.source) else {
-                return Ok(None);
-            };
-            let base_rot = asset.video.as_ref().map(|v| v.rotation_deg).unwrap_or(0);
-            if asset.is_image {
-                let vf = match images.entry(clip.source) {
-                    std::collections::hash_map::Entry::Occupied(e) => Arc::clone(e.get()),
-                    std::collections::hash_map::Entry::Vacant(v) => {
-                        let scale = image_max_scale.get(&clip.source).copied().unwrap_or(1.0);
-                        let cap_w = ((settings.width as f32) * scale).ceil().max(64.0) as u32;
-                        let cap_h = ((settings.height as f32) * scale).ceil().max(64.0) as u32;
-                        Arc::clone(v.insert(load_image_frame_capped(&asset.path, cap_w, cap_h)?))
+        for trk in project.timeline.visible_video_tracks() {
+            for clip in &trk.clips {
+                let mut eff_end = clip.timeline_end();
+                for tr in &trk.transitions {
+                    if tr.left == clip.id {
+                        let (_, tr_end) = tr.span_at_junction(clip.timeline_end());
+                        eff_end = eff_end.max(tr_end);
                     }
-                };
-                return Ok(Some((vf, base_rot)));
+                }
+                clip_eff_end.insert(clip.id, eff_end);
+                if let Some(asset) = project.media.get(clip.source) {
+                    if asset.is_image {
+                        image_last_end
+                            .entry(asset.id)
+                            .and_modify(|e| *e = (*e).max(eff_end))
+                            .or_insert(eff_end);
+                        let s = clip
+                            .transform
+                            .scale_x
+                            .abs()
+                            .max(clip.transform.scale_y.abs())
+                            .clamp(1.0, 4.0);
+                        image_max_scale
+                            .entry(asset.id)
+                            .and_modify(|m| *m = m.max(s))
+                            .or_insert(s);
+                    } else {
+                        pts_last_end
+                            .entry((clip.source, clip.stream.0))
+                            .and_modify(|e| *e = (*e).max(eff_end))
+                            .or_insert(eff_end);
+                    }
+                }
             }
-            let dec = match decoders.entry(clip.id) {
-                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+        }
+        for trk in project.timeline.audible_audio_tracks() {
+            for clip in &trk.clips {
+                let mut eff_end = clip.timeline_end();
+                for tr in &trk.transitions {
+                    if tr.left == clip.id {
+                        let (_, tr_end) = tr.span_at_junction(clip.timeline_end());
+                        eff_end = eff_end.max(tr_end);
+                    }
+                }
+                audio_clip_eff_end.insert(clip.id, eff_end);
+            }
+        }
+
+        Self {
+            clip_eff_end,
+            pts_last_end,
+            image_last_end,
+            image_max_scale,
+            audio_clip_eff_end,
+        }
+    }
+}
+
+/// Lazily opened clip-keyed decoders & images (supports same-file transitions without ping-pong
+/// and keeps peak RAM constant regardless of timeline length or media pool size).
+#[derive(Default)]
+struct ExportMediaPool {
+    images: HashMap<MediaId, Arc<VideoFrame>>,
+    pts_indexes: HashMap<(MediaId, usize), Arc<PtsIndex>>,
+    decoders: HashMap<ClipId, VideoDecoder>,
+    audio_decoders: HashMap<ClipId, StreamingAudioDecoder>,
+}
+
+impl ExportMediaPool {
+    fn fetch_video_frame(
+        &mut self,
+        project: &Project,
+        settings: &ExportSettings,
+        lifetimes: &ExportLifetimes,
+        clip: &kadr_core::Clip,
+        src_t: Time,
+    ) -> Result<Option<(Arc<VideoFrame>, i32)>, ExportError> {
+        let Some(asset) = project.media.get(clip.source) else {
+            return Ok(None);
+        };
+        let base_rot = asset.video.as_ref().map(|v| v.rotation_deg).unwrap_or(0);
+        if asset.is_image {
+            let vf = match self.images.entry(clip.source) {
+                std::collections::hash_map::Entry::Occupied(e) => Arc::clone(e.get()),
                 std::collections::hash_map::Entry::Vacant(v) => {
-                    let key = (clip.source, clip.stream.0);
-                    let idx = match pts_indexes.entry(key) {
-                        std::collections::hash_map::Entry::Occupied(e) => Arc::clone(e.get()),
-                        std::collections::hash_map::Entry::Vacant(pv) => Arc::clone(pv.insert(
-                            Arc::new(PtsIndex::build_or_load(&asset.path, clip.stream.0)?),
-                        )),
-                    };
-                    // Export only steps forward sequentially: cap GOP buffer to 2 frames.
-                    let opened = VideoDecoder::open_with_limits(
-                        &asset.path,
-                        clip.stream.0,
-                        idx,
-                        2,
-                        32 * 1024 * 1024,
-                    )?;
-                    v.insert(opened)
+                    let scale = lifetimes
+                        .image_max_scale
+                        .get(&clip.source)
+                        .copied()
+                        .unwrap_or(1.0);
+                    let cap_w = ((settings.width as f32) * scale).ceil().max(64.0) as u32;
+                    let cap_h = ((settings.height as f32) * scale).ceil().max(64.0) as u32;
+                    Arc::clone(v.insert(load_image_frame_capped(&asset.path, cap_w, cap_h)?))
                 }
             };
-            match dec.decode_at(src_t) {
-                Ok(vf) => Ok(Some((vf, base_rot))),
-                Err(MediaError::FrameNotFound) => Ok(None),
-                Err(e) => Err(ExportError::Media(e)),
+            return Ok(Some((vf, base_rot)));
+        }
+        let dec = match self.decoders.entry(clip.id) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(v) => {
+                let key = (clip.source, clip.stream.0);
+                let idx = match self.pts_indexes.entry(key) {
+                    std::collections::hash_map::Entry::Occupied(e) => Arc::clone(e.get()),
+                    std::collections::hash_map::Entry::Vacant(pv) => Arc::clone(pv.insert(
+                        Arc::new(PtsIndex::build_or_load(&asset.path, clip.stream.0)?),
+                    )),
+                };
+                // Export only steps forward sequentially: cap GOP buffer to 2 frames and honor
+                // `settings.hw_decode` (platform HW backend with automatic CPU fallback).
+                let opened = VideoDecoder::open_with_options(
+                    &asset.path,
+                    clip.stream.0,
+                    idx,
+                    2,
+                    32 * 1024 * 1024,
+                    1,
+                    settings.hw_decode,
+                )?;
+                v.insert(opened)
             }
         };
+        match dec.decode_at(src_t) {
+            Ok(vf) => Ok(Some((vf, base_rot))),
+            Err(MediaError::FrameNotFound) => Ok(None),
+            Err(e) => Err(ExportError::Media(e)),
+        }
+    }
 
+    fn collect_frame_layers(
+        &mut self,
+        project: &Project,
+        settings: &ExportSettings,
+        canvas_settings: &SequenceSettings,
+        lifetimes: &ExportLifetimes,
+        t: Time,
+        owned_layers: &mut Vec<DecodedLayerMeta>,
+    ) -> Result<(), ExportError> {
+        let active_layers = project.timeline.active_video_layers_at(t);
         // Top-to-bottom occlusion culling: skip decoding and compositing lower tracks hidden
         // behind an opaque fullscreen upper clip, then reverse back to bottom-to-top order.
         owned_layers.clear();
         for layer in active_layers.into_iter().rev() {
             match layer.source {
                 ActiveVideoSource::Single { clip, source_time } => {
-                    if let Some((frame, base_rot)) = fetch_frame(clip, source_time)? {
+                    if let Some((frame, base_rot)) =
+                        self.fetch_video_frame(project, settings, lifetimes, clip, source_time)?
+                    {
                         owned_layers.push(DecodedLayerMeta::Single {
                             frame,
                             transform: clip.transform,
@@ -770,7 +603,7 @@ fn export_project_sync_inner(
                             color_adjust: clip.color_adjust(),
                         });
                         if let Some(asset) = project.media.get(clip.source)
-                            && is_opaque_fullscreen_geometry(clip, asset, &export_canvas_settings)
+                            && is_opaque_fullscreen_geometry(clip, asset, canvas_settings)
                         {
                             break;
                         }
@@ -784,10 +617,21 @@ fn export_project_sync_inner(
                     progress,
                     kind,
                 } => {
-                    match (
-                        fetch_frame(left_clip, left_source_time)?,
-                        fetch_frame(right_clip, right_source_time)?,
-                    ) {
+                    let left = self.fetch_video_frame(
+                        project,
+                        settings,
+                        lifetimes,
+                        left_clip,
+                        left_source_time,
+                    )?;
+                    let right = self.fetch_video_frame(
+                        project,
+                        settings,
+                        lifetimes,
+                        right_clip,
+                        right_source_time,
+                    )?;
+                    match (left, right) {
                         (Some((lf, lr)), Some((rf, rr))) => {
                             owned_layers.push(DecodedLayerMeta::Transition {
                                 left_frame: lf,
@@ -828,56 +672,366 @@ fn export_project_sync_inner(
             }
         }
         owned_layers.reverse();
+        Ok(())
+    }
 
-        let render_layers: Vec<RenderLayer<'_>> = owned_layers
-            .iter()
-            .map(|m| match m {
-                DecodedLayerMeta::Single {
-                    frame,
-                    transform,
-                    base_rot,
-                    opacity,
-                    color_adjust,
-                } => RenderLayer::Single(LayerClipInput {
-                    frame,
-                    transform: *transform,
-                    base_rotation_deg: *base_rot,
-                    opacity: *opacity,
-                    color_adjust: *color_adjust,
-                }),
-                DecodedLayerMeta::Transition {
-                    left_frame,
-                    left_transform,
-                    left_rot,
-                    left_opacity,
-                    left_color,
-                    right_frame,
-                    right_transform,
-                    right_rot,
-                    right_opacity,
-                    right_color,
-                    progress,
-                    kind,
-                } => RenderLayer::Transition {
-                    left: LayerClipInput {
-                        frame: left_frame,
-                        transform: *left_transform,
-                        base_rotation_deg: *left_rot,
-                        opacity: *left_opacity,
-                        color_adjust: *left_color,
-                    },
-                    right: LayerClipInput {
-                        frame: right_frame,
-                        transform: *right_transform,
-                        base_rotation_deg: *right_rot,
-                        opacity: *right_opacity,
-                        color_adjust: *right_color,
-                    },
-                    progress: *progress,
-                    kind: *kind,
+    fn mix_audio_block(
+        &mut self,
+        project: &Project,
+        sample_rate: u32,
+        start_sample: u64,
+        frame_count: usize,
+        clip_scratch: &mut Vec<f32>,
+        out_buf: &mut [f32],
+    ) -> Result<(), ExportError> {
+        let mut audio_err: Option<ExportError> = None;
+        render_timeline_audio_block_streaming(
+            &project.timeline,
+            sample_rate,
+            start_sample,
+            frame_count,
+            clip_scratch,
+            |clip_id, media_id, s_min, win_frames, dst| {
+                if audio_err.is_some() {
+                    return false;
+                }
+                let Some(asset) = project.media.get(media_id) else {
+                    return false;
+                };
+                let Some(a) = &asset.audio else {
+                    return false;
+                };
+                let dec = match self.audio_decoders.entry(clip_id) {
+                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(v) => {
+                        match StreamingAudioDecoder::open(
+                            &asset.path,
+                            a.stream_index.0,
+                            sample_rate,
+                        ) {
+                            Ok(d) => v.insert(d),
+                            Err(e) => {
+                                audio_err = Some(ExportError::Media(e));
+                                return false;
+                            }
+                        }
+                    }
+                };
+                dec.read_frames(s_min, win_frames, dst);
+                true
+            },
+            out_buf,
+        );
+        if let Some(err) = audio_err {
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn evict_finished_video(&mut self, lifetimes: &ExportLifetimes, t: Time) {
+        self.decoders
+            .retain(|id, _| lifetimes.clip_eff_end.get(id).is_some_and(|&end| end > t));
+        self.images
+            .retain(|id, _| lifetimes.image_last_end.get(id).is_some_and(|&end| end > t));
+        self.pts_indexes
+            .retain(|key, _| lifetimes.pts_last_end.get(key).is_some_and(|&end| end > t));
+    }
+
+    fn evict_finished_audio(&mut self, lifetimes: &ExportLifetimes, block_t1: Time) {
+        self.audio_decoders.retain(|id, _| {
+            lifetimes
+                .audio_clip_eff_end
+                .get(id)
+                .is_some_and(|&end| end > block_t1)
+        });
+    }
+}
+
+fn build_render_layers(owned_layers: &[DecodedLayerMeta]) -> Vec<RenderLayer<'_>> {
+    owned_layers
+        .iter()
+        .map(|m| match m {
+            DecodedLayerMeta::Single {
+                frame,
+                transform,
+                base_rot,
+                opacity,
+                color_adjust,
+            } => RenderLayer::Single(LayerClipInput {
+                frame,
+                transform: *transform,
+                base_rotation_deg: *base_rot,
+                opacity: *opacity,
+                color_adjust: *color_adjust,
+            }),
+            DecodedLayerMeta::Transition {
+                left_frame,
+                left_transform,
+                left_rot,
+                left_opacity,
+                left_color,
+                right_frame,
+                right_transform,
+                right_rot,
+                right_opacity,
+                right_color,
+                progress,
+                kind,
+            } => RenderLayer::Transition {
+                left: LayerClipInput {
+                    frame: left_frame,
+                    transform: *left_transform,
+                    base_rotation_deg: *left_rot,
+                    opacity: *left_opacity,
+                    color_adjust: *left_color,
                 },
-            })
-            .collect();
+                right: LayerClipInput {
+                    frame: right_frame,
+                    transform: *right_transform,
+                    base_rotation_deg: *right_rot,
+                    opacity: *right_opacity,
+                    color_adjust: *right_color,
+                },
+                progress: *progress,
+                kind: *kind,
+            },
+        })
+        .collect()
+}
+
+struct FrameEmitter<'a> {
+    project: &'a Project,
+    settings: &'a ExportSettings,
+    lifetimes: &'a ExportLifetimes,
+    total_frames: u64,
+    opened_encoder: String,
+    progress_tx: Option<&'a Sender<ExportProgress>>,
+    on_progress: Option<&'a (dyn Fn() + Send + Sync)>,
+    t_start: Instant,
+    last_progress_sent: Instant,
+    audio_samples_emitted: u64,
+    audio_buf: Vec<f32>,
+    audio_clip_scratch: Vec<f32>,
+}
+
+impl<'a> FrameEmitter<'a> {
+    fn new(
+        project: &'a Project,
+        settings: &'a ExportSettings,
+        lifetimes: &'a ExportLifetimes,
+        total_frames: u64,
+        opened_encoder: String,
+        progress_tx: Option<&'a Sender<ExportProgress>>,
+        on_progress: Option<&'a (dyn Fn() + Send + Sync)>,
+    ) -> Self {
+        Self {
+            project,
+            settings,
+            lifetimes,
+            total_frames,
+            opened_encoder,
+            progress_tx,
+            on_progress,
+            t_start: Instant::now(),
+            last_progress_sent: Instant::now()
+                .checked_sub(Duration::from_millis(PROGRESS_THROTTLE_MS))
+                .unwrap_or_else(Instant::now),
+            audio_samples_emitted: 0,
+            audio_buf: Vec::new(),
+            audio_clip_scratch: Vec::new(),
+        }
+    }
+
+    fn send_progress(&self, current_frame: u64, fraction: f32, eta_secs: f64, done: bool) {
+        if let Some(tx) = self.progress_tx {
+            let _ = tx.send(ExportProgress {
+                current_frame,
+                total_frames: self.total_frames,
+                fraction,
+                eta_secs,
+                encoder_name: Some(self.opened_encoder.clone()),
+                done,
+                error: None,
+            });
+            if let Some(cb) = self.on_progress {
+                cb();
+            }
+        }
+    }
+
+    fn emit_frame(
+        &mut self,
+        done_idx: i64,
+        planes: &Yuv420pPlanes,
+        encoder: &mut Mp4Encoder,
+        media_pool: &mut ExportMediaPool,
+    ) -> Result<(), ExportError> {
+        encoder.write_video_yuv420(&planes.y, &planes.u, &planes.v, done_idx)?;
+
+        let fps_f64 = self.settings.fps.as_f64();
+        let sr_f64 = self.settings.sample_rate as f64;
+        let target_samples = (((done_idx as u64 + 1) as f64 / fps_f64) * sr_f64).round() as u64;
+        let frame_audio_count = target_samples.saturating_sub(self.audio_samples_emitted) as usize;
+        if frame_audio_count > 0 {
+            let needed = frame_audio_count * 2;
+            self.audio_buf.resize(needed, 0.0);
+            let block_t0 = Time::from_secs_f64(self.audio_samples_emitted as f64 / sr_f64);
+            let block_t1 = Time::from_secs_f64(target_samples as f64 / sr_f64);
+
+            if has_audible_audio_in_window(&self.project.timeline, block_t0, block_t1) {
+                media_pool.mix_audio_block(
+                    self.project,
+                    self.settings.sample_rate,
+                    self.audio_samples_emitted,
+                    frame_audio_count,
+                    &mut self.audio_clip_scratch,
+                    &mut self.audio_buf[..needed],
+                )?;
+            } else {
+                self.audio_buf[..needed].fill(0.0);
+            }
+            encoder.write_audio_interleaved(&self.audio_buf[..needed])?;
+            self.audio_samples_emitted = target_samples;
+            media_pool.evict_finished_audio(self.lifetimes, block_t1);
+        }
+
+        if self.progress_tx.is_some() {
+            let done_n = done_idx as u64 + 1;
+            let now = Instant::now();
+            if done_n == 1
+                || done_n >= self.total_frames
+                || now.duration_since(self.last_progress_sent)
+                    >= Duration::from_millis(PROGRESS_THROTTLE_MS)
+            {
+                self.last_progress_sent = now;
+                let frac = done_n as f32 / self.total_frames as f32;
+                let elapsed = self.t_start.elapsed().as_secs_f64();
+                let eta = if done_n > 0 {
+                    elapsed * ((self.total_frames - done_n) as f64 / done_n as f64)
+                } else {
+                    0.0
+                };
+                self.send_progress(done_n, frac, eta, false);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn export_project_sync_inner(
+    project: &Project,
+    settings: &ExportSettings,
+    cancel: &AtomicBool,
+    progress_tx: Option<&Sender<ExportProgress>>,
+    on_progress: Option<&(dyn Fn() + Send + Sync)>,
+) -> Result<(), ExportError> {
+    settings.validate()?;
+    validate_referenced_media(project)?;
+
+    if let Some(parent) = settings.output_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let dur = project.timeline.duration();
+    let total_frames = dur.to_frame_ceil(settings.fps).max(1) as u64;
+
+    let gpu = GpuContext::new_headless()?;
+    let precision = if settings.compact_vram {
+        CompositorPrecision::Compact8Unorm
+    } else {
+        CompositorPrecision::Linear16Float
+    };
+    let mut compositor =
+        Compositor::new_with_precision(gpu.clone(), settings.width, settings.height, precision);
+    let mut yuv_rb = if settings.force_cpu_yuv_readback {
+        None
+    } else {
+        YuvReadback::try_new(&gpu.device)
+    };
+    let mut rgba_rb = RgbaReadback::new();
+    let mut rgba_buf: Vec<u8> = Vec::new();
+    if yuv_rb.is_none() && !settings.force_cpu_yuv_readback {
+        tracing::warn!(
+            "GPU adapter lacks compute storage buffer limits for YuvReadback; falling back to RGBA8 readback + CPU YUV420P conversion"
+        );
+    }
+
+    let codec_cfg = ExportCodecConfig {
+        width: settings.width,
+        height: settings.height,
+        fps: settings.fps,
+        sample_rate: settings.sample_rate,
+        crf: settings.crf,
+        bitrate_kbps: settings.bitrate_kbps,
+        preset: settings.video_preset.clone(),
+        encoder_preference: settings.encoder_preference.clone(),
+    };
+    // Stage into a unique temporary file in the target directory so cancelling or failing never
+    // leaves a corrupted output or overwrites an existing file. Declared before `encoder` so
+    // LIFO drop order closes the encoder file handle before `TempFileGuard` removes it.
+    let temp_path = temp_export_path(&settings.output_path);
+    let mut temp_guard = TempFileGuard::new(temp_path.clone());
+    let mut encoder = Mp4Encoder::create(&temp_path, &codec_cfg)?;
+    let opened_encoder = encoder.encoder_name().to_string();
+    tracing::info!(
+        "starting export {}x{}@{} using {} (hw_decode={})",
+        settings.width,
+        settings.height,
+        settings.fps.as_f64(),
+        opened_encoder,
+        settings.hw_decode,
+    );
+
+    let lifetimes = ExportLifetimes::compute(project);
+    let export_canvas_settings = SequenceSettings {
+        width: settings.width,
+        height: settings.height,
+        fps: settings.fps,
+        sample_rate: settings.sample_rate,
+    };
+    let mut media_pool = ExportMediaPool::default();
+    let mut emitter = FrameEmitter::new(
+        project,
+        settings,
+        &lifetimes,
+        total_frames,
+        opened_encoder,
+        progress_tx,
+        on_progress,
+    );
+    emitter.send_progress(0, 0.0, 0.0, false);
+
+    let mut yuv_planes = Yuv420pPlanes::default();
+    let mut owned_layers: Vec<DecodedLayerMeta> = Vec::with_capacity(8);
+
+    for frame_idx in 0..total_frames {
+        if cancel.load(Ordering::Acquire) {
+            if let Some(rb) = yuv_rb.as_mut() {
+                rb.discard_pending(&gpu);
+            }
+            drop(encoder);
+            return Err(ExportError::Cancelled);
+        }
+
+        if let Some(rb) = yuv_rb.as_mut()
+            && rb.pending_len() >= rb.capacity()
+            && let Some(done_idx) = rb.collect_oldest_into(&gpu, &mut yuv_planes)?
+        {
+            emitter.emit_frame(done_idx, &yuv_planes, &mut encoder, &mut media_pool)?;
+        }
+
+        let t = Time::from_frames(frame_idx as i64, settings.fps);
+        media_pool.collect_frame_layers(
+            project,
+            settings,
+            &export_canvas_settings,
+            &lifetimes,
+            t,
+            &mut owned_layers,
+        )?;
+        let render_layers = build_render_layers(&owned_layers);
 
         if let Some(rb) = yuv_rb.as_mut() {
             compositor.render_and_enqueue_yuv(
@@ -892,20 +1046,10 @@ fn export_project_sync_inner(
                 compositor.render_to_preview(settings.width, settings.height, &render_layers);
             rgba_rb.readback_into(&gpu, tex, settings.width, settings.height, &mut rgba_buf)?;
             rgba8_to_yuv420p_bt709(&rgba_buf, settings.width, settings.height, &mut yuv_planes);
-            emit_frame(
-                frame_idx as i64,
-                &yuv_planes,
-                &mut encoder,
-                &mut audio_decoders,
-                &mut audio_samples_emitted,
-                &mut audio_buf,
-                &mut audio_clip_scratch,
-            )?;
+            emitter.emit_frame(frame_idx as i64, &yuv_planes, &mut encoder, &mut media_pool)?;
         }
 
-        decoders.retain(|id, _| clip_eff_end.get(id).is_some_and(|&end| end > t));
-        images.retain(|id, _| image_last_end.get(id).is_some_and(|&end| end > t));
-        pts_indexes.retain(|key, _| pts_last_end.get(key).is_some_and(|&end| end > t));
+        media_pool.evict_finished_video(&lifetimes, t);
     }
 
     if let Some(rb) = yuv_rb.as_mut() {
@@ -916,15 +1060,7 @@ fn export_project_sync_inner(
                 return Err(ExportError::Cancelled);
             }
             if let Some(done_idx) = rb.collect_oldest_into(&gpu, &mut yuv_planes)? {
-                emit_frame(
-                    done_idx,
-                    &yuv_planes,
-                    &mut encoder,
-                    &mut audio_decoders,
-                    &mut audio_samples_emitted,
-                    &mut audio_buf,
-                    &mut audio_clip_scratch,
-                )?;
+                emitter.emit_frame(done_idx, &yuv_planes, &mut encoder, &mut media_pool)?;
             }
         }
     }
@@ -937,20 +1073,6 @@ fn export_project_sync_inner(
     encoder.finish()?;
     rename_with_retry(&temp_path, &settings.output_path)?;
     temp_guard.disarm();
-
-    if let Some(tx) = progress_tx {
-        let _ = tx.send(ExportProgress {
-            current_frame: total_frames,
-            total_frames,
-            fraction: 1.0,
-            eta_secs: 0.0,
-            encoder_name: Some(opened_encoder),
-            done: true,
-            error: None,
-        });
-        if let Some(cb) = on_progress {
-            cb();
-        }
-    }
+    emitter.send_progress(total_frames, 1.0, 0.0, true);
     Ok(())
 }
