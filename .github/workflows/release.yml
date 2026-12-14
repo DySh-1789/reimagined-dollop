@@ -7,15 +7,53 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v0.1.9)'
+        description: 'Release tag (e.g. v0.2.0)'
         required: true
         type: string
+      source_only:
+        description: 'Only package and upload source archives (skip Windows binary rebuild)'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
 
 jobs:
+  release-source:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+      - name: Package and upload source archives
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="$REF_NAME"
+          fi
+          if ! printf '%s' "$TAG" | grep -Eq '^v[0-9A-Za-z._-]+$'; then
+            echo "Invalid release tag: '$TAG'" >&2
+            exit 1
+          fi
+          git archive --format=zip --prefix="kadr-${TAG}/" -o "kadr-${TAG}-source.zip" HEAD
+          git archive --format=tar.gz --prefix="kadr-${TAG}/" -o "kadr-${TAG}-source.tar.gz" HEAD
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "kadr-${TAG}-source.zip" "kadr-${TAG}-source.tar.gz" --clobber
+          else
+            gh release create "$TAG" "kadr-${TAG}-source.zip" "kadr-${TAG}-source.tar.gz" \
+              --title "Kadr ${TAG}" \
+              --notes "Kadr ${TAG} (Windows x64). Extract all files from kadr-windows-x64.zip into one folder and launch kadr.exe (keep bundled LGPL FFmpeg DLLs next to kadr.exe)."
+          fi
+
   release-windows:
+    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.source_only }}
     runs-on: windows-latest
     env:
       FFMPEG_ARCHIVE_URL: https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/ffmpeg-n9.1-7-gb19b76de55-win64-lgpl-shared-9.1.zip
