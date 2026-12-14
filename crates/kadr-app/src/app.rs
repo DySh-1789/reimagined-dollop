@@ -488,10 +488,10 @@ impl KadrApp {
     }
 
     fn delete_proxy_for(&mut self, media_id: MediaId) {
-        if let Some(asset) = self.project.media.get(media_id) {
-            delete_proxies_for(&asset.path);
+        if let Some(path) = self.project.media.get(media_id).map(|a| a.path.clone()) {
             self.proxy_statuses.remove(&media_id);
             self.playback.set_proxy_path(media_id, None);
+            delete_proxies_for(&path);
             self.set_status(self.lang.t("Proxy deleted", "Прокси удалён"));
         }
     }

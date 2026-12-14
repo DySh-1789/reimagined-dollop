@@ -435,6 +435,7 @@ fn v020_proxy_generation_cache_lookup_and_delete() {
     let frame = dec.decode_at(Time::from_secs_f64(0.25)).unwrap();
     assert_eq!(frame.width, 320);
     assert_eq!(frame.height, 180);
+    drop(dec);
 
     delete_proxies_for(&asset.path);
     assert!(find_existing_proxy(&asset.path).is_none());

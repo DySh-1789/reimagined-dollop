@@ -1126,15 +1126,19 @@ impl PlaybackEngine {
     }
 
     pub fn set_proxy_path(&mut self, media_id: MediaId, path: Option<PathBuf>) {
+        let removing = path.is_none();
         let changed = match path {
             Some(p) => self.proxy_paths.insert(media_id, p.clone()).as_ref() != Some(&p),
             None => self.proxy_paths.remove(&media_id).is_some(),
         };
         if changed && self.use_proxies {
-            if let Some((w, _)) = self.workers.remove(&media_id)
-                && let Some(tx) = &self.reaper_tx
-            {
-                let _ = tx.send(w);
+            if let Some((w, _)) = self.workers.remove(&media_id) {
+                if removing {
+                    // Close the file handle synchronously so callers on Windows can delete the proxy file.
+                    drop(w);
+                } else if let Some(tx) = &self.reaper_tx {
+                    let _ = tx.send(w);
+                }
             }
             self.pts_indexes.remove(&media_id);
             self.frame_cache.lock().clear();
