@@ -30,6 +30,7 @@ where
     let mut decoder = codec::context::Context::from_parameters(stream.parameters())?
         .decoder()
         .audio()?;
+    crate::pts_index::discard_other_streams(&mut ictx, stream_index);
 
     let in_layout = resolve_channel_layout(decoder.channel_layout(), decoder.channels());
     let in_rate = decoder.rate().max(1);
@@ -46,9 +47,10 @@ where
     let mut in_frame = frame::Audio::empty();
     let mut dst_cap: usize = 0;
     let mut dst_frame = frame::Audio::empty();
+    let mut pkt = ffmpeg_next::Packet::empty();
 
-    for (st, pkt) in ictx.packets() {
-        if st.index() != stream_index {
+    while pkt.read(&mut ictx).is_ok() {
+        if pkt.stream() != stream_index {
             continue;
         }
         if decoder.send_packet(&pkt).is_err() {
@@ -63,6 +65,8 @@ where
             in_layout,
             in_rate,
             target_rate,
+            ChannelLayout::STEREO,
+            2,
             &mut on_chunk,
         );
     }
@@ -77,6 +81,8 @@ where
         in_layout,
         in_rate,
         target_rate,
+        ChannelLayout::STEREO,
+        2,
         &mut on_chunk,
     );
 
@@ -93,6 +99,102 @@ where
                 }
                 let plane = flush_frame.plane::<f32>(0);
                 on_chunk(&plane[..n * 2]);
+            }
+            Err(_) => break,
+        }
+    }
+
+    Ok(())
+}
+
+/// Streams mono `f32` samples at the stream's native sample rate (no frequency resampling)
+/// for fast waveform peak extraction. Passes `(native_rate, mono_samples)` to `on_chunk`.
+pub(crate) fn decode_audio_mono_native_streaming<F>(
+    path: &Path,
+    stream_index: usize,
+    mut on_chunk: F,
+) -> Result<(), MediaError>
+where
+    F: FnMut(u32, &[f32]),
+{
+    crate::init();
+    let mut ictx = format::input(path)?;
+    let stream = ictx
+        .stream(stream_index)
+        .ok_or(MediaError::InvalidStream(stream_index))?;
+    let mut decoder = codec::context::Context::from_parameters(stream.parameters())?
+        .decoder()
+        .audio()?;
+    crate::pts_index::discard_other_streams(&mut ictx, stream_index);
+
+    let in_layout = resolve_channel_layout(decoder.channel_layout(), decoder.channels());
+    let native_rate = decoder.rate().max(1);
+
+    let mut resampler = software::resampling::Context::get(
+        decoder.format(),
+        in_layout,
+        native_rate,
+        format::Sample::F32(format::sample::Type::Packed),
+        ChannelLayout::MONO,
+        native_rate,
+    )?;
+
+    let mut in_frame = frame::Audio::empty();
+    let mut dst_cap: usize = 0;
+    let mut dst_frame = frame::Audio::empty();
+    let mut pkt = ffmpeg_next::Packet::empty();
+    let mut emit = |samples: &[f32]| on_chunk(native_rate, samples);
+
+    while pkt.read(&mut ictx).is_ok() {
+        if pkt.stream() != stream_index {
+            continue;
+        }
+        if decoder.send_packet(&pkt).is_err() {
+            continue;
+        }
+        drain_audio_frames(
+            &mut decoder,
+            &mut resampler,
+            &mut in_frame,
+            &mut dst_frame,
+            &mut dst_cap,
+            in_layout,
+            native_rate,
+            native_rate,
+            ChannelLayout::MONO,
+            1,
+            &mut emit,
+        );
+    }
+
+    let _ = decoder.send_eof();
+    drain_audio_frames(
+        &mut decoder,
+        &mut resampler,
+        &mut in_frame,
+        &mut dst_frame,
+        &mut dst_cap,
+        in_layout,
+        native_rate,
+        native_rate,
+        ChannelLayout::MONO,
+        1,
+        &mut emit,
+    );
+
+    let mut flush_frame = frame::Audio::empty();
+    loop {
+        flush_frame.set_format(format::Sample::F32(format::sample::Type::Packed));
+        flush_frame.set_channel_layout(ChannelLayout::MONO);
+        flush_frame.set_rate(native_rate);
+        match resampler.flush(&mut flush_frame) {
+            Ok(Some(_)) | Ok(None) => {
+                let n = flush_frame.samples();
+                if n == 0 {
+                    break;
+                }
+                let plane = flush_frame.plane::<f32>(0);
+                emit(&plane[..n]);
             }
             Err(_) => break,
         }
@@ -144,6 +246,8 @@ fn drain_audio_frames<F>(
     fallback_layout: ChannelLayout,
     in_rate: u32,
     target_rate: u32,
+    out_layout: ChannelLayout,
+    out_channels: usize,
     on_chunk: &mut F,
 ) where
     F: FnMut(&[f32]),
@@ -175,7 +279,7 @@ fn drain_audio_frames<F>(
                 frame_layout,
                 frame_rate,
                 format::Sample::F32(format::sample::Type::Packed),
-                ChannelLayout::STEREO,
+                out_layout,
                 target_rate,
             )
         {
@@ -187,7 +291,7 @@ fn drain_audio_frames<F>(
             *dst_frame = frame::Audio::new(
                 format::Sample::F32(format::sample::Type::Packed),
                 est_samples,
-                ChannelLayout::STEREO,
+                out_layout,
             );
             *dst_cap = est_samples;
         } else {
@@ -204,7 +308,7 @@ fn drain_audio_frames<F>(
                 let n = dst_frame.samples();
                 if n > 0 {
                     let plane = dst_frame.plane::<f32>(0);
-                    on_chunk(&plane[..n * 2]);
+                    on_chunk(&plane[..n * out_channels]);
                 }
             }
             Err(e) => {
@@ -242,6 +346,7 @@ pub struct StreamingAudioDecoder {
     in_rate: u32,
     target_rate: u32,
     resampler: software::resampling::Context,
+    pkt: ffmpeg_next::Packet,
     in_frame: frame::Audio,
     dst_frame: frame::Audio,
     dst_cap: usize,
@@ -261,7 +366,7 @@ pub struct StreamingAudioDecoder {
 impl StreamingAudioDecoder {
     pub fn open(path: &Path, stream_index: usize, target_rate: u32) -> Result<Self, MediaError> {
         crate::init();
-        let ictx = format::input(path)?;
+        let mut ictx = format::input(path)?;
         let stream = ictx
             .stream(stream_index)
             .ok_or(MediaError::InvalidStream(stream_index))?;
@@ -269,6 +374,7 @@ impl StreamingAudioDecoder {
         let decoder = codec::context::Context::from_parameters(stream.parameters())?
             .decoder()
             .audio()?;
+        crate::pts_index::discard_other_streams(&mut ictx, stream_index);
         let in_format = decoder.format();
         let in_layout = resolve_channel_layout(decoder.channel_layout(), decoder.channels());
         let in_rate = decoder.rate().max(1);
@@ -291,6 +397,7 @@ impl StreamingAudioDecoder {
             in_rate,
             target_rate,
             resampler,
+            pkt: ffmpeg_next::Packet::empty(),
             in_frame: frame::Audio::empty(),
             dst_frame: frame::Audio::empty(),
             dst_cap: 0,
@@ -345,14 +452,13 @@ impl StreamingAudioDecoder {
             return false;
         }
         loop {
-            let mut pkt = ffmpeg_next::Packet::empty();
-            match pkt.read(&mut self.ictx) {
+            match self.pkt.read(&mut self.ictx) {
                 Ok(()) => {
-                    if pkt.stream() != self.stream_index {
+                    if self.pkt.stream() != self.stream_index {
                         continue;
                     }
-                    self.last_pkt_ts = pkt.pts().or_else(|| pkt.dts());
-                    if self.decoder.send_packet(&pkt).is_err() {
+                    self.last_pkt_ts = self.pkt.pts().or_else(|| self.pkt.dts());
+                    if self.decoder.send_packet(&self.pkt).is_err() {
                         continue;
                     }
                     self.drain_into_buf();

@@ -1,7 +1,10 @@
 use kadr_core::Project;
-use kadr_export::{ExportHandle, ExportPreset, ExportProgress, ExportSettings, spawn_export};
+use kadr_export::{
+    ExportHandle, ExportPreset, ExportProgress, ExportSettings, spawn_export_with_repaint,
+};
 use kadr_media::available_h264_encoders;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExportDialogEvent {
@@ -126,7 +129,9 @@ pub fn show(
         });
     }
     if is_running {
-        ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        // Export thread wakes the UI immediately on throttled progress/completion/error events;
+        // keep a low-frequency 500ms fallback only to observe unexpected thread termination.
+        ctx.request_repaint_after(std::time::Duration::from_millis(500));
     }
 
     let mut close_requested = false;
@@ -293,7 +298,14 @@ pub fn show(
                         cfg.encoder_preference = pref;
                         dlg.active_encoder_name = None;
                         dlg.last_progress = None;
-                        dlg.active_export = Some(spawn_export(project.clone(), cfg));
+                        let repaint_ctx = ctx.clone();
+                        let on_progress: Arc<dyn Fn() + Send + Sync> =
+                            Arc::new(move || repaint_ctx.request_repaint());
+                        dlg.active_export = Some(spawn_export_with_repaint(
+                            project.clone(),
+                            cfg,
+                            Some(on_progress),
+                        ));
                         dlg.was_running = true;
                         event = ExportDialogEvent::Started;
                     }

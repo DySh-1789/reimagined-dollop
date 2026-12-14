@@ -19,6 +19,14 @@ impl PreviewQuality {
         }
     }
 
+    pub const fn decode_scale_div(self) -> u32 {
+        match self {
+            Self::Full => 1,
+            Self::Half => 2,
+            Self::Quarter => 4,
+        }
+    }
+
     pub const fn label(self) -> &'static str {
         match self {
             Self::Full => "Full",

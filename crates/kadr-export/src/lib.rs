@@ -1,13 +1,16 @@
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use kadr_audio::render_timeline_audio_block_streaming;
-use kadr_core::{ActiveVideoSource, ClipId, MediaId, Project, Rational, Time, VideoFrame};
+use kadr_core::{
+    ActiveVideoSource, ClipId, MediaId, Project, Rational, SequenceSettings, Time, VideoFrame,
+    is_opaque_fullscreen_geometry,
+};
 use kadr_media::{
     ExportCodecConfig, MediaError, Mp4Encoder, PtsIndex, StreamingAudioDecoder, VideoDecoder,
     load_image_frame_capped,
 };
 use kadr_render::{
     Compositor, CompositorPrecision, GpuContext, LayerClipInput, RenderError, RenderLayer,
-    Yuv420pPlanes, YuvReadback, readback_rgba8, rgba8_to_yuv420p_bt709,
+    RgbaReadback, Yuv420pPlanes, YuvReadback, rgba8_to_yuv420p_bt709,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -16,6 +19,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use thiserror::Error;
+
+const PROGRESS_THROTTLE_MS: u64 = 66;
 
 static EXPORT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -224,6 +229,14 @@ impl ExportHandle {
 }
 
 pub fn spawn_export(project: Project, settings: ExportSettings) -> ExportHandle {
+    spawn_export_with_repaint(project, settings, None)
+}
+
+pub fn spawn_export_with_repaint(
+    project: Project,
+    settings: ExportSettings,
+    on_progress: Option<Arc<dyn Fn() + Send + Sync>>,
+) -> ExportHandle {
     let (tx, rx) = unbounded();
     let cancel = Arc::new(AtomicBool::new(false));
     let cancel_bg = Arc::clone(&cancel);
@@ -231,7 +244,13 @@ pub fn spawn_export(project: Project, settings: ExportSettings) -> ExportHandle 
     let join = thread::Builder::new()
         .name("kadr-export".into())
         .spawn(move || {
-            let res = export_project_sync(&project, &settings, &cancel_bg, Some(&tx));
+            let res = export_project_sync_inner(
+                &project,
+                &settings,
+                &cancel_bg,
+                Some(&tx),
+                on_progress.as_deref(),
+            );
             if let Err(ref e) = res {
                 let _ = tx.send(ExportProgress {
                     current_frame: 0,
@@ -242,6 +261,9 @@ pub fn spawn_export(project: Project, settings: ExportSettings) -> ExportHandle 
                     done: true,
                     error: Some(e.to_string()),
                 });
+                if let Some(cb) = &on_progress {
+                    cb();
+                }
             }
             res
         })
@@ -259,6 +281,61 @@ pub fn export_project_sync(
     settings: &ExportSettings,
     cancel: &AtomicBool,
     progress_tx: Option<&Sender<ExportProgress>>,
+) -> Result<(), ExportError> {
+    export_project_sync_inner(project, settings, cancel, progress_tx, None)
+}
+
+enum DecodedLayerMeta {
+    Single {
+        frame: Arc<VideoFrame>,
+        transform: kadr_core::Transform,
+        base_rot: i32,
+        opacity: f32,
+        color_adjust: (f32, f32, f32),
+    },
+    Transition {
+        left_frame: Arc<VideoFrame>,
+        left_transform: kadr_core::Transform,
+        left_rot: i32,
+        left_opacity: f32,
+        left_color: (f32, f32, f32),
+        right_frame: Arc<VideoFrame>,
+        right_transform: kadr_core::Transform,
+        right_rot: i32,
+        right_opacity: f32,
+        right_color: (f32, f32, f32),
+        progress: f32,
+        kind: kadr_core::TransitionKind,
+    },
+}
+
+fn has_audible_audio_in_window(
+    timeline: &kadr_core::Timeline,
+    block_t0: Time,
+    block_t1: Time,
+) -> bool {
+    for trk in timeline.audible_audio_tracks() {
+        let max_tr_pad = trk
+            .transitions
+            .iter()
+            .map(|tr| tr.duration)
+            .max()
+            .unwrap_or(Time::ZERO);
+        let search_t0 = Time(block_t0.0.saturating_sub(max_tr_pad.0));
+        let search_t1 = Time(block_t1.0.saturating_add(max_tr_pad.0));
+        if !trk.visible_clip_range(search_t0, search_t1).is_empty() {
+            return true;
+        }
+    }
+    false
+}
+
+fn export_project_sync_inner(
+    project: &Project,
+    settings: &ExportSettings,
+    cancel: &AtomicBool,
+    progress_tx: Option<&Sender<ExportProgress>>,
+    on_progress: Option<&(dyn Fn() + Send + Sync)>,
 ) -> Result<(), ExportError> {
     // Verify all referenced timeline media assets and files exist before starting GPU/encoder setup.
     for trk in project
@@ -300,6 +377,8 @@ pub fn export_project_sync(
     let mut compositor =
         Compositor::new_with_precision(gpu.clone(), settings.width, settings.height, precision);
     let mut yuv_rb = YuvReadback::try_new(&gpu.device);
+    let mut rgba_rb = RgbaReadback::new();
+    let mut rgba_buf: Vec<u8> = Vec::new();
     if yuv_rb.is_none() {
         tracing::warn!(
             "GPU adapter lacks compute storage buffer limits for YuvReadback; falling back to RGBA8 readback + CPU YUV420P conversion"
@@ -340,6 +419,9 @@ pub fn export_project_sync(
             done: false,
             error: None,
         });
+        if let Some(cb) = on_progress {
+            cb();
+        }
     }
 
     // Compute effective end times for visible video clips, images, PTS indexes, and audible audio clips so
@@ -398,6 +480,13 @@ pub fn export_project_sync(
         }
     }
 
+    let export_canvas_settings = SequenceSettings {
+        width: settings.width,
+        height: settings.height,
+        fps: settings.fps,
+        sample_rate: settings.sample_rate,
+    };
+
     // Lazily opened clip-keyed decoders & images (supports same-file transitions without ping-pong
     // and keeps peak RAM constant regardless of timeline length or media pool size).
     let mut images: HashMap<MediaId, Arc<VideoFrame>> = HashMap::new();
@@ -406,97 +495,118 @@ pub fn export_project_sync(
     let mut audio_decoders: HashMap<ClipId, StreamingAudioDecoder> = HashMap::new();
 
     let t_start = Instant::now();
+    let mut last_progress_sent = Instant::now()
+        .checked_sub(Duration::from_millis(PROGRESS_THROTTLE_MS))
+        .unwrap_or_else(Instant::now);
     let mut audio_samples_emitted: u64 = 0;
     let mut audio_buf: Vec<f32> = Vec::new();
     let mut audio_clip_scratch: Vec<f32> = Vec::new();
     let mut yuv_planes = Yuv420pPlanes::default();
+    let mut owned_layers: Vec<DecodedLayerMeta> = Vec::with_capacity(8);
     let fps_f64 = settings.fps.as_f64();
+    let sr_f64 = settings.sample_rate as f64;
 
-    let emit_frame = |done_idx: i64,
-                      planes: &Yuv420pPlanes,
-                      encoder: &mut Mp4Encoder,
-                      audio_decoders: &mut HashMap<ClipId, StreamingAudioDecoder>,
-                      audio_samples_emitted: &mut u64,
-                      audio_buf: &mut Vec<f32>,
-                      audio_clip_scratch: &mut Vec<f32>|
+    let mut emit_frame = |done_idx: i64,
+                          planes: &Yuv420pPlanes,
+                          encoder: &mut Mp4Encoder,
+                          audio_decoders: &mut HashMap<ClipId, StreamingAudioDecoder>,
+                          audio_samples_emitted: &mut u64,
+                          audio_buf: &mut Vec<f32>,
+                          audio_clip_scratch: &mut Vec<f32>|
      -> Result<(), ExportError> {
         encoder.write_video_yuv420(&planes.y, &planes.u, &planes.v, done_idx)?;
 
-        let target_samples =
-            (((done_idx as u64 + 1) as f64 / fps_f64) * settings.sample_rate as f64).round() as u64;
+        let target_samples = (((done_idx as u64 + 1) as f64 / fps_f64) * sr_f64).round() as u64;
         let frame_audio_count = target_samples.saturating_sub(*audio_samples_emitted) as usize;
         if frame_audio_count > 0 {
-            audio_buf.resize(frame_audio_count * 2, 0.0);
-            let mut audio_err: Option<ExportError> = None;
-            render_timeline_audio_block_streaming(
-                &project.timeline,
-                settings.sample_rate,
-                *audio_samples_emitted,
-                frame_audio_count,
-                audio_clip_scratch,
-                |clip_id, media_id, s_min, win_frames, dst| {
-                    if audio_err.is_some() {
-                        return false;
-                    }
-                    let Some(asset) = project.media.get(media_id) else {
-                        return false;
-                    };
-                    let Some(a) = &asset.audio else {
-                        return false;
-                    };
-                    let dec = match audio_decoders.entry(clip_id) {
-                        std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                        std::collections::hash_map::Entry::Vacant(v) => {
-                            match StreamingAudioDecoder::open(
-                                &asset.path,
-                                a.stream_index.0,
-                                settings.sample_rate,
-                            ) {
-                                Ok(d) => v.insert(d),
-                                Err(e) => {
-                                    audio_err = Some(ExportError::Media(e));
-                                    return false;
+            let needed = frame_audio_count * 2;
+            audio_buf.resize(needed, 0.0);
+            let block_t0 = Time::from_secs_f64(*audio_samples_emitted as f64 / sr_f64);
+            let block_t1 = Time::from_secs_f64(target_samples as f64 / sr_f64);
+
+            if has_audible_audio_in_window(&project.timeline, block_t0, block_t1) {
+                let mut audio_err: Option<ExportError> = None;
+                render_timeline_audio_block_streaming(
+                    &project.timeline,
+                    settings.sample_rate,
+                    *audio_samples_emitted,
+                    frame_audio_count,
+                    audio_clip_scratch,
+                    |clip_id, media_id, s_min, win_frames, dst| {
+                        if audio_err.is_some() {
+                            return false;
+                        }
+                        let Some(asset) = project.media.get(media_id) else {
+                            return false;
+                        };
+                        let Some(a) = &asset.audio else {
+                            return false;
+                        };
+                        let dec = match audio_decoders.entry(clip_id) {
+                            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                            std::collections::hash_map::Entry::Vacant(v) => {
+                                match StreamingAudioDecoder::open(
+                                    &asset.path,
+                                    a.stream_index.0,
+                                    settings.sample_rate,
+                                ) {
+                                    Ok(d) => v.insert(d),
+                                    Err(e) => {
+                                        audio_err = Some(ExportError::Media(e));
+                                        return false;
+                                    }
                                 }
                             }
-                        }
-                    };
-                    dec.read_frames(s_min, win_frames, dst);
-                    true
-                },
-                audio_buf,
-            );
-            if let Some(err) = audio_err {
-                return Err(err);
+                        };
+                        dec.read_frames(s_min, win_frames, dst);
+                        true
+                    },
+                    audio_buf,
+                );
+                if let Some(err) = audio_err {
+                    return Err(err);
+                }
+            } else {
+                audio_buf[..needed].fill(0.0);
             }
-            encoder.write_audio_interleaved(&audio_buf[..frame_audio_count * 2])?;
+            encoder.write_audio_interleaved(&audio_buf[..needed])?;
             *audio_samples_emitted = target_samples;
-            let block_t_end =
-                Time::from_secs_f64(target_samples as f64 / settings.sample_rate as f64);
             audio_decoders.retain(|id, _| {
                 audio_clip_eff_end
                     .get(id)
-                    .is_some_and(|&end| end > block_t_end)
+                    .is_some_and(|&end| end > block_t1)
             });
         }
 
         if let Some(tx) = progress_tx {
             let done_n = done_idx as u64 + 1;
-            let frac = done_n as f32 / total_frames as f32;
-            let elapsed = t_start.elapsed().as_secs_f64();
-            let eta = if done_n > 0 {
-                elapsed * ((total_frames - done_n) as f64 / done_n as f64)
-            } else {
-                0.0
-            };
-            let _ = tx.send(ExportProgress {
-                current_frame: done_n,
-                total_frames,
-                fraction: frac,
-                eta_secs: eta,
-                encoder_name: Some(opened_encoder.clone()),
-                done: false,
-                error: None,
-            });
+            let now = Instant::now();
+            if done_n == 1
+                || done_n >= total_frames
+                || now.duration_since(last_progress_sent)
+                    >= Duration::from_millis(PROGRESS_THROTTLE_MS)
+            {
+                last_progress_sent = now;
+                let frac = done_n as f32 / total_frames as f32;
+                let elapsed = t_start.elapsed().as_secs_f64();
+                let eta = if done_n > 0 {
+                    elapsed * ((total_frames - done_n) as f64 / done_n as f64)
+                } else {
+                    0.0
+                };
+                let _ = tx.send(ExportProgress {
+                    current_frame: done_n,
+                    total_frames,
+                    fraction: frac,
+                    eta_secs: eta,
+                    encoder_name: Some(opened_encoder.clone()),
+                    done: false,
+                    error: None,
+                });
+                if let Some(cb) = on_progress {
+                    cb();
+                }
+            }
         }
         Ok(())
     };
@@ -527,30 +637,6 @@ pub fn export_project_sync(
 
         let t = Time::from_frames(frame_idx as i64, settings.fps);
         let active_layers = project.timeline.active_video_layers_at(t);
-
-        enum DecodedLayerMeta {
-            Single {
-                frame: Arc<VideoFrame>,
-                transform: kadr_core::Transform,
-                base_rot: i32,
-                opacity: f32,
-                color_adjust: (f32, f32, f32),
-            },
-            Transition {
-                left_frame: Arc<VideoFrame>,
-                left_transform: kadr_core::Transform,
-                left_rot: i32,
-                left_opacity: f32,
-                left_color: (f32, f32, f32),
-                right_frame: Arc<VideoFrame>,
-                right_transform: kadr_core::Transform,
-                right_rot: i32,
-                right_opacity: f32,
-                right_color: (f32, f32, f32),
-                progress: f32,
-                kind: kadr_core::TransitionKind,
-            },
-        }
 
         let mut fetch_frame = |clip: &kadr_core::Clip,
                                src_t: Time|
@@ -599,8 +685,10 @@ pub fn export_project_sync(
             }
         };
 
-        let mut owned_layers = Vec::with_capacity(active_layers.len());
-        for layer in active_layers {
+        // Top-to-bottom occlusion culling: skip decoding and compositing lower tracks hidden
+        // behind an opaque fullscreen upper clip, then reverse back to bottom-to-top order.
+        owned_layers.clear();
+        for layer in active_layers.into_iter().rev() {
             match layer.source {
                 ActiveVideoSource::Single { clip, source_time } => {
                     if let Some((frame, base_rot)) = fetch_frame(clip, source_time)? {
@@ -611,6 +699,11 @@ pub fn export_project_sync(
                             opacity: clip.opacity,
                             color_adjust: clip.color_adjust(),
                         });
+                        if let Some(asset) = project.media.get(clip.source)
+                            && is_opaque_fullscreen_geometry(clip, asset, &export_canvas_settings)
+                        {
+                            break;
+                        }
                     }
                 }
                 ActiveVideoSource::Transition {
@@ -664,6 +757,7 @@ pub fn export_project_sync(
                 }
             }
         }
+        owned_layers.reverse();
 
         let render_layers: Vec<RenderLayer<'_>> = owned_layers
             .iter()
@@ -716,19 +810,18 @@ pub fn export_project_sync(
             .collect();
 
         if let Some(rb) = yuv_rb.as_mut() {
-            compositor.render_linear(settings.width, settings.height, &render_layers);
-            rb.enqueue_convert(
-                &gpu,
-                compositor.linear_view(),
+            compositor.render_and_enqueue_yuv(
+                rb,
                 settings.width,
                 settings.height,
+                &render_layers,
                 frame_idx as i64,
             )?;
         } else {
             let (tex, _) =
                 compositor.render_to_preview(settings.width, settings.height, &render_layers);
-            let rgba = readback_rgba8(&gpu, tex, settings.width, settings.height)?;
-            rgba8_to_yuv420p_bt709(&rgba, settings.width, settings.height, &mut yuv_planes);
+            rgba_rb.readback_into(&gpu, tex, settings.width, settings.height, &mut rgba_buf)?;
+            rgba8_to_yuv420p_bt709(&rgba_buf, settings.width, settings.height, &mut yuv_planes);
             emit_frame(
                 frame_idx as i64,
                 &yuv_planes,
@@ -785,6 +878,9 @@ pub fn export_project_sync(
             done: true,
             error: None,
         });
+        if let Some(cb) = on_progress {
+            cb();
+        }
     }
     Ok(())
 }

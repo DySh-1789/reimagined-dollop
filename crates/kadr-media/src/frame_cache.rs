@@ -1,6 +1,7 @@
 use kadr_core::{MediaId, Time, VideoFrame};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const DEFAULT_CACHE_MAX_BYTES: usize = 256 * 1024 * 1024; // 256 MiB
 
@@ -8,6 +9,7 @@ pub struct FrameCache {
     by_media: HashMap<MediaId, BTreeMap<i64, (Arc<VideoFrame>, u64)>>,
     lru: VecDeque<(MediaId, i64, u64)>,
     next_gen: u64,
+    write_gen: Arc<AtomicU64>,
     entry_count: usize,
     total_bytes: usize,
     max_bytes: usize,
@@ -25,10 +27,16 @@ impl FrameCache {
             by_media: HashMap::new(),
             lru: VecDeque::new(),
             next_gen: 0,
+            write_gen: Arc::new(AtomicU64::new(0)),
             entry_count: 0,
             total_bytes: 0,
             max_bytes: max_bytes.max(1024 * 1024),
         }
+    }
+
+    /// Lock-free generation counter bumped whenever frames are inserted, evicted by media, or cleared.
+    pub fn write_gen(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.write_gen)
     }
 
     pub fn total_bytes(&self) -> usize {
@@ -79,6 +87,7 @@ impl FrameCache {
         }
         self.total_bytes += bytes;
         self.lru.push_back((media_id, pts_ticks, entry_gen));
+        self.write_gen.fetch_add(1, Ordering::Release);
 
         self.evict_to_budget();
         self.compact_lru_if_needed();
@@ -132,6 +141,7 @@ impl FrameCache {
     }
 
     pub fn retain_media(&mut self, active: &HashSet<MediaId>) {
+        let before = self.entry_count;
         self.by_media.retain(|id, map| {
             if active.contains(id) {
                 true
@@ -144,6 +154,9 @@ impl FrameCache {
             }
         });
         self.lru.retain(|(id, _, _)| active.contains(id));
+        if self.entry_count != before {
+            self.write_gen.fetch_add(1, Ordering::Release);
+        }
     }
 
     pub fn clear(&mut self) {
@@ -152,6 +165,7 @@ impl FrameCache {
         self.entry_count = 0;
         self.total_bytes = 0;
         self.next_gen = 0;
+        self.write_gen.fetch_add(1, Ordering::Release);
     }
 
     fn compact_lru_if_needed(&mut self) {

@@ -79,12 +79,35 @@ impl Track {
         }
     }
 
+    #[inline]
     pub fn duration(&self) -> Time {
         self.clips
-            .iter()
+            .last()
             .map(Clip::timeline_end)
-            .max()
             .unwrap_or(Time::ZERO)
+    }
+
+    /// Returns the index of the clip covering `t` in `O(log C)` time (clips are sorted and non-overlapping).
+    #[inline]
+    pub fn clip_index_at(&self, t: Time) -> Option<usize> {
+        let pos = self.clips.partition_point(|c| c.timeline_start <= t);
+        if pos == 0 {
+            return None;
+        }
+        let idx = pos - 1;
+        if self.clips[idx].contains(t) {
+            Some(idx)
+        } else {
+            None
+        }
+    }
+
+    /// Returns the half-open slice index range `start_idx..end_idx` of clips overlapping `[t_start, t_end)`.
+    #[inline]
+    pub fn visible_clip_range(&self, t_start: Time, t_end: Time) -> std::ops::Range<usize> {
+        let first = self.clips.partition_point(|c| c.timeline_end() <= t_start);
+        let last = self.clips.partition_point(|c| c.timeline_start < t_end);
+        first..last.max(first)
     }
 
     pub fn find_clip(&self, id: ClipId) -> Option<&Clip> {
@@ -324,95 +347,126 @@ impl Timeline {
     }
 
     /// Returns active video layers in bottom-to-top compositing order (`V1` -> `V2` -> ...).
+    /// Runs in `O(log C)` per track using binary search over sorted clips.
     pub fn active_video_layers_at(&self, t: Time) -> Vec<ActiveVideoLayer<'_>> {
         let any_solo = self.video_tracks.iter().any(|trk| trk.solo);
-        let mut layers = Vec::new();
+        let mut layers = Vec::with_capacity(self.video_tracks.len());
 
         for trk in &self.video_tracks {
             if trk.muted || (any_solo && !trk.solo) {
                 continue;
             }
-            let mut matched_tr = None;
-            for tr in &trk.transitions {
-                if let Some(li) = trk.clips.iter().position(|c| c.id == tr.left)
-                    && let Some(right) = trk.clips.get(li + 1)
-                    && right.id == tr.right
-                {
-                    let left = &trk.clips[li];
-                    let (start, end) = tr.span_at_junction(left.timeline_end());
-                    if t >= start && t < end {
-                        let progress =
-                            ((t - start).0 as f32 / tr.duration.0 as f32).clamp(0.0, 1.0);
-                        matched_tr = Some(ActiveVideoLayer {
-                            track_id: trk.id,
-                            source: ActiveVideoSource::Transition {
-                                left_clip: left,
-                                left_source_time: left.timeline_to_source(t),
-                                right_clip: right,
-                                right_source_time: right.timeline_to_source(t),
-                                progress,
-                                kind: tr.kind,
-                            },
-                        });
-                        break;
+            let Some(idx) = trk.clip_index_at(t) else {
+                continue;
+            };
+            let clip = &trk.clips[idx];
+
+            // A transition spanning `t` can only sit at the left junction `(idx-1, idx)` or
+            // right junction `(idx, idx+1)` of the clip covering `t`.
+            if !trk.transitions.is_empty() {
+                let mut matched = None;
+                for tr in &trk.transitions {
+                    let pair = if idx > 0 && tr.left == trk.clips[idx - 1].id && tr.right == clip.id
+                    {
+                        Some((&trk.clips[idx - 1], clip))
+                    } else if idx + 1 < trk.clips.len()
+                        && tr.left == clip.id
+                        && tr.right == trk.clips[idx + 1].id
+                    {
+                        Some((clip, &trk.clips[idx + 1]))
+                    } else {
+                        None
+                    };
+                    if let Some((left, right)) = pair {
+                        let (start, end) = tr.span_at_junction(left.timeline_end());
+                        if t >= start && t < end {
+                            let progress =
+                                ((t - start).0 as f32 / tr.duration.0 as f32).clamp(0.0, 1.0);
+                            matched = Some(ActiveVideoLayer {
+                                track_id: trk.id,
+                                source: ActiveVideoSource::Transition {
+                                    left_clip: left,
+                                    left_source_time: left.timeline_to_source(t),
+                                    right_clip: right,
+                                    right_source_time: right.timeline_to_source(t),
+                                    progress,
+                                    kind: tr.kind,
+                                },
+                            });
+                            break;
+                        }
                     }
                 }
+                if let Some(layer) = matched {
+                    layers.push(layer);
+                    continue;
+                }
             }
-            if let Some(layer) = matched_tr {
-                layers.push(layer);
-                continue;
-            }
-            if let Some(clip) = trk.clips.iter().find(|c| c.contains(t)) {
-                layers.push(ActiveVideoLayer {
-                    track_id: trk.id,
-                    source: ActiveVideoSource::Single {
-                        clip,
-                        source_time: clip.timeline_to_source(t),
-                    },
-                });
-            }
+
+            layers.push(ActiveVideoLayer {
+                track_id: trk.id,
+                source: ActiveVideoSource::Single {
+                    clip,
+                    source_time: clip.timeline_to_source(t),
+                },
+            });
         }
 
         layers
     }
 
     /// Returns active audio clips at timestamp `t` (respecting mute/solo and crossfades).
+    /// Runs in `O(log C)` per track using binary search over sorted clips.
     pub fn active_audio_clips_at(&self, t: Time) -> Vec<ActiveAudioClip<'_>> {
         let any_solo = self.audio_tracks.iter().any(|trk| trk.solo);
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(self.audio_tracks.len());
 
         for trk in &self.audio_tracks {
             if trk.muted || (any_solo && !trk.solo) {
                 continue;
             }
+            let Some(idx) = trk.clip_index_at(t) else {
+                continue;
+            };
+            let clip = &trk.clips[idx];
+
             let mut matched_tr = false;
-            for tr in &trk.transitions {
-                if let Some(li) = trk.clips.iter().position(|c| c.id == tr.left)
-                    && let Some(right) = trk.clips.get(li + 1)
-                    && right.id == tr.right
-                {
-                    let left = &trk.clips[li];
-                    let (start, end) = tr.span_at_junction(left.timeline_end());
-                    if t >= start && t < end {
-                        let p = ((t - start).0 as f32 / tr.duration.0 as f32).clamp(0.0, 1.0);
-                        out.push(ActiveAudioClip {
-                            track_id: trk.id,
-                            clip: left,
-                            source_time: left.timeline_to_source(t),
-                            crossfade_gain: (1.0 - p).sqrt(),
-                        });
-                        out.push(ActiveAudioClip {
-                            track_id: trk.id,
-                            clip: right,
-                            source_time: right.timeline_to_source(t),
-                            crossfade_gain: p.sqrt(),
-                        });
-                        matched_tr = true;
-                        break;
+            if !trk.transitions.is_empty() {
+                for tr in &trk.transitions {
+                    let pair = if idx > 0 && tr.left == trk.clips[idx - 1].id && tr.right == clip.id
+                    {
+                        Some((&trk.clips[idx - 1], clip))
+                    } else if idx + 1 < trk.clips.len()
+                        && tr.left == clip.id
+                        && tr.right == trk.clips[idx + 1].id
+                    {
+                        Some((clip, &trk.clips[idx + 1]))
+                    } else {
+                        None
+                    };
+                    if let Some((left, right)) = pair {
+                        let (start, end) = tr.span_at_junction(left.timeline_end());
+                        if t >= start && t < end {
+                            let p = ((t - start).0 as f32 / tr.duration.0 as f32).clamp(0.0, 1.0);
+                            out.push(ActiveAudioClip {
+                                track_id: trk.id,
+                                clip: left,
+                                source_time: left.timeline_to_source(t),
+                                crossfade_gain: (1.0 - p).sqrt(),
+                            });
+                            out.push(ActiveAudioClip {
+                                track_id: trk.id,
+                                clip: right,
+                                source_time: right.timeline_to_source(t),
+                                crossfade_gain: p.sqrt(),
+                            });
+                            matched_tr = true;
+                            break;
+                        }
                     }
                 }
             }
-            if !matched_tr && let Some(clip) = trk.clips.iter().find(|c| c.contains(t)) {
+            if !matched_tr {
                 out.push(ActiveAudioClip {
                     track_id: trk.id,
                     clip,
@@ -439,4 +493,38 @@ impl Timeline {
             .iter()
             .filter(move |trk| !trk.muted && (!any_solo || trk.solo))
     }
+}
+
+/// Returns `true` when an opaque, axis-aligned video clip completely covers the canvas
+/// (`[-1, 1] x [-1, 1]` NDC) so all lower video tracks are fully occluded.
+pub fn is_opaque_fullscreen_geometry(
+    clip: &Clip,
+    asset: &crate::media::MediaAsset,
+    settings: &crate::project::SequenceSettings,
+) -> bool {
+    if clip.opacity < 1.0 - 1e-4 || asset.is_image {
+        return false;
+    }
+    if clip.transform.rotation_deg.abs() > 1e-3 {
+        return false;
+    }
+    let Some(v) = &asset.video else {
+        return false;
+    };
+    let sw = v.width.max(1) as f32;
+    let sh = v.height.max(1) as f32;
+    let cw = settings.width.max(1) as f32;
+    let ch = settings.height.max(1) as f32;
+
+    let base_rad = (v.rotation_deg as f32).to_radians();
+    let cos_b = base_rad.cos().abs();
+    let sin_b = base_rad.sin().abs();
+    let base_w = sw * cos_b + sh * sin_b;
+    let base_h = sw * sin_b + sh * cos_b;
+    let fit = (cw / base_w.max(1.0)).min(ch / base_h.max(1.0));
+
+    let half_ndc_x = (base_w * fit * clip.transform.scale_x.abs()) / cw;
+    let half_ndc_y = (base_h * fit * clip.transform.scale_y.abs()) / ch;
+    half_ndc_x - clip.transform.x.abs() >= 1.0 - 1e-4
+        && half_ndc_y - clip.transform.y.abs() >= 1.0 - 1e-4
 }

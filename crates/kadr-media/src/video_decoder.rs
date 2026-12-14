@@ -25,11 +25,14 @@ pub struct VideoDecoder {
     gop_bytes: usize,
     max_gop_frames: usize,
     max_gop_bytes: usize,
+    scale_div: u32,
     gop_range: Option<(Time, Time)>,
     last_decoded_pts: Option<Time>,
     default_color: ColorInfo,
     scaler: Option<(
         format::Pixel,
+        u32,
+        u32,
         u32,
         u32,
         ColorInfo,
@@ -66,8 +69,26 @@ impl VideoDecoder {
         max_gop_frames: usize,
         max_gop_bytes: usize,
     ) -> Result<Self, MediaError> {
+        Self::open_with_limits_and_scale(
+            path,
+            stream_index,
+            pts_index,
+            max_gop_frames,
+            max_gop_bytes,
+            1,
+        )
+    }
+
+    pub fn open_with_limits_and_scale(
+        path: &Path,
+        stream_index: usize,
+        pts_index: Arc<PtsIndex>,
+        max_gop_frames: usize,
+        max_gop_bytes: usize,
+        scale_div: u32,
+    ) -> Result<Self, MediaError> {
         crate::init();
-        let ictx = format::input(path)?;
+        let mut ictx = format::input(path)?;
         let stream = ictx
             .stream(stream_index)
             .ok_or(MediaError::InvalidStream(stream_index))?;
@@ -83,6 +104,7 @@ impl VideoDecoder {
             count: threads,
         });
         let decoder = ctx.decoder().video()?;
+        crate::pts_index::discard_other_streams(&mut ictx, stream_index);
 
         let space = match decoder.color_space() {
             color::Space::BT470BG | color::Space::SMPTE170M | color::Space::FCC => {
@@ -93,6 +115,11 @@ impl VideoDecoder {
         let range = match decoder.color_range() {
             color::Range::JPEG => ColorRange::Full,
             _ => ColorRange::Limited,
+        };
+        let normalized_scale = match scale_div {
+            4 => 4,
+            2 => 2,
+            _ => 1,
         };
 
         Ok(Self {
@@ -105,6 +132,7 @@ impl VideoDecoder {
             gop_bytes: 0,
             max_gop_frames: max_gop_frames.max(1),
             max_gop_bytes: max_gop_bytes.max(1024 * 1024),
+            scale_div: normalized_scale,
             gop_range: None,
             last_decoded_pts: None,
             default_color: ColorInfo { space, range },
@@ -161,7 +189,8 @@ impl VideoDecoder {
             false
         };
 
-        if !can_step_forward {
+        let seeking = !can_step_forward;
+        if seeking {
             let seek_us = kf_target.to_micros().max(0);
             let _ = self.ictx.seek(seek_us, ..seek_us);
             self.decoder.flush();
@@ -173,10 +202,15 @@ impl VideoDecoder {
 
         // 3. Decode packets until we reach target_pts (or hit EOF).
         let mut ff_frame = frame::Video::empty();
+        let mut pkt = Packet::empty();
         let mut reached_eof = false;
+        let target_entry_idx = self
+            .pts_index
+            .entries
+            .partition_point(|e| e.pts <= target_pts)
+            .saturating_sub(1);
 
         while self.last_decoded_pts.is_none_or(|p| p < target_pts) {
-            let mut pkt = Packet::empty();
             match pkt.read(&mut self.ictx) {
                 Ok(()) => {
                     if pkt.stream() != self.stream_index {
@@ -186,7 +220,7 @@ impl VideoDecoder {
                     if self.decoder.send_packet(&pkt).is_err() {
                         continue;
                     }
-                    self.drain_frames(&mut ff_frame);
+                    self.drain_frames(&mut ff_frame, target_pts, target_entry_idx, seeking);
                 }
                 Err(_) => {
                     reached_eof = true;
@@ -197,7 +231,7 @@ impl VideoDecoder {
 
         if reached_eof && self.last_decoded_pts.is_none_or(|p| p < target_pts) {
             let _ = self.decoder.send_eof();
-            self.drain_frames(&mut ff_frame);
+            self.drain_frames(&mut ff_frame, target_pts, target_entry_idx, seeking);
         }
 
         if let Some(frame) = self.gop_buffer.get(&target_pts.0) {
@@ -212,10 +246,48 @@ impl VideoDecoder {
         Err(MediaError::FrameNotFound)
     }
 
-    fn drain_frames(&mut self, ff_frame: &mut frame::Video) {
+    fn effective_dims(&self, w: u32, h: u32) -> (u32, u32, u32) {
+        if self.scale_div > 1 && w >= self.scale_div * 4 && h >= self.scale_div * 4 {
+            let dw = ((w / self.scale_div) & !1).max(2);
+            let dh = ((h / self.scale_div) & !1).max(2);
+            (dw, dh, self.scale_div)
+        } else {
+            (w, h, 1)
+        }
+    }
+
+    fn drain_frames(
+        &mut self,
+        ff_frame: &mut frame::Video,
+        target_pts: Time,
+        target_entry_idx: usize,
+        seeking: bool,
+    ) {
         while self.decoder.receive_frame(ff_frame).is_ok() {
             let raw_pts = ff_frame.timestamp().or_else(|| ff_frame.pts()).unwrap_or(0);
             let pts = ff_ts_to_time(raw_pts, self.time_base);
+            self.last_decoded_pts = Some(pts);
+
+            // On random seek across long GOPs (especially 4K), skip allocating & copying early
+            // intermediate frames that would immediately be evicted from gop_buffer before we
+            // even reach target_pts.
+            if seeking && pts < target_pts {
+                let (dw, dh, _) = self.effective_dims(ff_frame.width(), ff_frame.height());
+                let est_bytes = ((dw as usize) * (dh as usize) * 3 / 2).max(1);
+                let max_keep = (self.max_gop_bytes / est_bytes)
+                    .min(self.max_gop_frames)
+                    .max(1);
+                let cur_idx = self
+                    .pts_index
+                    .entries
+                    .partition_point(|e| e.pts <= pts)
+                    .saturating_sub(1);
+                let remaining = target_entry_idx.saturating_sub(cur_idx);
+                if remaining >= max_keep {
+                    continue;
+                }
+            }
+
             if let Ok(vf) = self.convert_ff_frame(ff_frame, pts) {
                 let bytes = vf.byte_len();
                 let arc = Arc::new(vf);
@@ -240,7 +312,6 @@ impl VideoDecoder {
                 {
                     self.gop_range = Some((Time(lo), Time(hi)));
                 }
-                self.last_decoded_pts = Some(pts);
             }
         }
     }
@@ -252,6 +323,7 @@ impl VideoDecoder {
     ) -> Result<VideoFrame, MediaError> {
         let w = src.width();
         let h = src.height();
+        let (dst_w, dst_h, eff_div) = self.effective_dims(w, h);
 
         let space = match src.color_space() {
             color::Space::BT470BG | color::Space::SMPTE170M | color::Space::FCC => {
@@ -275,52 +347,143 @@ impl VideoDecoder {
 
         match src.format() {
             format::Pixel::YUV420P | format::Pixel::YUVJ420P => {
-                let cw = w.div_ceil(2);
-                let ch = h.div_ceil(2);
-                Ok(VideoFrame {
-                    width: w,
-                    height: h,
-                    pts,
-                    format: PixelFormat::Yuv420p,
-                    color,
-                    planes: vec![
-                        copy_plane_tight(src.data(0), src.stride(0), w, h),
-                        copy_plane_tight(src.data(1), src.stride(1), cw, ch),
-                        copy_plane_tight(src.data(2), src.stride(2), cw, ch),
-                    ],
-                })
+                if eff_div == 1 {
+                    let cw = w.div_ceil(2);
+                    let ch = h.div_ceil(2);
+                    Ok(VideoFrame {
+                        frame_id: kadr_core::next_frame_id(),
+                        width: w,
+                        height: h,
+                        pts,
+                        format: PixelFormat::Yuv420p,
+                        color,
+                        planes: vec![
+                            copy_plane_tight(src.data(0), src.stride(0), w, h),
+                            copy_plane_tight(src.data(1), src.stride(1), cw, ch),
+                            copy_plane_tight(src.data(2), src.stride(2), cw, ch),
+                        ],
+                    })
+                } else {
+                    let dst_cw = dst_w / 2;
+                    let dst_ch = dst_h / 2;
+                    let src_cw = w.div_ceil(2);
+                    let src_ch = h.div_ceil(2);
+                    Ok(VideoFrame {
+                        frame_id: kadr_core::next_frame_id(),
+                        width: dst_w,
+                        height: dst_h,
+                        pts,
+                        format: PixelFormat::Yuv420p,
+                        color,
+                        planes: vec![
+                            downsample_plane_u8(
+                                src.data(0),
+                                src.stride(0),
+                                w,
+                                h,
+                                dst_w,
+                                dst_h,
+                                eff_div,
+                            ),
+                            downsample_plane_u8(
+                                src.data(1),
+                                src.stride(1),
+                                src_cw,
+                                src_ch,
+                                dst_cw,
+                                dst_ch,
+                                eff_div,
+                            ),
+                            downsample_plane_u8(
+                                src.data(2),
+                                src.stride(2),
+                                src_cw,
+                                src_ch,
+                                dst_cw,
+                                dst_ch,
+                                eff_div,
+                            ),
+                        ],
+                    })
+                }
             }
             format::Pixel::NV12 => {
-                let cw = w.div_ceil(2);
-                let ch = h.div_ceil(2);
-                Ok(VideoFrame {
-                    width: w,
-                    height: h,
-                    pts,
-                    format: PixelFormat::Nv12,
-                    color,
-                    planes: vec![
-                        copy_plane_tight(src.data(0), src.stride(0), w, h),
-                        copy_plane_tight(src.data(1), src.stride(1), cw * 2, ch),
-                    ],
-                })
+                if eff_div == 1 {
+                    let cw = w.div_ceil(2);
+                    let ch = h.div_ceil(2);
+                    Ok(VideoFrame {
+                        frame_id: kadr_core::next_frame_id(),
+                        width: w,
+                        height: h,
+                        pts,
+                        format: PixelFormat::Nv12,
+                        color,
+                        planes: vec![
+                            copy_plane_tight(src.data(0), src.stride(0), w, h),
+                            copy_plane_tight(src.data(1), src.stride(1), cw * 2, ch),
+                        ],
+                    })
+                } else {
+                    let dst_cw = dst_w / 2;
+                    let dst_ch = dst_h / 2;
+                    let src_cw = w.div_ceil(2);
+                    let src_ch = h.div_ceil(2);
+                    Ok(VideoFrame {
+                        frame_id: kadr_core::next_frame_id(),
+                        width: dst_w,
+                        height: dst_h,
+                        pts,
+                        format: PixelFormat::Nv12,
+                        color,
+                        planes: vec![
+                            downsample_plane_u8(
+                                src.data(0),
+                                src.stride(0),
+                                w,
+                                h,
+                                dst_w,
+                                dst_h,
+                                eff_div,
+                            ),
+                            downsample_nv12_uv(
+                                src.data(1),
+                                src.stride(1),
+                                src_cw,
+                                src_ch,
+                                dst_cw,
+                                dst_ch,
+                                eff_div,
+                            ),
+                        ],
+                    })
+                }
             }
             other_fmt => {
                 let needs_rebuild = match &self.scaler {
-                    Some((fmt, sw, sh, sc, _)) => {
-                        *fmt != other_fmt || *sw != w || *sh != h || *sc != color
+                    Some((fmt, sw, sh, dw, dh, sc, _)) => {
+                        *fmt != other_fmt
+                            || *sw != w
+                            || *sh != h
+                            || *dw != dst_w
+                            || *dh != dst_h
+                            || *sc != color
                     }
                     None => true,
                 };
                 if needs_rebuild {
+                    let flags = if eff_div > 1 {
+                        software::scaling::Flags::FAST_BILINEAR
+                    } else {
+                        software::scaling::Flags::BILINEAR
+                    };
                     let mut s = software::scaling::Context::get(
                         other_fmt,
                         w,
                         h,
                         format::Pixel::YUV420P,
-                        w,
-                        h,
-                        software::scaling::Flags::BILINEAR,
+                        dst_w,
+                        dst_h,
+                        flags,
                     )?;
                     unsafe {
                         let cs = match color.space {
@@ -343,20 +506,26 @@ impl VideoDecoder {
                             1 << 16,
                         );
                     }
-                    self.scaler = Some((other_fmt, w, h, color, s));
+                    self.scaler = Some((other_fmt, w, h, dst_w, dst_h, color, s));
                 }
-                let (_, _, _, _, scaler) = self.scaler.as_mut().expect("scaler initialized");
+                let (_, _, _, _, _, _, scaler) = self.scaler.as_mut().expect("scaler initialized");
                 scaler.run(src, &mut self.scaled_yuv)?;
-                let cw = w.div_ceil(2);
-                let ch = h.div_ceil(2);
+                let cw = dst_w.div_ceil(2);
+                let ch = dst_h.div_ceil(2);
                 Ok(VideoFrame {
-                    width: w,
-                    height: h,
+                    frame_id: kadr_core::next_frame_id(),
+                    width: dst_w,
+                    height: dst_h,
                     pts,
                     format: PixelFormat::Yuv420p,
                     color,
                     planes: vec![
-                        copy_plane_tight(self.scaled_yuv.data(0), self.scaled_yuv.stride(0), w, h),
+                        copy_plane_tight(
+                            self.scaled_yuv.data(0),
+                            self.scaled_yuv.stride(0),
+                            dst_w,
+                            dst_h,
+                        ),
                         copy_plane_tight(
                             self.scaled_yuv.data(1),
                             self.scaled_yuv.stride(1),
@@ -378,7 +547,14 @@ impl VideoDecoder {
 
 fn copy_plane_tight(data: &[u8], stride: usize, row_bytes: u32, rows: u32) -> Plane {
     let rb = row_bytes as usize;
-    let mut out = Vec::with_capacity(rb * rows as usize);
+    let total = rb * rows as usize;
+    if stride == rb && data.len() >= total {
+        return Plane {
+            data: data[..total].to_vec(),
+            stride: row_bytes,
+        };
+    }
+    let mut out = Vec::with_capacity(total);
     for r in 0..rows as usize {
         let start = r * stride;
         let end = (start + rb).min(data.len());
@@ -394,6 +570,118 @@ fn copy_plane_tight(data: &[u8], stride: usize, row_bytes: u32, rows: u32) -> Pl
     Plane {
         data: out,
         stride: row_bytes,
+    }
+}
+
+/// Fast 2x or 4x box-filter planar downsampler for preview-quality YUV420p/NV12 frames.
+fn downsample_plane_u8(
+    data: &[u8],
+    stride: usize,
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    div: u32,
+) -> Plane {
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+    let step = div as usize;
+    let mut out = vec![0u8; dw * dh];
+
+    if step == 2 {
+        for dy in 0..dh {
+            let sy0 = (dy * 2).min(sh.saturating_sub(1));
+            let sy1 = (sy0 + 1).min(sh.saturating_sub(1));
+            let r0 = sy0 * stride;
+            let r1 = sy1 * stride;
+            let dst_row = &mut out[dy * dw..(dy + 1) * dw];
+            if r1 + sw <= data.len() && r0 + sw <= data.len() {
+                let s0 = &data[r0..r0 + sw];
+                let s1 = &data[r1..r1 + sw];
+                for (dx, slot) in dst_row.iter_mut().enumerate() {
+                    let sx0 = (dx * 2).min(sw.saturating_sub(1));
+                    let sx1 = (sx0 + 1).min(sw.saturating_sub(1));
+                    let sum = s0[sx0] as u16 + s0[sx1] as u16 + s1[sx0] as u16 + s1[sx1] as u16;
+                    *slot = ((sum + 2) >> 2) as u8;
+                }
+            }
+        }
+    } else {
+        // 4x downsample: average 2x2 samples strided by 2 inside each 4x4 block (4 loads/px)
+        for dy in 0..dh {
+            let sy0 = (dy * step).min(sh.saturating_sub(1));
+            let sy1 = (sy0 + 2).min(sh.saturating_sub(1));
+            let r0 = sy0 * stride;
+            let r1 = sy1 * stride;
+            let dst_row = &mut out[dy * dw..(dy + 1) * dw];
+            if r1 + sw <= data.len() && r0 + sw <= data.len() {
+                let s0 = &data[r0..r0 + sw];
+                let s1 = &data[r1..r1 + sw];
+                for (dx, slot) in dst_row.iter_mut().enumerate() {
+                    let sx0 = (dx * step).min(sw.saturating_sub(1));
+                    let sx1 = (sx0 + 2).min(sw.saturating_sub(1));
+                    let sum = s0[sx0] as u16 + s0[sx1] as u16 + s1[sx0] as u16 + s1[sx1] as u16;
+                    *slot = ((sum + 2) >> 2) as u8;
+                }
+            }
+        }
+    }
+
+    Plane {
+        data: out,
+        stride: dst_w,
+    }
+}
+
+/// Fast 2x or 4x box-filter downsampler for interleaved NV12 UV chroma planes.
+fn downsample_nv12_uv(
+    data: &[u8],
+    stride: usize,
+    src_cw: u32,
+    src_ch: u32,
+    dst_cw: u32,
+    dst_ch: u32,
+    div: u32,
+) -> Plane {
+    let dcw = dst_cw as usize;
+    let dch = dst_ch as usize;
+    let scw = src_cw as usize;
+    let sch = src_ch as usize;
+    let step = div as usize;
+    let sub = if step == 2 { 1 } else { 2 };
+    let mut out = vec![128u8; dcw * 2 * dch];
+    let src_row_bytes = scw * 2;
+
+    for dy in 0..dch {
+        let sy0 = (dy * step).min(sch.saturating_sub(1));
+        let sy1 = (sy0 + sub).min(sch.saturating_sub(1));
+        let r0 = sy0 * stride;
+        let r1 = sy1 * stride;
+        if r0 + src_row_bytes > data.len() || r1 + src_row_bytes > data.len() {
+            continue;
+        }
+        let s0 = &data[r0..r0 + src_row_bytes];
+        let s1 = &data[r1..r1 + src_row_bytes];
+        let dst_row = &mut out[dy * dcw * 2..(dy + 1) * dcw * 2];
+        for dx in 0..dcw {
+            let sx0 = (dx * step).min(scw.saturating_sub(1));
+            let sx1 = (sx0 + sub).min(scw.saturating_sub(1));
+            let u_sum =
+                s0[sx0 * 2] as u16 + s0[sx1 * 2] as u16 + s1[sx0 * 2] as u16 + s1[sx1 * 2] as u16;
+            let v_sum = s0[sx0 * 2 + 1] as u16
+                + s0[sx1 * 2 + 1] as u16
+                + s1[sx0 * 2 + 1] as u16
+                + s1[sx1 * 2 + 1] as u16;
+            dst_row[dx * 2] = ((u_sum + 2) >> 2) as u8;
+            dst_row[dx * 2 + 1] = ((v_sum + 2) >> 2) as u8;
+        }
+    }
+
+    Plane {
+        data: out,
+        stride: dst_cw * 2,
     }
 }
 
@@ -443,6 +731,29 @@ impl VideoDecoderWorker {
         max_gop_frames: usize,
         max_gop_bytes: usize,
     ) -> Self {
+        Self::spawn_with_limits_and_scale(
+            media_id,
+            path,
+            stream_index,
+            cache,
+            repaint,
+            max_gop_frames,
+            max_gop_bytes,
+            1,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_with_limits_and_scale(
+        media_id: MediaId,
+        path: PathBuf,
+        stream_index: usize,
+        cache: Arc<Mutex<FrameCache>>,
+        repaint: RepaintCallback,
+        max_gop_frames: usize,
+        max_gop_bytes: usize,
+        scale_div: u32,
+    ) -> Self {
         let pts_index = Arc::new(RwLock::new(None));
         let pts_bg = Arc::clone(&pts_index);
         let state = Arc::new((Mutex::new(WorkerState::default()), Condvar::new()));
@@ -468,12 +779,13 @@ impl VideoDecoderWorker {
                 if cancel_bg.load(Ordering::Acquire) {
                     return;
                 }
-                let mut decoder = match VideoDecoder::open_with_limits(
+                let mut decoder = match VideoDecoder::open_with_limits_and_scale(
                     &path,
                     stream_index,
                     Arc::clone(&pts_idx),
                     max_gop_frames,
                     max_gop_bytes,
+                    scale_div,
                 ) {
                     Ok(d) => d,
                     Err(e) => {
@@ -555,11 +867,31 @@ impl VideoDecoderWorker {
     }
 
     pub fn request_frames(&self, times: &[Time]) {
+        self.request_urgent_and_prefetch(times, &[]);
+    }
+
+    pub fn request_prefetch(&self, times: &[Time]) {
+        let (lock, cv) = &*self.state;
+        let mut guard = lock.lock();
+        for &t in times {
+            if guard.prefetch.len() >= 8 {
+                break;
+            }
+            if !guard.prefetch.contains(&t) {
+                guard.prefetch.push_back(t);
+            }
+        }
+        cv.notify_one();
+    }
+
+    /// Replaces the worker's urgent and prefetch queues under a single lock acquisition and
+    /// issues a single condvar wake-up.
+    pub fn request_urgent_and_prefetch(&self, urgent: &[Time], prefetch: &[Time]) {
         let (lock, cv) = &*self.state;
         let mut guard = lock.lock();
         guard.urgent.clear();
         guard.prefetch.clear();
-        for &t in times {
+        for &t in urgent {
             if guard.urgent.len() >= 8 {
                 break;
             }
@@ -567,13 +899,7 @@ impl VideoDecoderWorker {
                 guard.urgent.push_back(t);
             }
         }
-        cv.notify_one();
-    }
-
-    pub fn request_prefetch(&self, times: &[Time]) {
-        let (lock, cv) = &*self.state;
-        let mut guard = lock.lock();
-        for &t in times {
+        for &t in prefetch {
             if guard.prefetch.len() >= 8 {
                 break;
             }

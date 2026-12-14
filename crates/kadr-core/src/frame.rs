@@ -1,6 +1,15 @@
 use crate::media::ColorInfo;
 use crate::time::Time;
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_FRAME_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Returns a globally unique, non-zero monotonic identifier for a decoded `VideoFrame`.
+#[inline]
+pub fn next_frame_id() -> u64 {
+    NEXT_FRAME_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 /// Pixel layout of a decoded video or image frame passed from `kadr-media` to `kadr-render`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -21,6 +30,7 @@ pub struct Plane {
 
 #[derive(Clone, Debug)]
 pub struct VideoFrame {
+    pub frame_id: u64,
     pub width: u32,
     pub height: u32,
     pub pts: Time,

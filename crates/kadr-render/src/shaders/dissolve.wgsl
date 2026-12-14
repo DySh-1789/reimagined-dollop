@@ -1,14 +1,5 @@
-struct DissolveParams {
-    progress: f32,
-    _pad0: f32,
-    _pad1: f32,
-    _pad2: f32,
-}
-
-@group(0) @binding(0) var<uniform> params: DissolveParams;
-@group(0) @binding(1) var tex_a: texture_2d<f32>;
-@group(0) @binding(2) var tex_b: texture_2d<f32>;
-@group(0) @binding(3) var samp: sampler;
+@group(0) @binding(0) var src_tex: texture_2d<f32>;
+@group(0) @binding(1) var samp: sampler;
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -26,7 +17,5 @@ fn vs_main(@builtin(vertex_index) idx: u32) -> VsOut {
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    let a = textureSample(tex_a, samp, in.uv);
-    let b = textureSample(tex_b, samp, in.uv);
-    return mix(a, b, clamp(params.progress, 0.0, 1.0));
+    return textureSample(src_tex, samp, in.uv);
 }

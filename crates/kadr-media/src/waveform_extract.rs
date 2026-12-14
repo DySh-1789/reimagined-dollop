@@ -1,10 +1,52 @@
-use crate::audio_decoder::decode_audio_streaming;
+use crate::audio_decoder::decode_audio_mono_native_streaming;
 use crate::probe::MediaError;
-use crate::pts_index::cache_file_for;
+use crate::pts_index::{atomic_write_bytes, cache_file_for};
 use kadr_audio::WaveformPeaks;
 use kadr_core::MediaAsset;
 
 pub const DEFAULT_SAMPLES_PER_PEAK: u32 = 480; // 10 ms at 48 kHz
+
+const WAVE_CACHE_MAGIC: &[u8; 4] = b"KWAV";
+const WAVE_CACHE_VERSION: u32 = 1;
+const WAVE_HEADER_LEN: usize = 16;
+
+fn encode_waveform_binary(peaks: &WaveformPeaks) -> Vec<u8> {
+    let mut out = Vec::with_capacity(WAVE_HEADER_LEN + peaks.peaks.len() * 8);
+    out.extend_from_slice(WAVE_CACHE_MAGIC);
+    out.extend_from_slice(&WAVE_CACHE_VERSION.to_le_bytes());
+    out.extend_from_slice(&peaks.samples_per_peak.to_le_bytes());
+    out.extend_from_slice(&(peaks.peaks.len() as u32).to_le_bytes());
+    for &(mn, mx) in &peaks.peaks {
+        out.extend_from_slice(&mn.to_le_bytes());
+        out.extend_from_slice(&mx.to_le_bytes());
+    }
+    out
+}
+
+fn decode_waveform_binary(bytes: &[u8]) -> Option<WaveformPeaks> {
+    if bytes.len() < WAVE_HEADER_LEN || &bytes[0..4] != WAVE_CACHE_MAGIC {
+        return None;
+    }
+    let version = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
+    if version != WAVE_CACHE_VERSION {
+        return None;
+    }
+    let spp = u32::from_le_bytes(bytes[8..12].try_into().ok()?);
+    let count = u32::from_le_bytes(bytes[12..16].try_into().ok()?) as usize;
+    let expected_len = WAVE_HEADER_LEN.checked_add(count.checked_mul(8)?)?;
+    if bytes.len() != expected_len {
+        return None;
+    }
+    let mut peaks = Vec::with_capacity(count);
+    let mut pos = WAVE_HEADER_LEN;
+    for _ in 0..count {
+        let mn = f32::from_le_bytes(bytes[pos..pos + 4].try_into().ok()?);
+        let mx = f32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().ok()?);
+        peaks.push((mn, mx));
+        pos += 8;
+    }
+    Some(WaveformPeaks::from_peaks(spp, peaks))
+}
 
 pub fn load_or_generate_waveform(
     asset: &MediaAsset,
@@ -13,28 +55,32 @@ pub fn load_or_generate_waveform(
     let Some(audio) = &asset.audio else {
         return Err(MediaError::NoAudioStream);
     };
-    let cache_name = format!("wave_{}_{}.ron", audio.stream_index.0, target_sample_rate);
+    let cache_name = format!(
+        "wave_v2_{}_{}.bin",
+        audio.stream_index.0, target_sample_rate
+    );
     if let Some(cache_path) = cache_file_for(&asset.path, &cache_name)
-        && let Ok(raw) = std::fs::read_to_string(&cache_path)
-        && let Ok(peaks) = ron::from_str::<WaveformPeaks>(&raw)
+        && let Ok(raw) = std::fs::read(&cache_path)
+        && let Some(peaks) = decode_waveform_binary(&raw)
     {
         return Ok(peaks);
     }
 
-    let spp = DEFAULT_SAMPLES_PER_PEAK.max(1) as usize;
+    let target_spp = DEFAULT_SAMPLES_PER_PEAK.max(1);
     let mut peaks_vec = Vec::new();
     let mut bucket_count: usize = 0;
     let mut min_v = 0.0_f32;
     let mut max_v = 0.0_f32;
 
-    decode_audio_streaming(
+    decode_audio_mono_native_streaming(
         &asset.path,
         audio.stream_index.0,
-        target_sample_rate,
-        |chunk| {
-            let (frames, _) = chunk.as_chunks::<2>();
-            for frame in frames {
-                let mono = 0.5 * (frame[0] + frame[1]);
+        |native_rate, mono_chunk| {
+            let spp_native = ((target_spp as f64 * native_rate as f64
+                / target_sample_rate.max(1) as f64)
+                .round() as usize)
+                .max(1);
+            for &mono in mono_chunk {
                 if bucket_count == 0 {
                     min_v = mono;
                     max_v = mono;
@@ -43,7 +89,7 @@ pub fn load_or_generate_waveform(
                     max_v = max_v.max(mono);
                 }
                 bucket_count += 1;
-                if bucket_count == spp {
+                if bucket_count == spp_native {
                     peaks_vec.push((min_v, max_v));
                     bucket_count = 0;
                 }
@@ -55,18 +101,10 @@ pub fn load_or_generate_waveform(
     }
     peaks_vec.shrink_to_fit();
 
-    let peaks = WaveformPeaks {
-        samples_per_peak: spp as u32,
-        peaks: peaks_vec,
-    };
+    let peaks = WaveformPeaks::from_peaks(target_spp, peaks_vec);
 
     if let Some(cache_path) = cache_file_for(&asset.path, &cache_name) {
-        if let Some(parent) = cache_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if let Ok(text) = ron::to_string(&peaks) {
-            let _ = std::fs::write(&cache_path, text);
-        }
+        let _ = atomic_write_bytes(&cache_path, &encode_waveform_binary(&peaks));
     }
     Ok(peaks)
 }

@@ -47,9 +47,13 @@ fn show_media_grid(
         return;
     }
 
-    egui::ScrollArea::vertical().show(ui, |ui| {
+    let assets: Vec<&kadr_core::MediaAsset> = project.media.iter().collect();
+    const ROW_H: f32 = 72.0;
+
+    egui::ScrollArea::vertical().show_rows(ui, ROW_H, assets.len(), |ui, row_range| {
         let card_w = (ui.available_width() - 8.0).max(160.0);
-        for asset in project.media.iter() {
+        for asset in &assets[row_range] {
+            let asset = *asset;
             let is_missing = missing_media.contains(&asset.id);
             let frame = egui::Frame::group(ui.style())
                 .fill(if is_missing {
@@ -61,6 +65,7 @@ fn show_media_grid(
             let resp = frame
                 .show(ui, |ui| {
                     ui.set_width(card_w - 16.0);
+                    ui.set_min_height(ROW_H - 14.0);
                     ui.horizontal(|ui| {
                         let thumb_size = Vec2::new(88.0, 50.0);
                         if let Some(tex) = thumbnails.get(&asset.id) {

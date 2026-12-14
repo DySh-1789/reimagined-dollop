@@ -17,7 +17,7 @@ pub use command::{
     RemoveTransition, SetClipProps, SetTrackFlags, SetTransitionDuration, SplitAt, TrimClip,
     TrimEdge, UnlinkClips,
 };
-pub use frame::{PixelFormat, Plane, VideoFrame};
+pub use frame::{PixelFormat, Plane, VideoFrame, next_frame_id};
 pub use io::{
     IoError, autosave_path, has_newer_autosave, load_project, migrate_ron, remove_autosave,
     save_project, write_autosave,
@@ -30,6 +30,6 @@ pub use project::{PROJECT_SCHEMA_VERSION, Project, SequenceSettings};
 pub use time::{Rational, TICKS_PER_SECOND, Time, rescale_i128};
 pub use timeline::{
     ActiveAudioClip, ActiveVideoLayer, ActiveVideoSource, Timeline, Track, TrackId, TrackKind,
-    ValidationError,
+    ValidationError, is_opaque_fullscreen_geometry,
 };
 pub use transition::{Transition, TransitionAlign, TransitionId, TransitionKind};

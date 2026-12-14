@@ -70,6 +70,7 @@ pub struct TimelineViewState {
     active_drag: Option<ActiveTimelineDrag>,
     pan_drag: Option<(f32, f32)>,
     hscroll_drag: Option<HScrollDrag>,
+    wave_scratch: Vec<(f32, f32)>,
 }
 
 impl Default for TimelineViewState {
@@ -80,6 +81,7 @@ impl Default for TimelineViewState {
             active_drag: None,
             pan_drag: None,
             hscroll_drag: None,
+            wave_scratch: Vec::new(),
         }
     }
 }
@@ -455,6 +457,9 @@ pub fn show(
         None => None,
     };
 
+    let vis_t0 = Time::from_secs_f64(state.scroll_secs as f64);
+    let vis_t1 = Time::from_secs_f64(state.x_to_secs(canvas_right, canvas_left));
+
     for slot in &track_slots {
         let lane_bg = if slot.locked {
             Color32::from_rgb(24, 24, 28)
@@ -470,7 +475,21 @@ pub fn show(
             continue;
         };
 
-        for clip in &trk.clips {
+        let vis_range = trk.visible_clip_range(vis_t0, vis_t1);
+        let dragged_clip_id = match &state.active_drag {
+            Some(ActiveTimelineDrag::Move { clip_id, .. })
+            | Some(ActiveTimelineDrag::Trim { clip_id, .. }) => Some(*clip_id),
+            None => None,
+        };
+        let extra_drag_idx = dragged_clip_id.and_then(|cid| {
+            trk.clips
+                .iter()
+                .position(|c| c.id == cid)
+                .filter(|idx| !vis_range.contains(idx))
+        });
+
+        for clip_idx in vis_range.chain(extra_drag_idx) {
+            let clip = &trk.clips[clip_idx];
             let (disp_start, disp_dur, disp_track) = match &state.active_drag {
                 Some(ActiveTimelineDrag::Move {
                     clip_id,
@@ -512,11 +531,7 @@ pub fn show(
                 Pos2::new(x0, target_rect.top() + 3.0),
                 Pos2::new(x1.max(x0 + 6.0), target_rect.bottom() - 3.0),
             );
-            let is_dragged_clip = match &state.active_drag {
-                Some(ActiveTimelineDrag::Move { clip_id, .. })
-                | Some(ActiveTimelineDrag::Trim { clip_id, .. }) => *clip_id == clip.id,
-                None => false,
-            };
+            let is_dragged_clip = dragged_clip_id == Some(clip.id);
             let clip_visible = clip_rect.intersect(visible_canvas_rect);
             if !clip_visible.is_positive() && !is_dragged_clip {
                 continue;
@@ -573,18 +588,58 @@ pub fn show(
                         ((vis_right - clip_rect.left()) / clip_rect.width()).clamp(0.0, 1.0) as f64;
                     let s0 = clip_s0 + span * frac0;
                     let s1 = clip_s0 + span * frac1;
-                    let cols = peaks.query_range(s0, s1, project.settings.sample_rate, bins);
+                    peaks.query_range_into(
+                        s0,
+                        s1,
+                        project.settings.sample_rate,
+                        bins,
+                        &mut state.wave_scratch,
+                    );
                     let cy = clip_rect.center().y + 5.0;
                     let half_h = (clip_rect.height() - 18.0).max(6.0) * 0.45;
                     let dx = vis_w / bins.max(1) as f32;
-                    for (bi, &(mn, mx)) in cols.iter().enumerate() {
+                    let bar_half_w = 0.75_f32;
+                    let col = Color32::from_rgb(134, 239, 172);
+                    let mut mesh = egui::Mesh::default();
+                    mesh.vertices.reserve(state.wave_scratch.len() * 4);
+                    mesh.indices.reserve(state.wave_scratch.len() * 6);
+                    for (bi, &(mn, mx)) in state.wave_scratch.iter().enumerate() {
                         let bx = vis_left + (bi as f32 + 0.5) * dx;
                         let y_top = cy - mx.abs().min(1.0) * half_h;
-                        let y_bot = cy + mn.abs().min(1.0) * half_h;
-                        clip_painter.line_segment(
-                            [Pos2::new(bx, y_top), Pos2::new(bx, y_bot.max(y_top + 1.0))],
-                            Stroke::new(1.5, Color32::from_rgb(134, 239, 172)),
-                        );
+                        let y_bot = (cy + mn.abs().min(1.0) * half_h).max(y_top + 1.0);
+                        let base = mesh.vertices.len() as u32;
+                        let uv = Pos2::ZERO;
+                        mesh.vertices.push(egui::epaint::Vertex {
+                            pos: Pos2::new(bx - bar_half_w, y_top),
+                            uv,
+                            color: col,
+                        });
+                        mesh.vertices.push(egui::epaint::Vertex {
+                            pos: Pos2::new(bx + bar_half_w, y_top),
+                            uv,
+                            color: col,
+                        });
+                        mesh.vertices.push(egui::epaint::Vertex {
+                            pos: Pos2::new(bx + bar_half_w, y_bot),
+                            uv,
+                            color: col,
+                        });
+                        mesh.vertices.push(egui::epaint::Vertex {
+                            pos: Pos2::new(bx - bar_half_w, y_bot),
+                            uv,
+                            color: col,
+                        });
+                        mesh.indices.extend_from_slice(&[
+                            base,
+                            base + 1,
+                            base + 2,
+                            base,
+                            base + 2,
+                            base + 3,
+                        ]);
+                    }
+                    if !mesh.indices.is_empty() {
+                        clip_painter.add(egui::Shape::mesh(mesh));
                     }
                 }
             }
@@ -1312,8 +1367,13 @@ fn snap_time(
 
     check(0.0);
     check(playhead_secs);
+    let win_t0 = Time::from_secs_f64((candidate_secs - thresh).max(0.0));
+    let win_t1 = Time::from_secs_f64(candidate_secs + thresh + 1e-6);
     for trk in project.timeline.all_tracks() {
-        for c in &trk.clips {
+        let range = trk.visible_clip_range(win_t0, win_t1);
+        let lo = range.start.saturating_sub(1);
+        let hi = range.end.min(trk.clips.len());
+        for c in &trk.clips[lo..hi] {
             if Some(c.id) == exclude_clip {
                 continue;
             }

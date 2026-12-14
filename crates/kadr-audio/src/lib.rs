@@ -91,6 +91,22 @@ mod tests {
     }
 
     #[test]
+    fn waveform_mipmap_query_range_into_preserves_envelope() {
+        // 10_000 peaks (~50s at 48kHz / 240 spp) with a sharp impulse in the middle
+        let mut raw = vec![(-0.05_f32, 0.05_f32); 10_000];
+        raw[5_123] = (-0.95, 0.92);
+        let peaks = WaveformPeaks::from_peaks(240, raw);
+        let mut scratch = Vec::new();
+        peaks.query_range_into(0.0, 50.0, 48_000, 50, &mut scratch);
+        assert_eq!(scratch.len(), 50);
+        // The bin covering peak 5123 (around index 25) must preserve the impulse min/max
+        let max_hi = scratch.iter().map(|&(_, hi)| hi).fold(f32::MIN, f32::max);
+        let min_lo = scratch.iter().map(|&(lo, _)| lo).fold(f32::MAX, f32::min);
+        assert!((max_hi - 0.92).abs() < 1e-5, "max_hi={max_hi}");
+        assert!((min_lo - (-0.95)).abs() < 1e-5, "min_lo={min_lo}");
+    }
+
+    #[test]
     fn render_timeline_audio_with_speed_and_crossfade() {
         use kadr_core::{
             Clip, MediaId, Rational, StreamIndex, Time, Timeline, Track, TrackKind, Transition,

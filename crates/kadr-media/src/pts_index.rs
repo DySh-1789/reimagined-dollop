@@ -42,6 +42,23 @@ pub(crate) fn atomic_write_bytes(dest: &Path, bytes: &[u8]) -> std::io::Result<(
     Err(last_err.unwrap_or_else(|| std::io::Error::other("atomic cache write failed")))
 }
 
+/// Instructs the FFmpeg demuxer to drop packets from all streams except `keep_stream` so
+/// video/audio streams that aren't being decoded are skipped inside `av_read_frame`.
+pub(crate) fn discard_other_streams(ictx: &mut format::context::Input, keep_stream: usize) {
+    for mut st in ictx.streams_mut() {
+        if st.index() != keep_stream {
+            unsafe {
+                (*st.as_mut_ptr()).discard = ffmpeg_next::ffi::AVDiscard::AVDISCARD_ALL;
+            }
+        }
+    }
+}
+
+const PTS_CACHE_MAGIC: &[u8; 4] = b"KPTS";
+const PTS_CACHE_VERSION: u32 = 1;
+const PTS_HEADER_LEN: usize = 20;
+const PTS_ENTRY_LEN: usize = 9;
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PtsEntry {
     pub pts: Time,
@@ -56,6 +73,57 @@ pub struct PtsIndex {
 }
 
 impl PtsIndex {
+    pub fn to_binary(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(PTS_HEADER_LEN + self.entries.len() * PTS_ENTRY_LEN);
+        out.extend_from_slice(PTS_CACHE_MAGIC);
+        out.extend_from_slice(&PTS_CACHE_VERSION.to_le_bytes());
+        out.extend_from_slice(&(self.stream_index as u32).to_le_bytes());
+        out.push(u8::from(self.is_vfr));
+        out.extend_from_slice(&[0u8; 3]);
+        out.extend_from_slice(&(self.entries.len() as u32).to_le_bytes());
+        for e in &self.entries {
+            out.extend_from_slice(&e.pts.0.to_le_bytes());
+            out.push(u8::from(e.is_keyframe));
+        }
+        out
+    }
+
+    pub fn from_binary(bytes: &[u8], expected_stream: usize) -> Option<Self> {
+        if bytes.len() < PTS_HEADER_LEN || &bytes[0..4] != PTS_CACHE_MAGIC {
+            return None;
+        }
+        let version = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
+        if version != PTS_CACHE_VERSION {
+            return None;
+        }
+        let stream_index = u32::from_le_bytes(bytes[8..12].try_into().ok()?) as usize;
+        if stream_index != expected_stream {
+            return None;
+        }
+        let is_vfr = bytes[12] != 0;
+        let count = u32::from_le_bytes(bytes[16..20].try_into().ok()?) as usize;
+        let expected_len = PTS_HEADER_LEN.checked_add(count.checked_mul(PTS_ENTRY_LEN)?)?;
+        if bytes.len() != expected_len {
+            return None;
+        }
+        let mut entries = Vec::with_capacity(count);
+        let mut pos = PTS_HEADER_LEN;
+        for _ in 0..count {
+            let pts = i64::from_le_bytes(bytes[pos..pos + 8].try_into().ok()?);
+            let is_keyframe = bytes[pos + 8] != 0;
+            entries.push(PtsEntry {
+                pts: Time(pts),
+                is_keyframe,
+            });
+            pos += PTS_ENTRY_LEN;
+        }
+        Some(Self {
+            stream_index,
+            entries,
+            is_vfr,
+        })
+    }
+
     pub fn build_or_load(path: &Path, stream_index: usize) -> Result<Self, MediaError> {
         let never = AtomicBool::new(false);
         Self::build_or_load_cancellable(path, stream_index, &never)
@@ -69,19 +137,17 @@ impl PtsIndex {
         if cancel.load(Ordering::Acquire) {
             return Err(MediaError::Cancelled);
         }
-        let cache_name = format!("pts_v2_{stream_index}.ron");
+        let cache_name = format!("pts_v3_{stream_index}.bin");
         if let Some(cache_path) = cache_file_for(path, &cache_name)
-            && let Ok(raw) = std::fs::read_to_string(&cache_path)
-            && let Ok(idx) = ron::from_str::<PtsIndex>(&raw)
+            && let Ok(raw) = std::fs::read(&cache_path)
+            && let Some(idx) = Self::from_binary(&raw, stream_index)
         {
             return Ok(idx);
         }
 
         let idx = Self::build_cancellable(path, stream_index, cancel)?;
-        if let Some(cache_path) = cache_file_for(path, &cache_name)
-            && let Ok(text) = ron::to_string(&idx)
-        {
-            let _ = atomic_write_bytes(&cache_path, text.as_bytes());
+        if let Some(cache_path) = cache_file_for(path, &cache_name) {
+            let _ = atomic_write_bytes(&cache_path, &idx.to_binary());
         }
         Ok(idx)
     }
@@ -105,22 +171,24 @@ impl PtsIndex {
             .stream(stream_index)
             .ok_or(MediaError::InvalidStream(stream_index))?
             .time_base();
+        discard_other_streams(&mut ictx, stream_index);
 
         let mut entries = Vec::new();
         let mut seen: u64 = 0;
-        for (stream, packet) in ictx.packets() {
+        let mut pkt = ffmpeg_next::Packet::empty();
+        while pkt.read(&mut ictx).is_ok() {
             seen = seen.wrapping_add(1);
             if seen.is_multiple_of(256) && cancel.load(Ordering::Acquire) {
                 return Err(MediaError::Cancelled);
             }
-            if stream.index() != stream_index {
+            if pkt.stream() != stream_index {
                 continue;
             }
-            let raw_pts = packet.pts().or_else(|| packet.dts()).unwrap_or(0);
+            let raw_pts = pkt.pts().or_else(|| pkt.dts()).unwrap_or(0);
             let pts = ff_ts_to_time(raw_pts, tb);
             entries.push(PtsEntry {
                 pts,
-                is_keyframe: packet.is_key(),
+                is_keyframe: pkt.is_key(),
             });
         }
         entries.sort_by_key(|e| e.pts);

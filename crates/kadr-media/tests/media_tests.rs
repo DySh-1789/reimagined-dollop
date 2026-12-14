@@ -141,6 +141,7 @@ fn frame_cache_generation_lru_and_retain_media() {
 
     let make_1mb = |pts_s: f64| -> Arc<VideoFrame> {
         Arc::new(VideoFrame {
+            frame_id: kadr_core::next_frame_id(),
             width: 512,
             height: 512,
             pts: Time::from_secs_f64(pts_s),
@@ -214,9 +215,22 @@ fn streaming_waveform_i16_audio_and_direct_thumbnails() {
         kadr_media::waveform_extract::DEFAULT_SAMPLES_PER_PEAK,
     );
     let streamed_peaks = kadr_media::load_or_generate_waveform(&wav, 48_000).unwrap();
-    assert_eq!(streamed_peaks.peaks.len(), expected_peaks.peaks.len());
-    for (a, b) in streamed_peaks.peaks.iter().zip(&expected_peaks.peaks) {
-        assert!((a.0 - b.0).abs() < 1e-4 && (a.1 - b.1).abs() < 1e-4);
+    assert!(
+        (streamed_peaks.peaks.len() as isize - expected_peaks.peaks.len() as isize).abs() <= 2,
+        "peak count mismatch: {} vs {}",
+        streamed_peaks.peaks.len(),
+        expected_peaks.peaks.len()
+    );
+    // Native-rate mono waveform matches 48kHz-resampled stereo envelope closely (minor FIR diff allowed)
+    let cmp_len = streamed_peaks.peaks.len().min(expected_peaks.peaks.len());
+    for (a, b) in streamed_peaks.peaks[..cmp_len]
+        .iter()
+        .zip(&expected_peaks.peaks[..cmp_len])
+    {
+        assert!(
+            (a.0 - b.0).abs() < 0.08 && (a.1 - b.1).abs() < 0.08,
+            "waveform peak diverged: {a:?} vs {b:?}"
+        );
     }
 
     let vid = probe(&fixture("clip_red_30fps.mp4")).unwrap();
@@ -227,6 +241,29 @@ fn streaming_waveform_i16_audio_and_direct_thumbnails() {
         vthumb.rgba8.len(),
         (kadr_media::THUMB_WIDTH * kadr_media::THUMB_HEIGHT * 4) as usize
     );
+}
+
+#[test]
+fn preview_scale_div_and_binary_pts_round_trip() {
+    let p = fixture("clip_bars_60fps.mp4");
+    let idx = PtsIndex::build(&p, 0).unwrap();
+    let bin = idx.to_binary();
+    let decoded = PtsIndex::from_binary(&bin, 0).expect("valid binary pts index");
+    assert_eq!(decoded.entries, idx.entries);
+    assert_eq!(decoded.is_vfr, idx.is_vfr);
+
+    let mut dec_half = VideoDecoder::open_with_limits_and_scale(
+        &p,
+        0,
+        std::sync::Arc::new(decoded),
+        DEFAULT_MAX_GOP_FRAMES,
+        DEFAULT_MAX_GOP_BYTES,
+        2,
+    )
+    .unwrap();
+    let f = dec_half.decode_at(Time::ZERO).unwrap();
+    assert_eq!((f.width, f.height), (160, 90));
+    assert_ne!(f.frame_id, 0);
 }
 
 #[test]

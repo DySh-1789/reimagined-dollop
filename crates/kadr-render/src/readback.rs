@@ -19,35 +19,25 @@ pub struct Yuv420pPlanes {
 }
 
 struct StagingSlot {
-    y_buf: wgpu::Buffer,
-    u_buf: wgpu::Buffer,
-    v_buf: wgpu::Buffer,
-    y_size: u64,
-    uv_size: u64,
+    buf: wgpu::Buffer,
+    size: u64,
 }
 
 impl StagingSlot {
-    fn new(device: &wgpu::Device, y_size: u64, uv_size: u64) -> Self {
-        let make = |label, size: u64| {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size: size.max(256),
-                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            })
-        };
-        Self {
-            y_buf: make("staging_y", y_size),
-            u_buf: make("staging_u", uv_size),
-            v_buf: make("staging_v", uv_size),
-            y_size,
-            uv_size,
-        }
+    fn new(device: &wgpu::Device, size: u64) -> Self {
+        let alloc = size.max(256);
+        let buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("staging_yuv"),
+            size: alloc,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Self { buf, size: alloc }
     }
 
-    fn ensure_size(&mut self, device: &wgpu::Device, y_size: u64, uv_size: u64) {
-        if self.y_size < y_size || self.uv_size < uv_size {
-            *self = Self::new(device, y_size, uv_size);
+    fn ensure_size(&mut self, device: &wgpu::Device, size: u64) {
+        if self.size < size {
+            *self = Self::new(device, size);
         }
     }
 }
@@ -61,17 +51,32 @@ pub struct StagingPool {
 impl StagingPool {
     pub fn new(device: &wgpu::Device, slot_count: usize) -> Self {
         let slots = (0..slot_count.max(1))
-            .map(|_| StagingSlot::new(device, 256, 256))
+            .map(|_| StagingSlot::new(device, 256))
             .collect();
         Self { slots, cursor: 0 }
     }
 
-    fn acquire_slot_idx(&mut self, device: &wgpu::Device, y_size: u64, uv_size: u64) -> usize {
+    fn acquire_slot_idx(&mut self, device: &wgpu::Device, total_size: u64) -> usize {
         let idx = self.cursor;
         self.cursor = (self.cursor + 1) % self.slots.len();
-        self.slots[idx].ensure_size(device, y_size, uv_size);
+        self.slots[idx].ensure_size(device, total_size);
         idx
     }
+}
+
+/// Handle returned by [`YuvReadback::encode_convert`] to be passed to [`YuvReadback::finish_enqueue`]
+/// immediately after the command encoder has been submitted to the GPU queue.
+pub struct EncodedYuvJob {
+    slot_idx: usize,
+    width: u32,
+    height: u32,
+    uv_w: u32,
+    uv_h: u32,
+    y_stride: u32,
+    uv_stride: u32,
+    y_size: u64,
+    uv_size: u64,
+    total_size: u64,
 }
 
 struct PendingReadback {
@@ -85,28 +90,23 @@ struct PendingReadback {
     uv_stride: u32,
     y_size: u64,
     uv_size: u64,
-    rx_y: mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
-    rx_u: mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
-    rx_v: mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
+    total_size: u64,
+    rx: mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
 }
 
 pub struct YuvReadback {
     bgl: wgpu::BindGroupLayout,
-    y_pipeline: wgpu::ComputePipeline,
-    uv_pipeline: wgpu::ComputePipeline,
+    pipeline: wgpu::ComputePipeline,
     uniform_buf: wgpu::Buffer,
-    gpu_y: wgpu::Buffer,
-    gpu_u: wgpu::Buffer,
-    gpu_v: wgpu::Buffer,
-    gpu_y_size: u64,
-    gpu_uv_size: u64,
+    gpu_buf: wgpu::Buffer,
+    gpu_buf_size: u64,
     staging: StagingPool,
     pending: VecDeque<PendingReadback>,
 }
 
 pub fn supports_compute_yuv_readback(device: &wgpu::Device) -> bool {
     let limits = device.limits();
-    limits.max_storage_buffers_per_shader_stage >= 3
+    limits.max_storage_buffers_per_shader_stage >= 1
         && limits.max_compute_workgroups_per_dimension > 0
         && limits.max_compute_invocations_per_workgroup >= 64
 }
@@ -163,26 +163,6 @@ impl YuvReadback {
                     },
                     count: None,
                 },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: false },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 4,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: false },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
             ],
         });
 
@@ -192,20 +172,11 @@ impl YuvReadback {
             immediate_size: 0,
         });
 
-        let y_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("rgb_to_yuv_y_pipe"),
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("rgb_to_yuv_pipe"),
             layout: Some(&pl),
             module: &shader,
-            entry_point: Some("cs_y"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
-
-        let uv_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("rgb_to_yuv_uv_pipe"),
-            layout: Some(&pl),
-            module: &shader,
-            entry_point: Some("cs_uv"),
+            entry_point: Some("cs_yuv"),
             compilation_options: Default::default(),
             cache: None,
         });
@@ -217,18 +188,14 @@ impl YuvReadback {
             mapped_at_creation: false,
         });
 
-        let (gpu_y, gpu_u, gpu_v) = alloc_gpu_storage(device, 256, 256);
+        let gpu_buf = alloc_gpu_storage(device, 256);
 
         Self {
             bgl,
-            y_pipeline,
-            uv_pipeline,
+            pipeline,
             uniform_buf,
-            gpu_y,
-            gpu_u,
-            gpu_v,
-            gpu_y_size: 256,
-            gpu_uv_size: 256,
+            gpu_buf,
+            gpu_buf_size: 256,
             staging: StagingPool::new(device, 3),
             pending: VecDeque::with_capacity(3),
         }
@@ -242,14 +209,18 @@ impl YuvReadback {
         self.pending.len()
     }
 
-    pub fn enqueue_convert(
+    /// Encodes the single-pass RGB->YUV420p compute shader and staging copy into `enc`.
+    /// Caller must submit `enc` and then call [`Self::finish_enqueue`] with the returned handle.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_convert(
         &mut self,
+        enc: &mut wgpu::CommandEncoder,
         ctx: &GpuContext,
-        linear_view: &wgpu::TextureView,
+        src_view: &wgpu::TextureView,
         width: u32,
         height: u32,
-        frame_idx: i64,
-    ) -> Result<(), RenderError> {
+        skip_srgb_encode: bool,
+    ) -> Result<EncodedYuvJob, RenderError> {
         if width == 0 || height == 0 {
             return Err(RenderError::InvalidDimensions(width, height));
         }
@@ -263,14 +234,11 @@ impl YuvReadback {
         let uv_stride = align_bytes_per_row(uv_w);
         let y_size = (y_stride as u64) * (height as u64);
         let uv_size = (uv_stride as u64) * (uv_h as u64);
+        let total_size = y_size + uv_size * 2;
 
-        if self.gpu_y_size < y_size || self.gpu_uv_size < uv_size {
-            let (gy, gu, gv) = alloc_gpu_storage(&ctx.device, y_size, uv_size);
-            self.gpu_y = gy;
-            self.gpu_u = gu;
-            self.gpu_v = gv;
-            self.gpu_y_size = y_size;
-            self.gpu_uv_size = uv_size;
+        if self.gpu_buf_size < total_size {
+            self.gpu_buf = alloc_gpu_storage(&ctx.device, total_size);
+            self.gpu_buf_size = total_size;
         }
 
         let uniform = RgbToYuvUniform {
@@ -278,6 +246,10 @@ impl YuvReadback {
             height,
             y_u32_stride: y_stride / 4,
             uv_u32_stride: uv_stride / 4,
+            u_offset_u32: (y_size / 4) as u32,
+            v_offset_u32: ((y_size + uv_size) / 4) as u32,
+            skip_srgb_encode: u32::from(skip_srgb_encode),
+            _pad: 0,
         };
         ctx.queue
             .write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniform));
@@ -292,30 +264,17 @@ impl YuvReadback {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: wgpu::BindingResource::TextureView(linear_view),
+                    resource: wgpu::BindingResource::TextureView(src_view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: self.gpu_y.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: self.gpu_u.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: self.gpu_v.as_entire_binding(),
+                    resource: self.gpu_buf.as_entire_binding(),
                 },
             ],
         });
 
-        let slot_idx = self.staging.acquire_slot_idx(&ctx.device, y_size, uv_size);
+        let slot_idx = self.staging.acquire_slot_idx(&ctx.device, total_size);
         let slot = &self.staging.slots[slot_idx];
-        let mut enc = ctx
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("rgb_to_yuv_enc"),
-            });
 
         {
             let mut cpass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -323,28 +282,16 @@ impl YuvReadback {
                 timestamp_writes: None,
             });
             cpass.set_bind_group(0, &bg, &[]);
-
-            cpass.set_pipeline(&self.y_pipeline);
-            let y_u32_cols = width.div_ceil(4);
-            cpass.dispatch_workgroups(y_u32_cols.div_ceil(8), height.div_ceil(8), 1);
-
-            cpass.set_pipeline(&self.uv_pipeline);
-            let uv_u32_cols = uv_w.div_ceil(4);
-            cpass.dispatch_workgroups(uv_u32_cols.div_ceil(8), uv_h.div_ceil(8), 1);
+            cpass.set_pipeline(&self.pipeline);
+            let tiles_x = width.div_ceil(8);
+            let tiles_y = height.div_ceil(2);
+            cpass.dispatch_workgroups(tiles_x.div_ceil(8), tiles_y.div_ceil(8), 1);
         }
 
-        enc.copy_buffer_to_buffer(&self.gpu_y, 0, &slot.y_buf, 0, y_size);
-        enc.copy_buffer_to_buffer(&self.gpu_u, 0, &slot.u_buf, 0, uv_size);
-        enc.copy_buffer_to_buffer(&self.gpu_v, 0, &slot.v_buf, 0, uv_size);
-        ctx.queue.submit([enc.finish()]);
+        enc.copy_buffer_to_buffer(&self.gpu_buf, 0, &slot.buf, 0, total_size);
 
-        let rx_y = start_map_async(&slot.y_buf, y_size);
-        let rx_u = start_map_async(&slot.u_buf, uv_size);
-        let rx_v = start_map_async(&slot.v_buf, uv_size);
-
-        self.pending.push_back(PendingReadback {
+        Ok(EncodedYuvJob {
             slot_idx,
-            frame_idx,
             width,
             height,
             uv_w,
@@ -353,10 +300,46 @@ impl YuvReadback {
             uv_stride,
             y_size,
             uv_size,
-            rx_y,
-            rx_u,
-            rx_v,
+            total_size,
+        })
+    }
+
+    /// Starts async readback mapping for a job encoded via [`Self::encode_convert`] after submit.
+    pub fn finish_enqueue(&mut self, job: EncodedYuvJob, frame_idx: i64) {
+        let slot = &self.staging.slots[job.slot_idx];
+        let rx = start_map_async(&slot.buf, job.total_size);
+        self.pending.push_back(PendingReadback {
+            slot_idx: job.slot_idx,
+            frame_idx,
+            width: job.width,
+            height: job.height,
+            uv_w: job.uv_w,
+            uv_h: job.uv_h,
+            y_stride: job.y_stride,
+            uv_stride: job.uv_stride,
+            y_size: job.y_size,
+            uv_size: job.uv_size,
+            total_size: job.total_size,
+            rx,
         });
+    }
+
+    pub fn enqueue_convert(
+        &mut self,
+        ctx: &GpuContext,
+        linear_view: &wgpu::TextureView,
+        width: u32,
+        height: u32,
+        frame_idx: i64,
+    ) -> Result<(), RenderError> {
+        let mut enc = ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("rgb_to_yuv_enc"),
+            });
+        let job = self.encode_convert(&mut enc, ctx, linear_view, width, height, false)?;
+        ctx.queue.submit([enc.finish()]);
+        self.finish_enqueue(job, frame_idx);
         Ok(())
     }
 
@@ -369,55 +352,28 @@ impl YuvReadback {
             return Ok(None);
         };
         let slot = &self.staging.slots[req.slot_idx];
-        let res_y = await_map_rx(ctx, &req.rx_y);
-        let res_u = await_map_rx(ctx, &req.rx_u);
-        let res_v = await_map_rx(ctx, &req.rx_v);
+        await_map_rx(ctx, &req.rx)?;
 
-        if res_y.is_err() || res_u.is_err() || res_v.is_err() {
-            if res_y.is_ok() {
-                slot.y_buf.unmap();
-            }
-            if res_u.is_ok() {
-                slot.u_buf.unmap();
-            }
-            if res_v.is_ok() {
-                slot.v_buf.unmap();
-            }
-            return Err(res_y.and(res_u).and(res_v).unwrap_err());
-        }
+        let copy_res = (|| -> Result<(), RenderError> {
+            let slice = slot.buf.slice(0..req.total_size);
+            let mapped = slice
+                .get_mapped_range()
+                .map_err(|_| wgpu::BufferAsyncError)?;
+            let y_bytes = &mapped[0..req.y_size as usize];
+            let u_start = req.y_size as usize;
+            let u_bytes = &mapped[u_start..u_start + req.uv_size as usize];
+            let v_start = u_start + req.uv_size as usize;
+            let v_bytes = &mapped[v_start..v_start + req.uv_size as usize];
 
-        let ry = unpad_mapped_into(
-            &slot.y_buf,
-            req.y_size,
-            req.width,
-            req.height,
-            req.y_stride,
-            &mut dst.y,
-        );
-        let ru = unpad_mapped_into(
-            &slot.u_buf,
-            req.uv_size,
-            req.uv_w,
-            req.uv_h,
-            req.uv_stride,
-            &mut dst.u,
-        );
-        let rv = unpad_mapped_into(
-            &slot.v_buf,
-            req.uv_size,
-            req.uv_w,
-            req.uv_h,
-            req.uv_stride,
-            &mut dst.v,
-        );
+            unpad_slice_into(y_bytes, req.width, req.height, req.y_stride, &mut dst.y);
+            unpad_slice_into(u_bytes, req.uv_w, req.uv_h, req.uv_stride, &mut dst.u);
+            unpad_slice_into(v_bytes, req.uv_w, req.uv_h, req.uv_stride, &mut dst.v);
+            Ok(())
+        })();
 
-        slot.y_buf.unmap();
-        slot.u_buf.unmap();
-        slot.v_buf.unmap();
+        slot.buf.unmap();
+        copy_res?;
 
-        ry?;
-        ru?;
-        rv?;
         dst.width = req.width;
         dst.height = req.height;
         Ok(Some(req.frame_idx))
@@ -437,14 +393,8 @@ impl YuvReadback {
     pub fn discard_pending(&mut self, ctx: &GpuContext) {
         while let Some(req) = self.pending.pop_front() {
             let slot = &self.staging.slots[req.slot_idx];
-            if await_map_rx(ctx, &req.rx_y).is_ok() {
-                slot.y_buf.unmap();
-            }
-            if await_map_rx(ctx, &req.rx_u).is_ok() {
-                slot.u_buf.unmap();
-            }
-            if await_map_rx(ctx, &req.rx_v).is_ok() {
-                slot.v_buf.unmap();
+            if await_map_rx(ctx, &req.rx).is_ok() {
+                slot.buf.unmap();
             }
         }
     }
@@ -465,7 +415,118 @@ impl YuvReadback {
     }
 }
 
+/// Single-pass 2-row Q16 fixed-point BT.709 limited-range RGBA8 -> YUV420p band converter.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn convert_rgba_band_bt709(
+    rgba: &[u8],
+    w: usize,
+    h: usize,
+    cw: usize,
+    cy_start: usize,
+    cy_end: usize,
+    y_out: &mut [u8],
+    u_out: &mut [u8],
+    v_out: &mut [u8],
+) {
+    // BT.709 limited-range Q16 coefficients:
+    // Y  = 16  + ((11966*R + 40255*G + 4064*B + 32768) >> 16)
+    // Cb = 128 + ((-1649*Rsum - 5547*Gsum + 7196*Bsum + 32768) >> 16)
+    // Cr = 128 + (( 7196*Rsum - 6536*Gsum -  660*Bsum + 32768) >> 16)
+    const YR: i32 = 11966;
+    const YG: i32 = 40255;
+    const YB: i32 = 4064;
+    const UR: i32 = -1649;
+    const UG: i32 = -5547;
+    const UB: i32 = 7196;
+    const VR: i32 = 7196;
+    const VG: i32 = -6536;
+    const VB: i32 = -660;
+
+    let row_bytes = w * 4;
+    let pairs_x = w / 2;
+    let odd_x = (w & 1) != 0;
+
+    for cy in cy_start..cy_end {
+        let y0 = cy * 2;
+        let y1 = (y0 + 1).min(h - 1);
+        let has_y1 = y0 + 1 < h;
+
+        let rgba0 = &rgba[y0 * row_bytes..(y0 + 1) * row_bytes];
+        let rgba1 = &rgba[y1 * row_bytes..(y1 + 1) * row_bytes];
+
+        let local_cy = cy - cy_start;
+        let y_row0_off = local_cy * 2 * w;
+        let y_row1_off = y_row0_off + w;
+        let uv_off = local_cy * cw;
+
+        for cx in 0..pairs_x {
+            let x0 = cx * 2;
+            let p0 = x0 * 4;
+
+            let r00 = rgba0[p0] as i32;
+            let g00 = rgba0[p0 + 1] as i32;
+            let b00 = rgba0[p0 + 2] as i32;
+            let r10 = rgba0[p0 + 4] as i32;
+            let g10 = rgba0[p0 + 5] as i32;
+            let b10 = rgba0[p0 + 6] as i32;
+
+            let r01 = rgba1[p0] as i32;
+            let g01 = rgba1[p0 + 1] as i32;
+            let b01 = rgba1[p0 + 2] as i32;
+            let r11 = rgba1[p0 + 4] as i32;
+            let g11 = rgba1[p0 + 5] as i32;
+            let b11 = rgba1[p0 + 6] as i32;
+
+            y_out[y_row0_off + x0] =
+                (16 + ((YR * r00 + YG * g00 + YB * b00 + 32768) >> 16)).clamp(16, 235) as u8;
+            y_out[y_row0_off + x0 + 1] =
+                (16 + ((YR * r10 + YG * g10 + YB * b10 + 32768) >> 16)).clamp(16, 235) as u8;
+            if has_y1 {
+                y_out[y_row1_off + x0] =
+                    (16 + ((YR * r01 + YG * g01 + YB * b01 + 32768) >> 16)).clamp(16, 235) as u8;
+                y_out[y_row1_off + x0 + 1] =
+                    (16 + ((YR * r11 + YG * g11 + YB * b11 + 32768) >> 16)).clamp(16, 235) as u8;
+            }
+
+            let rs = r00 + r10 + r01 + r11;
+            let gs = g00 + g10 + g01 + g11;
+            let bs = b00 + b10 + b01 + b11;
+            u_out[uv_off + cx] =
+                (128 + ((UR * rs + UG * gs + UB * bs + 32768) >> 16)).clamp(16, 240) as u8;
+            v_out[uv_off + cx] =
+                (128 + ((VR * rs + VG * gs + VB * bs + 32768) >> 16)).clamp(16, 240) as u8;
+        }
+
+        if odd_x {
+            let x0 = w - 1;
+            let p0 = x0 * 4;
+            let r00 = rgba0[p0] as i32;
+            let g00 = rgba0[p0 + 1] as i32;
+            let b00 = rgba0[p0 + 2] as i32;
+            let r01 = rgba1[p0] as i32;
+            let g01 = rgba1[p0 + 1] as i32;
+            let b01 = rgba1[p0 + 2] as i32;
+
+            y_out[y_row0_off + x0] =
+                (16 + ((YR * r00 + YG * g00 + YB * b00 + 32768) >> 16)).clamp(16, 235) as u8;
+            if has_y1 {
+                y_out[y_row1_off + x0] =
+                    (16 + ((YR * r01 + YG * g01 + YB * b01 + 32768) >> 16)).clamp(16, 235) as u8;
+            }
+            let rs = (r00 + r01) * 2;
+            let gs = (g00 + g01) * 2;
+            let bs = (b00 + b01) * 2;
+            u_out[uv_off + pairs_x] =
+                (128 + ((UR * rs + UG * gs + UB * bs + 32768) >> 16)).clamp(16, 240) as u8;
+            v_out[uv_off + pairs_x] =
+                (128 + ((VR * rs + VG * gs + VB * bs + 32768) >> 16)).clamp(16, 240) as u8;
+        }
+    }
+}
+
 /// CPU fallback converting sRGB-encoded `RGBA8` pixels into limited-range BT.709 `YUV420P` planes.
+/// Uses single-pass 2-row Q16 fixed-point math, parallelized across bands for HD/4K frames.
 pub fn rgba8_to_yuv420p_bt709(rgba: &[u8], width: u32, height: u32, dst: &mut Yuv420pPlanes) {
     let w = width as usize;
     let h = height as usize;
@@ -477,50 +538,135 @@ pub fn rgba8_to_yuv420p_bt709(rgba: &[u8], width: u32, height: u32, dst: &mut Yu
     dst.u.resize(cw * ch, 128);
     dst.v.resize(cw * ch, 128);
 
-    for y in 0..h {
-        let row = y * w;
-        for x in 0..w {
-            let p = (row + x) * 4;
-            if p + 2 < rgba.len() {
-                let r = rgba[p] as f32 / 255.0;
-                let g = rgba[p + 1] as f32 / 255.0;
-                let b = rgba[p + 2] as f32 / 255.0;
-                let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-                dst.y[row + x] = (16.0 + 219.0 * luma).round().clamp(16.0, 235.0) as u8;
-            }
-        }
+    if w == 0 || h == 0 || rgba.len() < w * h * 4 {
+        return;
     }
 
-    for cy in 0..ch {
-        let y0 = (cy * 2).min(h.saturating_sub(1));
-        let y1 = (cy * 2 + 1).min(h.saturating_sub(1));
-        for cx in 0..cw {
-            let x0 = (cx * 2).min(w.saturating_sub(1));
-            let x1 = (cx * 2 + 1).min(w.saturating_sub(1));
-            let mut r_sum = 0.0_f32;
-            let mut g_sum = 0.0_f32;
-            let mut b_sum = 0.0_f32;
-            let mut count = 0.0_f32;
-            for &(px, py) in &[(x0, y0), (x1, y0), (x0, y1), (x1, y1)] {
-                let p = (py * w + px) * 4;
-                if p + 2 < rgba.len() {
-                    r_sum += rgba[p] as f32 / 255.0;
-                    g_sum += rgba[p + 1] as f32 / 255.0;
-                    b_sum += rgba[p + 2] as f32 / 255.0;
-                    count += 1.0;
-                }
-            }
-            if count > 0.0 {
-                let r = r_sum / count;
-                let g = g_sum / count;
-                let b = b_sum / count;
-                let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-                let cb = (b - luma) / 1.8556;
-                let cr = (r - luma) / 1.5748;
-                dst.u[cy * cw + cx] = (128.0 + 224.0 * cb).round().clamp(16.0, 240.0) as u8;
-                dst.v[cy * cw + cx] = (128.0 + 224.0 * cr).round().clamp(16.0, 240.0) as u8;
-            }
+    let threads = if w * h >= 640 * 360 {
+        std::thread::available_parallelism()
+            .map(|n| n.get().clamp(1, 4))
+            .unwrap_or(1)
+            .min(ch.max(1))
+    } else {
+        1
+    };
+
+    if threads <= 1 {
+        convert_rgba_band_bt709(rgba, w, h, cw, 0, ch, &mut dst.y, &mut dst.u, &mut dst.v);
+        return;
+    }
+
+    let band_ch = ch.div_ceil(threads);
+    std::thread::scope(|scope| {
+        let mut y_rem = dst.y.as_mut_slice();
+        let mut u_rem = dst.u.as_mut_slice();
+        let mut v_rem = dst.v.as_mut_slice();
+        let mut cy_start = 0usize;
+
+        while cy_start < ch {
+            let cy_end = (cy_start + band_ch).min(ch);
+            let rows_in_band = (cy_end * 2).min(h) - cy_start * 2;
+            let (y_band, y_rest) = y_rem.split_at_mut(rows_in_band * w);
+            let (u_band, u_rest) = u_rem.split_at_mut((cy_end - cy_start) * cw);
+            let (v_band, v_rest) = v_rem.split_at_mut((cy_end - cy_start) * cw);
+            y_rem = y_rest;
+            u_rem = u_rest;
+            v_rem = v_rest;
+
+            scope.spawn(move || {
+                convert_rgba_band_bt709(rgba, w, h, cw, cy_start, cy_end, y_band, u_band, v_band);
+            });
+            cy_start = cy_end;
         }
+    });
+}
+
+/// Reusable staging buffer for CPU-fallback RGBA8 GPU-to-CPU readbacks without per-frame allocation.
+pub struct RgbaReadback {
+    staging: Option<(wgpu::Buffer, u64)>,
+}
+
+impl RgbaReadback {
+    pub fn new() -> Self {
+        Self { staging: None }
+    }
+
+    pub fn readback_into(
+        &mut self,
+        ctx: &GpuContext,
+        texture: &wgpu::Texture,
+        width: u32,
+        height: u32,
+        dst: &mut Vec<u8>,
+    ) -> Result<(), RenderError> {
+        if width == 0 || height == 0 {
+            return Err(RenderError::InvalidDimensions(width, height));
+        }
+        let row_bytes = width * 4;
+        let padded_bpr = align_bytes_per_row(row_bytes);
+        let total_size = (padded_bpr as u64) * (height as u64);
+
+        let needs_alloc = match &self.staging {
+            Some((_, sz)) => *sz < total_size,
+            None => true,
+        };
+        if needs_alloc {
+            let buf = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("rgba8_readback_staging"),
+                size: total_size,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.staging = Some((buf, total_size));
+        }
+        let staging = &self.staging.as_ref().unwrap().0;
+
+        let mut enc = ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("rgba8_readback_enc"),
+            });
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bpr),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        ctx.queue.submit([enc.finish()]);
+
+        let rx = start_map_async(staging, total_size);
+        await_map_rx(ctx, &rx)?;
+        let res = (|| -> Result<(), RenderError> {
+            let slice = staging.slice(0..total_size);
+            let mapped = slice
+                .get_mapped_range()
+                .map_err(|_| wgpu::BufferAsyncError)?;
+            unpad_slice_into(&mapped, row_bytes, height, padded_bpr, dst);
+            Ok(())
+        })();
+        staging.unmap();
+        res
+    }
+}
+
+impl Default for RgbaReadback {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -530,73 +676,19 @@ pub fn readback_rgba8(
     width: u32,
     height: u32,
 ) -> Result<Vec<u8>, RenderError> {
-    if width == 0 || height == 0 {
-        return Err(RenderError::InvalidDimensions(width, height));
-    }
-    let row_bytes = width * 4;
-    let padded_bpr = align_bytes_per_row(row_bytes);
-    let total_size = (padded_bpr as u64) * (height as u64);
-
-    let staging = ctx.device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("rgba8_readback_staging"),
-        size: total_size,
-        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-
-    let mut enc = ctx
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("rgba8_readback_enc"),
-        });
-    enc.copy_texture_to_buffer(
-        wgpu::TexelCopyTextureInfo {
-            texture,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        wgpu::TexelCopyBufferInfo {
-            buffer: &staging,
-            layout: wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(padded_bpr),
-                rows_per_image: Some(height),
-            },
-        },
-        wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        },
-    );
-    ctx.queue.submit([enc.finish()]);
-
-    let rx = start_map_async(&staging, total_size);
-    await_map_rx(ctx, &rx)?;
-    let tight = unpad_mapped_slice(&staging, total_size, row_bytes, height, padded_bpr);
-    staging.unmap();
-    tight
+    let mut rb = RgbaReadback::new();
+    let mut out = Vec::new();
+    rb.readback_into(ctx, texture, width, height, &mut out)?;
+    Ok(out)
 }
 
-fn alloc_gpu_storage(
-    device: &wgpu::Device,
-    y_size: u64,
-    uv_size: u64,
-) -> (wgpu::Buffer, wgpu::Buffer, wgpu::Buffer) {
-    let make = |label, size: u64| {
-        device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some(label),
-            size: size.max(256),
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        })
-    };
-    (
-        make("gpu_y_storage", y_size),
-        make("gpu_u_storage", uv_size),
-        make("gpu_v_storage", uv_size),
-    )
+fn alloc_gpu_storage(device: &wgpu::Device, size: u64) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("gpu_yuv_storage"),
+        size: size.max(256),
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    })
 }
 
 fn start_map_async(
@@ -628,18 +720,13 @@ fn await_map_rx(
     }
 }
 
-fn unpad_mapped_into(
-    buf: &wgpu::Buffer,
-    size: u64,
+fn unpad_slice_into(
+    mapped: &[u8],
     row_bytes: u32,
     rows: u32,
     padded_stride: u32,
     dst: &mut Vec<u8>,
-) -> Result<(), RenderError> {
-    let slice = buf.slice(0..size);
-    let mapped = slice
-        .get_mapped_range()
-        .map_err(|_| wgpu::BufferAsyncError)?;
+) {
     let total = (row_bytes as usize) * (rows as usize);
     dst.clear();
     if dst.capacity() < total {
@@ -647,21 +734,12 @@ fn unpad_mapped_into(
     }
     let stride = padded_stride as usize;
     let rb = row_bytes as usize;
-    for r in 0..rows as usize {
-        let start = r * stride;
-        dst.extend_from_slice(&mapped[start..start + rb]);
+    if stride == rb {
+        dst.extend_from_slice(&mapped[..total]);
+    } else {
+        for r in 0..rows as usize {
+            let start = r * stride;
+            dst.extend_from_slice(&mapped[start..start + rb]);
+        }
     }
-    Ok(())
-}
-
-fn unpad_mapped_slice(
-    buf: &wgpu::Buffer,
-    size: u64,
-    row_bytes: u32,
-    rows: u32,
-    padded_stride: u32,
-) -> Result<Vec<u8>, RenderError> {
-    let mut tight = Vec::with_capacity((row_bytes as usize) * (rows as usize));
-    unpad_mapped_into(buf, size, row_bytes, rows, padded_stride, &mut tight)?;
-    Ok(tight)
 }

@@ -26,12 +26,12 @@ impl Default for ExportCodecConfig {
             bitrate_kbps: None,
             preset: "medium".into(),
             encoder_preference: vec![
-                "libx264".into(),
                 "h264_nvenc".into(),
-                "h264_vaapi".into(),
                 "h264_qsv".into(),
-                "h264_videotoolbox".into(),
                 "h264_mf".into(),
+                "h264_videotoolbox".into(),
+                "h264_vaapi".into(),
+                "libx264".into(),
                 "libopenh264".into(),
             ],
         }
@@ -175,10 +175,19 @@ impl Mp4Encoder {
         if y.len() < w * h || u.len() < cw * ch || v.len() < cw * ch {
             return Err(MediaError::InvalidFrameBuffer);
         }
+        // Avoid av_frame_make_writable() copying 12+ MB of stale pixels when the encoder still
+        // holds a refcount on the previous buffer: unref + fresh buffer allocation instead.
         unsafe {
-            let rc = ffmpeg_next::ffi::av_frame_make_writable(self.v_frame.as_mut_ptr());
-            if rc < 0 {
-                return Err(MediaError::Ffmpeg(ffmpeg_next::Error::from(rc)));
+            let ptr = self.v_frame.as_mut_ptr();
+            if ffmpeg_next::ffi::av_frame_is_writable(ptr) == 0 {
+                ffmpeg_next::ffi::av_frame_unref(ptr);
+                self.v_frame.set_format(self.v_pix_fmt);
+                self.v_frame.set_width(self.width);
+                self.v_frame.set_height(self.height);
+                let rc = ffmpeg_next::ffi::av_frame_get_buffer(ptr, 0);
+                if rc < 0 {
+                    return Err(MediaError::Ffmpeg(ffmpeg_next::Error::from(rc)));
+                }
             }
         }
         copy_into_ff_plane(y, w, h, self.v_frame.stride(0), self.v_frame.data_mut(0));
@@ -303,9 +312,16 @@ fn encode_audio_slice(
     octx: &mut format::context::Output,
 ) -> Result<(), MediaError> {
     unsafe {
-        let rc = ffmpeg_next::ffi::av_frame_make_writable(a_frame.as_mut_ptr());
-        if rc < 0 {
-            return Err(MediaError::Ffmpeg(ffmpeg_next::Error::from(rc)));
+        let ptr = a_frame.as_mut_ptr();
+        if ffmpeg_next::ffi::av_frame_is_writable(ptr) == 0 {
+            ffmpeg_next::ffi::av_frame_unref(ptr);
+            a_frame.set_format(format::Sample::F32(format::sample::Type::Planar));
+            a_frame.set_channel_layout(ChannelLayout::STEREO);
+            a_frame.set_samples(samples);
+            let rc = ffmpeg_next::ffi::av_frame_get_buffer(ptr, 0);
+            if rc < 0 {
+                return Err(MediaError::Ffmpeg(ffmpeg_next::Error::from(rc)));
+            }
         }
     }
     a_frame.set_rate(a_enc_tb.denominator() as u32);
@@ -361,6 +377,11 @@ fn copy_into_ff_plane(
     dst_stride: usize,
     dst: &mut [u8],
 ) {
+    let total = row_bytes * rows;
+    if dst_stride == row_bytes && src.len() >= total && dst.len() >= total {
+        dst[..total].copy_from_slice(&src[..total]);
+        return;
+    }
     for r in 0..rows {
         let s0 = r * row_bytes;
         let d0 = r * dst_stride;
@@ -380,9 +401,14 @@ fn pack_uv_into_nv12(u: &[u8], v: &[u8], cw: usize, ch: usize, dst_stride: usize
         let u_row = &u[s0..s0 + cw];
         let v_row = &v[s0..s0 + cw];
         let dst_row = &mut dst[d0..d0 + cw * 2];
-        for i in 0..cw {
-            dst_row[i * 2] = u_row[i];
-            dst_row[i * 2 + 1] = v_row[i];
+        for (pair, (&ub, &vb)) in dst_row
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .zip(u_row.iter().zip(v_row.iter()))
+        {
+            pair[0] = ub;
+            pair[1] = vb;
         }
     }
 }
@@ -450,7 +476,7 @@ fn open_video_encoder(
             enc.set_color_transfer_characteristic(color::TransferCharacteristic::BT709);
             if let Some(kbps) = cfg.bitrate_kbps {
                 enc.set_bit_rate((kbps as usize) * 1000);
-            } else if name == "h264_nvenc" {
+            } else if matches!(name.as_str(), "h264_nvenc" | "h264_qsv") {
                 enc.set_bit_rate(0);
             } else if name != "libx264" {
                 enc.set_bit_rate(recommended_bitrate_bps(cfg.width, cfg.height, cfg.fps));
@@ -460,17 +486,33 @@ fn open_video_encoder(
             }
 
             let mut opts = Dictionary::new();
-            if name == "libx264" {
-                opts.set("preset", &cfg.preset);
-                if cfg.bitrate_kbps.is_none() {
-                    opts.set("crf", &cfg.crf.to_string());
+            match name.as_str() {
+                "libx264" => {
+                    opts.set("preset", &cfg.preset);
+                    if cfg.bitrate_kbps.is_none() {
+                        opts.set("crf", &cfg.crf.to_string());
+                    }
                 }
-            } else if name == "h264_nvenc" {
-                opts.set("preset", "p4");
-                if cfg.bitrate_kbps.is_none() {
-                    opts.set("rc", "vbr");
-                    opts.set("cq", &cfg.crf.to_string());
+                "h264_nvenc" => {
+                    opts.set("preset", "p4");
+                    if cfg.bitrate_kbps.is_none() {
+                        opts.set("rc", "vbr");
+                        opts.set("cq", &cfg.crf.to_string());
+                    }
                 }
+                "h264_qsv" => {
+                    opts.set("preset", "medium");
+                    if cfg.bitrate_kbps.is_none() {
+                        opts.set("global_quality", &cfg.crf.to_string());
+                    }
+                }
+                "h264_mf" if cfg.bitrate_kbps.is_none() => {
+                    // Map CRF (0..51) -> MF quality (100..1)
+                    let mf_q = (100i32 - (cfg.crf as i32) * 2).clamp(20, 95);
+                    opts.set("rate_control", "quality");
+                    opts.set("quality", &mf_q.to_string());
+                }
+                _ => {}
             }
 
             match enc.open_with(opts) {

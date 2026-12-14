@@ -28,6 +28,7 @@ fn make_solid_yuv420p(
     let cw = w.div_ceil(2);
     let ch = h.div_ceil(2);
     VideoFrame {
+        frame_id: kadr_core::next_frame_id(),
         width: w,
         height: h,
         pts: Time::ZERO,
@@ -61,6 +62,7 @@ fn make_gradient_rgba8(w: u32, h: u32) -> VideoFrame {
         }
     }
     VideoFrame {
+        frame_id: kadr_core::next_frame_id(),
         width: w,
         height: h,
         pts: Time::ZERO,
@@ -182,6 +184,7 @@ fn cross_dissolve_midpoint_blends_linear_light() {
     let mut comp = Compositor::new(ctx.clone(), 64, 64);
 
     let red = VideoFrame {
+        frame_id: kadr_core::next_frame_id(),
         width: 64,
         height: 64,
         pts: Time::ZERO,
@@ -193,6 +196,7 @@ fn cross_dissolve_midpoint_blends_linear_light() {
         }],
     };
     let blue = VideoFrame {
+        frame_id: kadr_core::next_frame_id(),
         width: 64,
         height: 64,
         pts: Time::ZERO,
@@ -293,6 +297,7 @@ fn user_rotation_keeps_scale_and_base_rotation_uses_visual_axes() {
     };
     let mut comp = Compositor::new(ctx.clone(), 100, 100);
     let green_rect = VideoFrame {
+        frame_id: kadr_core::next_frame_id(),
         width: 100,
         height: 50,
         pts: Time::ZERO,
@@ -495,6 +500,7 @@ fn compact_8unorm_compositor_mode_preserves_colors_and_switches_cleanly() {
     assert_eq!(comp.precision(), CompositorPrecision::Compact8Unorm);
 
     let red = VideoFrame {
+        frame_id: kadr_core::next_frame_id(),
         width: 64,
         height: 64,
         pts: Time::ZERO,
@@ -506,6 +512,7 @@ fn compact_8unorm_compositor_mode_preserves_colors_and_switches_cleanly() {
         }],
     };
     let blue = VideoFrame {
+        frame_id: kadr_core::next_frame_id(),
         width: 64,
         height: 64,
         pts: Time::ZERO,
@@ -563,6 +570,7 @@ fn compact_8unorm_skips_preview_target_and_cpu_yuv_fallback_works() {
     let mut comp =
         Compositor::new_with_precision(ctx.clone(), 64, 64, CompositorPrecision::Compact8Unorm);
     let red = VideoFrame {
+        frame_id: kadr_core::next_frame_id(),
         width: 64,
         height: 64,
         pts: Time::ZERO,
@@ -596,4 +604,72 @@ fn compact_8unorm_skips_preview_target_and_cpu_yuv_fallback_works() {
     assert!((planes.y[32 * 64 + 32] as i32 - 63).abs() <= 4);
     assert!((planes.u[16 * 32 + 16] as i32 - 102).abs() <= 4);
     assert!((planes.v[16 * 32 + 16] as i32 - 240).abs() <= 4);
+}
+
+#[test]
+fn frame_id_upload_cache_skips_reupload_and_single_submit_yuv_matches() {
+    let Some(ctx) = require_gpu() else {
+        return;
+    };
+    let (w, h) = (130u32, 74u32);
+    let mut comp =
+        Compositor::new_with_precision(ctx.clone(), w, h, CompositorPrecision::Compact8Unorm);
+    let mut yuv_rb = YuvReadback::new(&ctx.device);
+    let frame = make_gradient_rgba8(w, h);
+    let layer = [RenderLayer::Single(LayerClipInput {
+        frame: &frame,
+        transform: Transform::default(),
+        base_rotation_deg: 0,
+        opacity: 1.0,
+        color_adjust: (0.0, 1.0, 1.0),
+    })];
+
+    comp.render_and_enqueue_yuv(&mut yuv_rb, w, h, &layer, 0)
+        .unwrap();
+    assert_eq!(comp.uploader().upload_count(), 1);
+    assert_eq!(comp.uploader().cache_hit_count(), 0);
+    let (_, gpu_yuv) = yuv_rb.collect_oldest(&ctx).unwrap().unwrap();
+
+    // Second render of the exact same frame_id must hit texture cache with zero re-uploads.
+    comp.render_and_enqueue_yuv(&mut yuv_rb, w, h, &layer, 1)
+        .unwrap();
+    assert_eq!(comp.uploader().upload_count(), 1);
+    assert_eq!(comp.uploader().cache_hit_count(), 1);
+    let (_, gpu_yuv_2) = yuv_rb.collect_oldest(&ctx).unwrap().unwrap();
+    assert_eq!(gpu_yuv.y, gpu_yuv_2.y);
+    assert_eq!(gpu_yuv.u, gpu_yuv_2.u);
+    assert_eq!(gpu_yuv.v, gpu_yuv_2.v);
+
+    // Compare Compact8Unorm GPU YUV (skip_srgb_encode=true) against fixed-point CPU converter
+    let rgba = readback_rgba8(&ctx, comp.preview_texture(), w, h).unwrap();
+    let mut cpu_yuv = Yuv420pPlanes::default();
+    rgba8_to_yuv420p_bt709(&rgba, w, h, &mut cpu_yuv);
+    assert_eq!(gpu_yuv.y.len(), cpu_yuv.y.len());
+    assert_eq!(gpu_yuv.u.len(), cpu_yuv.u.len());
+    assert_eq!(gpu_yuv.v.len(), cpu_yuv.v.len());
+    let max_y_diff = gpu_yuv
+        .y
+        .iter()
+        .zip(&cpu_yuv.y)
+        .map(|(&a, &b)| (a as i32 - b as i32).abs())
+        .max()
+        .unwrap_or(0);
+    let max_u_diff = gpu_yuv
+        .u
+        .iter()
+        .zip(&cpu_yuv.u)
+        .map(|(&a, &b)| (a as i32 - b as i32).abs())
+        .max()
+        .unwrap_or(0);
+    let max_v_diff = gpu_yuv
+        .v
+        .iter()
+        .zip(&cpu_yuv.v)
+        .map(|(&a, &b)| (a as i32 - b as i32).abs())
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_y_diff <= 2 && max_u_diff <= 2 && max_v_diff <= 2,
+        "gpu vs cpu yuv diff too large: y={max_y_diff}, u={max_u_diff}, v={max_v_diff}"
+    );
 }

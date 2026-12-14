@@ -23,20 +23,15 @@ pub struct LayerUniform {
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
-pub struct DissolveUniform {
-    pub progress: f32,
-    pub _pad0: f32,
-    pub _pad1: f32,
-    pub _pad2: f32,
-}
-
-#[repr(C)]
-#[derive(Copy, Clone, Debug, Pod, Zeroable)]
 pub struct RgbToYuvUniform {
     pub width: u32,
     pub height: u32,
     pub y_u32_stride: u32,
     pub uv_u32_stride: u32,
+    pub u_offset_u32: u32,
+    pub v_offset_u32: u32,
+    pub skip_srgb_encode: u32,
+    pub _pad: u32,
 }
 
 #[derive(Debug, Default)]

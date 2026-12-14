@@ -40,11 +40,42 @@ pub use video_decoder::{
 };
 pub use waveform_extract::load_or_generate_waveform;
 
-/// Pre-generates thumbnails in parallel on `rayon`.
+/// Pre-generates thumbnails in parallel using a bounded thread pool (max 4 threads).
 pub fn warm_thumbnails(assets: &[kadr_core::MediaAsset]) -> Vec<(kadr_core::MediaId, Thumbnail)> {
-    use rayon::prelude::*;
-    assets
-        .par_iter()
-        .filter_map(|a| load_or_generate_thumbnail(a).ok().map(|t| (a.id, t)))
-        .collect()
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    if assets.is_empty() {
+        return Vec::new();
+    }
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(1, 4))
+        .unwrap_or(2)
+        .min(assets.len());
+    if threads <= 1 {
+        return assets
+            .iter()
+            .filter_map(|a| load_or_generate_thumbnail(a).ok().map(|t| (a.id, t)))
+            .collect();
+    }
+
+    let next_idx = AtomicUsize::new(0);
+    let results = Mutex::new(Vec::with_capacity(assets.len()));
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| {
+                loop {
+                    let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if i >= assets.len() {
+                        break;
+                    }
+                    let asset = &assets[i];
+                    if let Ok(thumb) = load_or_generate_thumbnail(asset) {
+                        results.lock().unwrap().push((asset.id, thumb));
+                    }
+                }
+            });
+        }
+    });
+    results.into_inner().unwrap()
 }

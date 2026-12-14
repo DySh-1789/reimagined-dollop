@@ -109,6 +109,160 @@ impl PcmSample for i16 {
     }
 }
 
+#[inline]
+fn eval_fade_gain(
+    sample_pos: f64,
+    left_fade: Option<(f64, f64, f64)>,
+    right_fade: Option<(f64, f64, f64)>,
+) -> f32 {
+    let mut xfade = 1.0_f32;
+    if let Some((ls_s, le_s, inv_ld)) = left_fade
+        && sample_pos >= ls_s
+        && sample_pos < le_s
+    {
+        let p = ((sample_pos - ls_s) * inv_ld).clamp(0.0, 1.0) as f32;
+        xfade *= p.sqrt();
+    }
+    if let Some((rs_s, re_s, inv_rd)) = right_fade
+        && sample_pos >= rs_s
+        && sample_pos < re_s
+    {
+        let p = ((sample_pos - rs_s) * inv_rd).clamp(0.0, 1.0) as f32;
+        xfade *= (1.0 - p).sqrt();
+    }
+    xfade
+}
+
+/// Mixes a single clip slice at `speed == 1.0` with no per-sample `f64`/`floor` math.
+/// When `fade_endpoints` is `None`, applies constant `(gain_l, gain_r)` (SIMD-friendly).
+/// When `fade_endpoints` is `Some((g0, g1))`, linearly ramps the fade gain across `[i_lo..i_hi)`.
+#[allow(clippy::too_many_arguments)]
+fn mix_clip_unit_speed<S: PcmSample>(
+    pcm: &[S],
+    pcm_frames: usize,
+    src_base_rel: f64,
+    start_frame: u64,
+    i_lo: usize,
+    i_hi: usize,
+    gain_l: f32,
+    gain_r: f32,
+    fade_endpoints: Option<(f32, f32)>,
+    out_interleaved: &mut [f32],
+) {
+    if i_lo >= i_hi || pcm_frames == 0 {
+        return;
+    }
+    let first_src_f = src_base_rel + (start_frame + i_lo as u64) as f64;
+    let skip_neg = if first_src_f < 0.0 {
+        (-first_src_f).ceil() as usize
+    } else {
+        0
+    };
+    let i_start = i_lo.saturating_add(skip_neg);
+    if i_start >= i_hi {
+        return;
+    }
+    let src_f0 = src_base_rel + (start_frame + i_start as u64) as f64;
+    let s0_start = src_f0.floor() as usize;
+    if s0_start >= pcm_frames {
+        return;
+    }
+    let max_count = (pcm_frames - s0_start).min(i_hi - i_start);
+    if max_count == 0 {
+        return;
+    }
+    let frac = (src_f0 - s0_start as f64) as f32;
+    let near_int = frac < 1e-5;
+    let total_span = (i_hi - i_lo).saturating_sub(1).max(1) as f32;
+
+    match fade_endpoints {
+        None if near_int => {
+            let src_slice = &pcm[s0_start * 2..(s0_start + max_count) * 2];
+            let dst_slice = &mut out_interleaved[i_start * 2..(i_start + max_count) * 2];
+            for (dst_pair, src_pair) in dst_slice
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .zip(src_slice.as_chunks::<2>().0)
+            {
+                dst_pair[0] += src_pair[0].to_f32() * gain_l;
+                dst_pair[1] += src_pair[1].to_f32() * gain_r;
+            }
+        }
+        None => {
+            let w0 = 1.0 - frac;
+            let w1 = frac;
+            let full_interp = max_count.min(pcm_frames.saturating_sub(1).saturating_sub(s0_start));
+            for k in 0..full_interp {
+                let s0 = (s0_start + k) * 2;
+                let l = pcm[s0].to_f32() * w0 + pcm[s0 + 2].to_f32() * w1;
+                let r = pcm[s0 + 1].to_f32() * w0 + pcm[s0 + 3].to_f32() * w1;
+                let o = (i_start + k) * 2;
+                out_interleaved[o] += l * gain_l;
+                out_interleaved[o + 1] += r * gain_r;
+            }
+            for k in full_interp..max_count {
+                let s0 = (s0_start + k) * 2;
+                let o = (i_start + k) * 2;
+                out_interleaved[o] += pcm[s0].to_f32() * gain_l;
+                out_interleaved[o + 1] += pcm[s0 + 1].to_f32() * gain_r;
+            }
+        }
+        Some((g0, g1)) => {
+            let dg = (g1 - g0) / total_span;
+            let mut xfade = g0 + dg * (i_start - i_lo) as f32;
+            if near_int {
+                for k in 0..max_count {
+                    let s0 = (s0_start + k) * 2;
+                    let o = (i_start + k) * 2;
+                    out_interleaved[o] += pcm[s0].to_f32() * gain_l * xfade;
+                    out_interleaved[o + 1] += pcm[s0 + 1].to_f32() * gain_r * xfade;
+                    xfade += dg;
+                }
+            } else {
+                let w0 = 1.0 - frac;
+                let w1 = frac;
+                let last_idx = pcm_frames - 1;
+                for k in 0..max_count {
+                    let s0 = s0_start + k;
+                    let s1 = (s0 + 1).min(last_idx);
+                    let l = pcm[s0 * 2].to_f32() * w0 + pcm[s1 * 2].to_f32() * w1;
+                    let r = pcm[s0 * 2 + 1].to_f32() * w0 + pcm[s1 * 2 + 1].to_f32() * w1;
+                    let o = (i_start + k) * 2;
+                    out_interleaved[o] += l * gain_l * xfade;
+                    out_interleaved[o + 1] += r * gain_r * xfade;
+                    xfade += dg;
+                }
+            }
+        }
+    }
+}
+
+/// Returns `Some((g0, g1))` if the active fades cover `[block_s0, block_s1)` cleanly (so linear
+/// ramp across the short audio block accurately replaces per-sample `sqrt()`), or `None` if a
+/// fade boundary falls strictly inside the block.
+#[inline]
+fn try_linearize_fades(
+    block_s0: f64,
+    block_s1_last: f64,
+    left_fade: Option<(f64, f64, f64)>,
+    right_fade: Option<(f64, f64, f64)>,
+) -> Option<(f32, f32)> {
+    if let Some((ls, le, _)) = left_fade
+        && !(block_s0 >= ls && block_s1_last < le)
+    {
+        return None;
+    }
+    if let Some((rs, re, _)) = right_fade
+        && !(block_s0 >= rs && block_s1_last < re)
+    {
+        return None;
+    }
+    let g0 = eval_fade_gain(block_s0, left_fade, right_fade);
+    let g1 = eval_fade_gain(block_s1_last, left_fade, right_fade);
+    Some((g0, g1))
+}
+
 /// Mixes `[start_frame .. start_frame + frame_count)` of `timeline` into `out_interleaved`
 /// (`len == frame_count * 2`) with sample-accurate clip bounds, gain/pan, and transition crossfades.
 pub fn render_timeline_audio_block<'a, S, F>(
@@ -132,17 +286,21 @@ pub fn render_timeline_audio_block<'a, S, F>(
     let block_t1 = kadr_core::Time::from_secs_f64((start_frame + frame_count as u64) as f64 / sr);
 
     for trk in timeline.audible_audio_tracks() {
-        for (idx, clip) in trk.clips.iter().enumerate() {
-            let Some(pcm) = pcm_lookup(clip.source) else {
-                continue;
-            };
-            let pcm_frames = pcm.len() / 2;
-            if pcm_frames == 0 {
-                continue;
-            }
+        let max_tr_pad = trk
+            .transitions
+            .iter()
+            .map(|tr| tr.duration)
+            .max()
+            .unwrap_or(kadr_core::Time::ZERO);
+        let search_t0 = kadr_core::Time(block_t0.0.saturating_sub(max_tr_pad.0));
+        let search_t1 = kadr_core::Time(block_t1.0.saturating_add(max_tr_pad.0));
+        let clip_range = trk.visible_clip_range(search_t0, search_t1);
+
+        for idx in clip_range {
+            let clip = &trk.clips[idx];
 
             // Check if adjacent transitions extend clip's effective span via handles
-            let left_tr = if idx > 0 {
+            let left_tr = if idx > 0 && !trk.transitions.is_empty() {
                 let prev = &trk.clips[idx - 1];
                 trk.transitions
                     .iter()
@@ -151,12 +309,16 @@ pub fn render_timeline_audio_block<'a, S, F>(
             } else {
                 None
             };
-            let right_tr = trk.clips.get(idx + 1).and_then(|next| {
-                trk.transitions
-                    .iter()
-                    .find(|tr| tr.left == clip.id && tr.right == next.id)
-                    .map(|tr| tr.span_at_junction(clip.timeline_end()))
-            });
+            let right_tr = if !trk.transitions.is_empty() {
+                trk.clips.get(idx + 1).and_then(|next| {
+                    trk.transitions
+                        .iter()
+                        .find(|tr| tr.left == clip.id && tr.right == next.id)
+                        .map(|tr| tr.span_at_junction(clip.timeline_end()))
+                })
+            } else {
+                None
+            };
 
             let eff_start = left_tr.map(|(s, _)| s).unwrap_or(clip.timeline_start);
             let eff_end = right_tr.map(|(_, e)| e).unwrap_or(clip.timeline_end());
@@ -169,6 +331,15 @@ pub fn render_timeline_audio_block<'a, S, F>(
             if base_gain <= 0.0 {
                 continue;
             }
+
+            let Some(pcm) = pcm_lookup(clip.source) else {
+                continue;
+            };
+            let pcm_frames = pcm.len() / 2;
+            if pcm_frames == 0 {
+                continue;
+            }
+
             let (pan_l, pan_r) = pan_gains(clip.audio.pan);
             let gain_l = base_gain * pan_l;
             let gain_r = base_gain * pan_r;
@@ -202,18 +373,62 @@ pub fn render_timeline_audio_block<'a, S, F>(
             let src_base =
                 (clip.source_in.as_secs_f64() - clip.timeline_start.as_secs_f64() * src_step) * sr;
 
-            let left_fade = left_tr.map(|(ls, le)| {
-                let ls_s = ls.as_secs_f64() * sr;
-                let le_s = le.as_secs_f64() * sr;
-                let inv = 1.0 / (le_s - ls_s).max(1e-9);
-                (ls_s, le_s, inv)
-            });
-            let right_fade = right_tr.map(|(rs, re)| {
-                let rs_s = rs.as_secs_f64() * sr;
-                let re_s = re.as_secs_f64() * sr;
-                let inv = 1.0 / (re_s - rs_s).max(1e-9);
-                (rs_s, re_s, inv)
-            });
+            let block_s0 = (start_frame + i_lo as u64) as f64;
+            let block_s1 = (start_frame + i_hi as u64) as f64;
+            let left_fade = left_tr
+                .map(|(ls, le)| {
+                    let ls_s = ls.as_secs_f64() * sr;
+                    let le_s = le.as_secs_f64() * sr;
+                    let inv = 1.0 / (le_s - ls_s).max(1e-9);
+                    (ls_s, le_s, inv)
+                })
+                .filter(|&(ls, le, _)| block_s1 > ls && block_s0 < le);
+            let right_fade = right_tr
+                .map(|(rs, re)| {
+                    let rs_s = rs.as_secs_f64() * sr;
+                    let re_s = re.as_secs_f64() * sr;
+                    let inv = 1.0 / (re_s - rs_s).max(1e-9);
+                    (rs_s, re_s, inv)
+                })
+                .filter(|&(rs, re, _)| block_s1 > rs && block_s0 < re);
+
+            if (src_step - 1.0).abs() < 1e-9 {
+                if left_fade.is_none() && right_fade.is_none() {
+                    mix_clip_unit_speed(
+                        pcm,
+                        pcm_frames,
+                        src_base,
+                        start_frame,
+                        i_lo,
+                        i_hi,
+                        gain_l,
+                        gain_r,
+                        None,
+                        out_interleaved,
+                    );
+                    continue;
+                }
+                if let Some(endpoints) = try_linearize_fades(
+                    block_s0,
+                    (start_frame + (i_hi - 1) as u64) as f64,
+                    left_fade,
+                    right_fade,
+                ) {
+                    mix_clip_unit_speed(
+                        pcm,
+                        pcm_frames,
+                        src_base,
+                        start_frame,
+                        i_lo,
+                        i_hi,
+                        gain_l,
+                        gain_r,
+                        Some(endpoints),
+                        out_interleaved,
+                    );
+                    continue;
+                }
+            }
 
             for i in i_lo..i_hi {
                 let sample_pos = (start_frame + i as u64) as f64;
@@ -227,22 +442,7 @@ pub fn render_timeline_audio_block<'a, S, F>(
                 }
                 let s1 = (s0 + 1).min(pcm_frames - 1);
                 let frac = (src_f - s0 as f64) as f32;
-
-                let mut xfade = 1.0_f32;
-                if let Some((ls_s, le_s, inv_ld)) = left_fade
-                    && sample_pos >= ls_s
-                    && sample_pos < le_s
-                {
-                    let p = ((sample_pos - ls_s) * inv_ld).clamp(0.0, 1.0) as f32;
-                    xfade *= p.sqrt();
-                }
-                if let Some((rs_s, re_s, inv_rd)) = right_fade
-                    && sample_pos >= rs_s
-                    && sample_pos < re_s
-                {
-                    let p = ((sample_pos - rs_s) * inv_rd).clamp(0.0, 1.0) as f32;
-                    xfade *= (1.0 - p).sqrt();
-                }
+                let xfade = eval_fade_gain(sample_pos, left_fade, right_fade);
 
                 let l = pcm[s0 * 2].to_f32() * (1.0 - frac) + pcm[s1 * 2].to_f32() * frac;
                 let r = pcm[s0 * 2 + 1].to_f32() * (1.0 - frac) + pcm[s1 * 2 + 1].to_f32() * frac;
@@ -286,8 +486,20 @@ pub fn render_timeline_audio_block_streaming<F>(
     let block_t1 = kadr_core::Time::from_secs_f64((start_frame + frame_count as u64) as f64 / sr);
 
     for trk in timeline.audible_audio_tracks() {
-        for (idx, clip) in trk.clips.iter().enumerate() {
-            let left_tr = if idx > 0 {
+        let max_tr_pad = trk
+            .transitions
+            .iter()
+            .map(|tr| tr.duration)
+            .max()
+            .unwrap_or(kadr_core::Time::ZERO);
+        let search_t0 = kadr_core::Time(block_t0.0.saturating_sub(max_tr_pad.0));
+        let search_t1 = kadr_core::Time(block_t1.0.saturating_add(max_tr_pad.0));
+        let clip_range = trk.visible_clip_range(search_t0, search_t1);
+
+        for idx in clip_range {
+            let clip = &trk.clips[idx];
+
+            let left_tr = if idx > 0 && !trk.transitions.is_empty() {
                 let prev = &trk.clips[idx - 1];
                 trk.transitions
                     .iter()
@@ -296,12 +508,16 @@ pub fn render_timeline_audio_block_streaming<F>(
             } else {
                 None
             };
-            let right_tr = trk.clips.get(idx + 1).and_then(|next| {
-                trk.transitions
-                    .iter()
-                    .find(|tr| tr.left == clip.id && tr.right == next.id)
-                    .map(|tr| tr.span_at_junction(clip.timeline_end()))
-            });
+            let right_tr = if !trk.transitions.is_empty() {
+                trk.clips.get(idx + 1).and_then(|next| {
+                    trk.transitions
+                        .iter()
+                        .find(|tr| tr.left == clip.id && tr.right == next.id)
+                        .map(|tr| tr.span_at_junction(clip.timeline_end()))
+                })
+            } else {
+                None
+            };
 
             let eff_start = left_tr.map(|(s, _)| s).unwrap_or(clip.timeline_start);
             let eff_end = right_tr.map(|(_, e)| e).unwrap_or(clip.timeline_end());
@@ -365,18 +581,63 @@ pub fn render_timeline_audio_block_streaming<F>(
                 continue;
             }
 
-            let left_fade = left_tr.map(|(ls, le)| {
-                let ls_s = ls.as_secs_f64() * sr;
-                let le_s = le.as_secs_f64() * sr;
-                let inv = 1.0 / (le_s - ls_s).max(1e-9);
-                (ls_s, le_s, inv)
-            });
-            let right_fade = right_tr.map(|(rs, re)| {
-                let rs_s = rs.as_secs_f64() * sr;
-                let re_s = re.as_secs_f64() * sr;
-                let inv = 1.0 / (re_s - rs_s).max(1e-9);
-                (rs_s, re_s, inv)
-            });
+            let block_s0 = (start_frame + i_lo as u64) as f64;
+            let block_s1 = (start_frame + i_hi as u64) as f64;
+            let left_fade = left_tr
+                .map(|(ls, le)| {
+                    let ls_s = ls.as_secs_f64() * sr;
+                    let le_s = le.as_secs_f64() * sr;
+                    let inv = 1.0 / (le_s - ls_s).max(1e-9);
+                    (ls_s, le_s, inv)
+                })
+                .filter(|&(ls, le, _)| block_s1 > ls && block_s0 < le);
+            let right_fade = right_tr
+                .map(|(rs, re)| {
+                    let rs_s = rs.as_secs_f64() * sr;
+                    let re_s = re.as_secs_f64() * sr;
+                    let inv = 1.0 / (re_s - rs_s).max(1e-9);
+                    (rs_s, re_s, inv)
+                })
+                .filter(|&(rs, re, _)| block_s1 > rs && block_s0 < re);
+
+            if (src_step - 1.0).abs() < 1e-9 {
+                let src_base_rel = src_base - s_min as f64;
+                if left_fade.is_none() && right_fade.is_none() {
+                    mix_clip_unit_speed(
+                        win_buf,
+                        win_frames,
+                        src_base_rel,
+                        start_frame,
+                        i_lo,
+                        i_hi,
+                        gain_l,
+                        gain_r,
+                        None,
+                        out_interleaved,
+                    );
+                    continue;
+                }
+                if let Some(endpoints) = try_linearize_fades(
+                    block_s0,
+                    (start_frame + (i_hi - 1) as u64) as f64,
+                    left_fade,
+                    right_fade,
+                ) {
+                    mix_clip_unit_speed(
+                        win_buf,
+                        win_frames,
+                        src_base_rel,
+                        start_frame,
+                        i_lo,
+                        i_hi,
+                        gain_l,
+                        gain_r,
+                        Some(endpoints),
+                        out_interleaved,
+                    );
+                    continue;
+                }
+            }
 
             for i in i_lo..i_hi {
                 let sample_pos = (start_frame + i as u64) as f64;
@@ -394,22 +655,7 @@ pub fn render_timeline_audio_block_streaming<F>(
                 }
                 let s1 = (s0 + 1).min(win_frames - 1);
                 let frac = (src_f - s0_abs as f64) as f32;
-
-                let mut xfade = 1.0_f32;
-                if let Some((ls_s, le_s, inv_ld)) = left_fade
-                    && sample_pos >= ls_s
-                    && sample_pos < le_s
-                {
-                    let p = ((sample_pos - ls_s) * inv_ld).clamp(0.0, 1.0) as f32;
-                    xfade *= p.sqrt();
-                }
-                if let Some((rs_s, re_s, inv_rd)) = right_fade
-                    && sample_pos >= rs_s
-                    && sample_pos < re_s
-                {
-                    let p = ((sample_pos - rs_s) * inv_rd).clamp(0.0, 1.0) as f32;
-                    xfade *= (1.0 - p).sqrt();
-                }
+                let xfade = eval_fade_gain(sample_pos, left_fade, right_fade);
 
                 let l = win_buf[s0 * 2] * (1.0 - frac) + win_buf[s1 * 2] * frac;
                 let r = win_buf[s0 * 2 + 1] * (1.0 - frac) + win_buf[s1 * 2 + 1] * frac;

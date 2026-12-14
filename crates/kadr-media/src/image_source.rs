@@ -31,6 +31,7 @@ pub fn load_image_frame_capped(
     let (w, h) = img.dimensions();
     let data = img.into_raw();
     Ok(Arc::new(VideoFrame {
+        frame_id: kadr_core::next_frame_id(),
         width: w,
         height: h,
         pts: Time::ZERO,

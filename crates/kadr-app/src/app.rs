@@ -168,6 +168,7 @@ impl KadrApp {
             repaint,
             memory_preset.budget(),
         );
+        playback.set_decode_scale_div(preview_quality.decode_scale_div());
 
         if let Some(seek_s) = cli.seek_secs {
             playback.seek(Time::from_secs_f64(seek_s));
@@ -303,9 +304,15 @@ impl KadrApp {
 
     fn execute_command(&mut self, cmd: Box<dyn Command>) {
         let label = cmd.label().to_string();
+        let props_only = label == "Edit Clip Properties";
         match self.history.execute(&mut self.project, cmd) {
             Ok(()) => {
-                self.sync_after_project_change();
+                if props_only {
+                    self.mark_dirty();
+                    self.playback.sync_clip_props(&self.project);
+                } else {
+                    self.sync_after_project_change();
+                }
             }
             Err(e) => {
                 self.set_status(format!("{label} blocked: {e}"));
@@ -744,8 +751,12 @@ impl eframe::App for KadrApp {
             }
         }
 
-        // Drain bounded async thumbnail / waveform completions
-        while let Ok((id, thumb)) = self.media_workers.try_recv_thumb() {
+        // Drain bounded async thumbnail / waveform completions (cap GPU uploads to 4/frame)
+        const MAX_THUMBS_PER_FRAME: usize = 4;
+        let mut thumbs_uploaded = 0usize;
+        while thumbs_uploaded < MAX_THUMBS_PER_FRAME
+            && let Ok((id, thumb)) = self.media_workers.try_recv_thumb()
+        {
             if self.project.media.assets.contains_key(&id) {
                 let img = ColorImage::from_rgba_unmultiplied(
                     [thumb.width as usize, thumb.height as usize],
@@ -753,7 +764,11 @@ impl eframe::App for KadrApp {
                 );
                 let tex = ctx.load_texture(format!("thumb_{}", id.0), img, TextureOptions::LINEAR);
                 self.thumbnails.insert(id, tex);
+                thumbs_uploaded += 1;
             }
+        }
+        if thumbs_uploaded == MAX_THUMBS_PER_FRAME {
+            ctx.request_repaint();
         }
         while let Ok((id, peaks)) = self.media_workers.try_recv_wave() {
             if self.project.media.assets.contains_key(&id) {
@@ -763,18 +778,40 @@ impl eframe::App for KadrApp {
         // Defer applying Import / Relocate completions while export or recovery modal is active so
         // they cannot mutate the project or rebuild playback caches during export.
         if !ui_locked {
+            let mut imported_count = 0usize;
+            let mut last_imported_name = None;
             while let Ok(res) = self.media_workers.try_recv_import() {
                 match res {
                     Ok(asset) => {
                         let name = asset.name.clone();
                         let asset_copy = asset.clone();
-                        self.execute_command(Box::new(kadr_core::ImportMedia::new(asset)));
-                        self.spawn_asset_analysis(ctx.clone(), asset_copy);
-                        self.set_status(format!("Imported {name}"));
+                        match self.history.execute(
+                            &mut self.project,
+                            Box::new(kadr_core::ImportMedia::new(asset)),
+                        ) {
+                            Ok(()) => {
+                                self.spawn_asset_analysis(ctx.clone(), asset_copy);
+                                imported_count += 1;
+                                last_imported_name = Some(name);
+                            }
+                            Err(e) => {
+                                self.set_status(format!("Import blocked: {e}"));
+                            }
+                        }
                     }
                     Err((path, err)) => {
                         self.set_status(format!("Failed to import {}: {err}", path.display()));
                     }
+                }
+            }
+            if imported_count > 0 {
+                self.sync_after_project_change();
+                if imported_count == 1
+                    && let Some(name) = last_imported_name
+                {
+                    self.set_status(format!("Imported {name}"));
+                } else {
+                    self.set_status(format!("Imported {imported_count} file(s)"));
                 }
             }
             while let Ok(res) = self.media_workers.try_recv_relocate() {
@@ -1099,6 +1136,7 @@ impl eframe::App for KadrApp {
 
         // Center GPU Preview
         let mut desired_preview_dims = self.preview_target_dims;
+        let prev_preview_quality = self.preview_quality;
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::central_panel(&ctx.global_style()).fill(Color32::from_rgb(14, 15, 19)),
@@ -1114,6 +1152,10 @@ impl eframe::App for KadrApp {
                     );
                 });
             });
+        if self.preview_quality != prev_preview_quality {
+            self.playback
+                .set_decode_scale_div(self.preview_quality.decode_scale_div());
+        }
         if desired_preview_dims != self.preview_target_dims {
             self.preview_target_dims = desired_preview_dims;
             ctx.request_repaint();

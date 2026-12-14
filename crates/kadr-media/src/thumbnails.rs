@@ -1,9 +1,8 @@
 use crate::probe::MediaError;
-use crate::pts_index::{PtsIndex, cache_file_for};
-use crate::video_decoder::VideoDecoder;
-use kadr_core::{MediaAsset, PixelFormat, Time, VideoFrame};
+use crate::pts_index::{cache_file_for, discard_other_streams};
+use ffmpeg_next::{Packet, codec, format, frame, software};
+use kadr_core::MediaAsset;
 use std::path::Path;
-use std::sync::Arc;
 
 pub const THUMB_WIDTH: u32 = 160;
 pub const THUMB_HEIGHT: u32 = 90;
@@ -40,17 +39,8 @@ pub fn load_or_generate_thumbnail(asset: &MediaAsset) -> Result<Thumbnail, Media
             rgba8: resized.into_raw(),
         }
     } else if let Some(v) = &asset.video {
-        let pts_idx = Arc::new(PtsIndex::build_or_load(&asset.path, v.stream_index.0)?);
-        let mut dec = VideoDecoder::open_with_limits(
-            &asset.path,
-            v.stream_index.0,
-            pts_idx,
-            1,
-            16 * 1024 * 1024,
-        )?;
-        let sample_t = Time(asset.duration.0 / 4);
-        let vf = dec.decode_at(sample_t)?;
-        frame_to_thumb_rgba(&vf)
+        let sample_us = (asset.duration.0 / 4).max(0);
+        decode_single_video_thumb(&asset.path, v.stream_index.0, sample_us)?
     } else {
         // Audio-only asset: solid dark teal waveform icon placeholder
         let mut rgba8 = vec![0u8; (THUMB_WIDTH * THUMB_HEIGHT * 4) as usize];
@@ -69,6 +59,102 @@ pub fn load_or_generate_thumbnail(asset: &MediaAsset) -> Result<Thumbnail, Media
         save_png(&cache_path, &thumb);
     }
     Ok(thumb)
+}
+
+/// Lightweight 1-thread video thumbnailer: seeks once to `sample_us` without scanning the whole
+/// file for a `PtsIndex`, decodes the very first available frame, and downsamples directly to
+/// `<= 160x90` RGBA8.
+fn decode_single_video_thumb(
+    path: &Path,
+    stream_index: usize,
+    sample_us: i64,
+) -> Result<Thumbnail, MediaError> {
+    crate::init();
+    let mut ictx = format::input(path)?;
+    let stream = ictx
+        .stream(stream_index)
+        .ok_or(MediaError::InvalidStream(stream_index))?;
+    let mut ctx = codec::context::Context::from_parameters(stream.parameters())?;
+    ctx.set_threading(codec::threading::Config {
+        kind: codec::threading::Type::Frame,
+        count: 1,
+    });
+    let mut decoder = ctx.decoder().video()?;
+    discard_other_streams(&mut ictx, stream_index);
+
+    let mut ff_frame = frame::Video::empty();
+    let mut pkt = Packet::empty();
+
+    let mut try_decode_first = |ictx: &mut format::context::Input,
+                                decoder: &mut codec::decoder::Video,
+                                seek_us: Option<i64>|
+     -> bool {
+        if let Some(us) = seek_us {
+            let _ = ictx.seek(us, ..us);
+            decoder.flush();
+        }
+        while pkt.read(ictx).is_ok() {
+            if pkt.stream() != stream_index {
+                continue;
+            }
+            if decoder.send_packet(&pkt).is_err() {
+                continue;
+            }
+            if decoder.receive_frame(&mut ff_frame).is_ok() {
+                return true;
+            }
+        }
+        let _ = decoder.send_eof();
+        decoder.receive_frame(&mut ff_frame).is_ok()
+    };
+
+    let got_frame = if sample_us > 0 {
+        try_decode_first(&mut ictx, &mut decoder, Some(sample_us))
+            || try_decode_first(&mut ictx, &mut decoder, Some(0))
+    } else {
+        try_decode_first(&mut ictx, &mut decoder, None)
+    };
+    if !got_frame {
+        return Err(MediaError::FrameNotFound);
+    }
+
+    let src_w = ff_frame.width().max(1);
+    let src_h = ff_frame.height().max(1);
+    let (dst_w, dst_h) = fit_thumb_dims(src_w, src_h);
+
+    let mut scaler = software::scaling::Context::get(
+        ff_frame.format(),
+        src_w,
+        src_h,
+        format::Pixel::RGBA,
+        dst_w,
+        dst_h,
+        software::scaling::Flags::FAST_BILINEAR,
+    )?;
+    let mut rgba_frame = frame::Video::empty();
+    scaler.run(&ff_frame, &mut rgba_frame)?;
+
+    let stride = rgba_frame.stride(0);
+    let data = rgba_frame.data(0);
+    let row_bytes = (dst_w * 4) as usize;
+    let mut out = Vec::with_capacity(row_bytes * dst_h as usize);
+    for r in 0..dst_h as usize {
+        let start = r * stride;
+        let end = (start + row_bytes).min(data.len());
+        if start < data.len() {
+            out.extend_from_slice(&data[start..end]);
+            if end - start < row_bytes {
+                out.resize(out.len() + (row_bytes - (end - start)), 255);
+            }
+        } else {
+            out.resize(out.len() + row_bytes, 255);
+        }
+    }
+    Ok(Thumbnail {
+        width: dst_w,
+        height: dst_h,
+        rgba8: out,
+    })
 }
 
 fn save_png(path: &Path, thumb: &Thumbnail) {
@@ -92,75 +178,4 @@ fn fit_thumb_dims(src_w: u32, src_h: u32) -> (u32, u32) {
     let dst_w = (sw * scale).round().clamp(1.0, THUMB_WIDTH as f64) as u32;
     let dst_h = (sh * scale).round().clamp(1.0, THUMB_HEIGHT as f64) as u32;
     (dst_w, dst_h)
-}
-
-/// Downsamples directly from `VideoFrame` into an aspect-preserving RGBA8 thumbnail (~<=58 KiB)
-/// without allocating a full-resolution RGBA intermediate buffer, respecting `Plane::stride`.
-pub(crate) fn frame_to_thumb_rgba(vf: &VideoFrame) -> Thumbnail {
-    let src_w = vf.width.max(1);
-    let src_h = vf.height.max(1);
-    let (dst_w, dst_h) = fit_thumb_dims(src_w, src_h);
-    let mut out = vec![0u8; (dst_w * dst_h * 4) as usize];
-
-    for dy in 0..dst_h {
-        let sy = ((dy as u64 * src_h as u64) / dst_h as u64).min((src_h - 1) as u64) as u32;
-        for dx in 0..dst_w {
-            let sx = ((dx as u64 * src_w as u64) / dst_w as u64).min((src_w - 1) as u64) as u32;
-            let dst_idx = (dy * dst_w + dx) as usize;
-            match vf.format {
-                PixelFormat::Rgba8 => {
-                    let stride = vf.planes[0].stride.max(src_w * 4) as usize;
-                    let s = (sy as usize) * stride + (sx as usize) * 4;
-                    let d = dst_idx * 4;
-                    if s + 4 <= vf.planes[0].data.len() {
-                        out[d..d + 4].copy_from_slice(&vf.planes[0].data[s..s + 4]);
-                    }
-                }
-                PixelFormat::Yuv420p => {
-                    let cw = src_w.div_ceil(2);
-                    let y_stride = vf.planes[0].stride.max(src_w) as usize;
-                    let u_stride = vf.planes[1].stride.max(cw) as usize;
-                    let v_stride = vf.planes[2].stride.max(cw) as usize;
-                    let yi = (sy as usize) * y_stride + (sx as usize);
-                    let ui = ((sy / 2) as usize) * u_stride + ((sx / 2) as usize);
-                    let vi = ((sy / 2) as usize) * v_stride + ((sx / 2) as usize);
-                    let y = vf.planes[0].data.get(yi).copied().unwrap_or(16) as f32;
-                    let u = vf.planes[1].data.get(ui).copied().unwrap_or(128) as f32;
-                    let v = vf.planes[2].data.get(vi).copied().unwrap_or(128) as f32;
-                    write_yuv_px(&mut out, dst_idx, y, u, v);
-                }
-                PixelFormat::Nv12 => {
-                    let cw = src_w.div_ceil(2);
-                    let y_stride = vf.planes[0].stride.max(src_w) as usize;
-                    let uv_stride = vf.planes[1].stride.max(cw * 2) as usize;
-                    let yi = (sy as usize) * y_stride + (sx as usize);
-                    let uv_i = ((sy / 2) as usize) * uv_stride + ((sx / 2) as usize) * 2;
-                    let y = vf.planes[0].data.get(yi).copied().unwrap_or(16) as f32;
-                    let u = vf.planes[1].data.get(uv_i).copied().unwrap_or(128) as f32;
-                    let v = vf.planes[1].data.get(uv_i + 1).copied().unwrap_or(128) as f32;
-                    write_yuv_px(&mut out, dst_idx, y, u, v);
-                }
-            }
-        }
-    }
-
-    Thumbnail {
-        width: dst_w,
-        height: dst_h,
-        rgba8: out,
-    }
-}
-
-fn write_yuv_px(out: &mut [u8], idx: usize, y_raw: f32, cb_raw: f32, cr_raw: f32) {
-    let y = (y_raw - 16.0) * (255.0 / 219.0);
-    let cb = (cb_raw - 128.0) * (255.0 / 224.0);
-    let cr = (cr_raw - 128.0) * (255.0 / 224.0);
-    let r = (y + 1.5748 * cr).clamp(0.0, 255.0) as u8;
-    let g = (y - 0.1873 * cb - 0.4681 * cr).clamp(0.0, 255.0) as u8;
-    let b = (y + 1.8556 * cb).clamp(0.0, 255.0) as u8;
-    let p = idx * 4;
-    out[p] = r;
-    out[p + 1] = g;
-    out[p + 2] = b;
-    out[p + 3] = 255;
 }

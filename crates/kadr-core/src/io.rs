@@ -64,12 +64,17 @@ fn effective_base_dir(path: &Path) -> &Path {
         .unwrap_or_else(|| Path::new("."))
 }
 
-pub fn save_project(project: &Project, path: &Path) -> Result<(), IoError> {
-    let base_dir = effective_base_dir(path);
+fn prepare_stored_project(project: &Project, path: &Path) -> Project {
+    let abs_base = canonicalize_best_effort(effective_base_dir(path));
     let mut stored = project.clone();
     for asset in stored.media.assets.values_mut() {
-        asset.path = make_relative_or_keep(&asset.path, base_dir);
+        asset.path = make_relative_or_keep_with_base(&asset.path, &abs_base);
     }
+    stored
+}
+
+pub fn save_project(project: &Project, path: &Path) -> Result<(), IoError> {
+    let stored = prepare_stored_project(project, path);
     let ron_str = ron::ser::to_string_pretty(&stored, ron::ser::PrettyConfig::default())?;
     atomic_write(path, ron_str.as_bytes())?;
     Ok(())
@@ -89,7 +94,12 @@ pub fn load_project(path: &Path) -> Result<Project, IoError> {
 
 pub fn write_autosave(project: &Project, project_path: Option<&Path>) -> Result<PathBuf, IoError> {
     let dest = autosave_path(project_path);
-    save_project(project, &dest)?;
+    let stored = prepare_stored_project(project, &dest);
+    atomic_write_fn(&dest, |writer| {
+        ron::Options::default()
+            .to_io_writer(writer, &stored)
+            .map_err(|e| std::io::Error::other(format!("ron serialize: {e}")))
+    })?;
     Ok(dest)
 }
 
@@ -162,6 +172,13 @@ fn migrate_v0_to_v1(mut proj: Project) -> Result<Project, IoError> {
 }
 
 fn atomic_write(dest: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
+    atomic_write_fn(dest, |w| w.write_all(bytes))
+}
+
+fn atomic_write_fn<F>(dest: &Path, write_fn: F) -> Result<(), std::io::Error>
+where
+    F: FnOnce(&mut std::io::BufWriter<std::fs::File>) -> std::io::Result<()>,
+{
     if let Some(parent) = dest.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -171,9 +188,17 @@ fn atomic_write(dest: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
     tmp_os.push(format!(".{}.tmp", Uuid::new_v4()));
     let tmp = PathBuf::from(tmp_os);
     {
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
+        let f = std::fs::File::create(&tmp)?;
+        let mut bw = std::io::BufWriter::with_capacity(64 * 1024, f);
+        if let Err(e) = write_fn(&mut bw) {
+            drop(bw);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        bw.flush()?;
+        bw.into_inner()
+            .map_err(std::io::IntoInnerError::into_error)?
+            .sync_all()?;
     }
 
     let mut last_err = None;
@@ -229,11 +254,10 @@ fn canonicalize_best_effort(path: &Path) -> PathBuf {
     strip_verbatim_prefix(abs)
 }
 
-fn make_relative_or_keep(target: &Path, base: &Path) -> PathBuf {
+fn make_relative_or_keep_with_base(target: &Path, abs_base: &Path) -> PathBuf {
     let abs_target = canonicalize_best_effort(target);
-    let abs_base = canonicalize_best_effort(base);
 
-    match diff_paths(&abs_target, &abs_base) {
+    match diff_paths(&abs_target, abs_base) {
         Some(rel) => PathBuf::from(rel.to_string_lossy().replace('\\', "/")),
         None => abs_target,
     }

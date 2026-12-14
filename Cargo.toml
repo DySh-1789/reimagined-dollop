@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*", "xtask"]
 
 [workspace.package]
-version = "0.1.11"
+version = "0.1.12"
 edition = "2024"
 rust-version = "1.95"
 license = "BSD-3-Clause"
@@ -23,7 +23,6 @@ rtrb = "0.4"
 crossbeam-channel = "0.5"
 mimalloc = "0.1"
 parking_lot = "0.12"
-rayon = "1"
 serde = { version = "1", features = ["derive"] }
 ron = "0.12"
 uuid = { version = "1", features = ["v4", "serde"] }
@@ -50,3 +49,8 @@ kadr-export = { path = "crates/kadr-export" }
 [profile.release]
 strip = "symbols"
 lto = "thin"
+codegen-units = 1
+
+[profile.dist]
+inherits = "release"
+lto = "fat"

@@ -1,10 +1,24 @@
-use crate::context::GpuContext;
-use crate::effects::{DissolveUniform, LayerUniform};
+use crate::context::{GpuContext, RenderError};
+use crate::effects::LayerUniform;
+use crate::readback::YuvReadback;
 use crate::upload::{FrameUploader, UploadedFrame};
 use crate::wgpu;
 use kadr_core::{ColorRange, ColorSpace, PixelFormat, Transform, TransitionKind, VideoFrame};
 
 const TRANSITION_IDLE_FRAMES_RELEASE: u32 = 120;
+
+const ADDITIVE_BLEND: wgpu::BlendState = wgpu::BlendState {
+    color: wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::One,
+        dst_factor: wgpu::BlendFactor::One,
+        operation: wgpu::BlendOperation::Add,
+    },
+    alpha: wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::One,
+        dst_factor: wgpu::BlendFactor::One,
+        operation: wgpu::BlendOperation::Add,
+    },
+};
 
 #[derive(Clone, Debug)]
 pub struct LayerClipInput<'a> {
@@ -172,6 +186,11 @@ fn create_canvas_target(
     }
 }
 
+enum CanvasDraw {
+    Comp(wgpu::BindGroup),
+    BlitTrA(wgpu::BindGroup),
+}
+
 pub struct Compositor {
     ctx: GpuContext,
     uploader: FrameUploader,
@@ -179,16 +198,16 @@ pub struct Compositor {
     precision: CompositorPrecision,
 
     comp_shader: wgpu::ShaderModule,
-    dissolve_shader: wgpu::ShaderModule,
+    blit_shader: wgpu::ShaderModule,
     comp_bgl: wgpu::BindGroupLayout,
     comp_pl: wgpu::PipelineLayout,
     comp_pipe: wgpu::RenderPipeline,
-
-    dissolve_bgl: wgpu::BindGroupLayout,
-    dissolve_pl: wgpu::PipelineLayout,
-    dissolve_pipe: wgpu::RenderPipeline,
+    /// Additive premultiplied composite pipeline used for 1-target CrossDissolve (`A*(1-t) + B*t`).
+    comp_add_pipe: wgpu::RenderPipeline,
 
     present_bgl: wgpu::BindGroupLayout,
+    present_pl: wgpu::PipelineLayout,
+    blit_pipe: wgpu::RenderPipeline,
     present_pipe: wgpu::RenderPipeline,
     present_bg: wgpu::BindGroup,
 
@@ -197,15 +216,13 @@ pub struct Compositor {
     canvas_unorm_view: Option<wgpu::TextureView>,
     /// Lazily allocated only by `render_to_preview` in `Linear16Float` mode (headless export and `Compact8Unorm` allocate 0 preview VRAM).
     preview: Option<RenderTarget>,
-    /// Lazily allocated only when a `RenderLayer::Transition` is active, and freed after idle frames.
+    /// Single scratch target lazily allocated only when a `RenderLayer::Transition` is active, and freed after idle frames.
     tr_a: Option<RenderTarget>,
-    tr_b: Option<RenderTarget>,
+    tr_a_bg: Option<wgpu::BindGroup>,
     frames_without_transition: u32,
 
     comp_ubufs: Vec<wgpu::Buffer>,
     comp_u_cursor: usize,
-    dissolve_ubufs: Vec<wgpu::Buffer>,
-    dissolve_u_cursor: usize,
 }
 
 impl Compositor {
@@ -248,8 +265,8 @@ impl Compositor {
             label: Some("composite_shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/composite.wgsl").into()),
         });
-        let dissolve_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("dissolve_shader"),
+        let blit_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("blit_shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/dissolve.wgsl").into()),
         });
         let present_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -281,32 +298,16 @@ impl Compositor {
             target_format,
             wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
         );
-
-        // 2. Dissolve blend onto canvas target
-        let dissolve_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("dissolve_bgl"),
-            entries: &[
-                uniform_bgl_entry(0),
-                tex_bgl_entry(1),
-                tex_bgl_entry(2),
-                sampler_bgl_entry(3),
-            ],
-        });
-        let dissolve_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("dissolve_pl"),
-            bind_group_layouts: &[Some(&dissolve_bgl)],
-            immediate_size: 0,
-        });
-        let dissolve_pipe = create_fullscreen_pipeline(
+        let comp_add_pipe = create_fullscreen_pipeline(
             device,
-            "dissolve_pipe",
-            &dissolve_pl,
-            &dissolve_shader,
+            "comp_add_pipe",
+            &comp_pl,
+            &comp_shader,
             target_format,
-            wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
+            ADDITIVE_BLEND,
         );
 
-        // 3. Present linear canvas -> gamma Rgba8Unorm (for egui.wgsl / RGBA readback)
+        // 2. 1-texture fullscreen layout shared by linear blit (tr_a -> canvas) and present (canvas -> preview)
         let present_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("present_bgl"),
             entries: &[tex_bgl_entry(0), sampler_bgl_entry(1)],
@@ -316,6 +317,14 @@ impl Compositor {
             bind_group_layouts: &[Some(&present_bgl)],
             immediate_size: 0,
         });
+        let blit_pipe = create_fullscreen_pipeline(
+            device,
+            "blit_pipe",
+            &present_pl,
+            &blit_shader,
+            target_format,
+            wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
+        );
         let present_pipe = create_fullscreen_pipeline(
             device,
             "present_pipe",
@@ -336,31 +345,33 @@ impl Compositor {
             sampler,
             precision,
             comp_shader,
-            dissolve_shader,
+            blit_shader,
             comp_bgl,
             comp_pl,
             comp_pipe,
-            dissolve_bgl,
-            dissolve_pl,
-            dissolve_pipe,
+            comp_add_pipe,
             present_bgl,
+            present_pl,
+            blit_pipe,
             present_pipe,
             present_bg,
             canvas,
             canvas_unorm_view,
             preview: None,
             tr_a: None,
-            tr_b: None,
+            tr_a_bg: None,
             frames_without_transition: 0,
             comp_ubufs: Vec::new(),
             comp_u_cursor: 0,
-            dissolve_ubufs: Vec::new(),
-            dissolve_u_cursor: 0,
         }
     }
 
     pub fn precision(&self) -> CompositorPrecision {
         self.precision
+    }
+
+    pub fn uploader(&self) -> &FrameUploader {
+        &self.uploader
     }
 
     pub fn set_precision(&mut self, requested: CompositorPrecision) {
@@ -384,11 +395,19 @@ impl Compositor {
             target_format,
             wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
         );
-        self.dissolve_pipe = create_fullscreen_pipeline(
+        self.comp_add_pipe = create_fullscreen_pipeline(
             device,
-            "dissolve_pipe",
-            &self.dissolve_pl,
-            &self.dissolve_shader,
+            "comp_add_pipe",
+            &self.comp_pl,
+            &self.comp_shader,
+            target_format,
+            ADDITIVE_BLEND,
+        );
+        self.blit_pipe = create_fullscreen_pipeline(
+            device,
+            "blit_pipe",
+            &self.present_pl,
+            &self.blit_shader,
             target_format,
             wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
         );
@@ -402,7 +421,7 @@ impl Compositor {
             self.preview = None;
         }
         self.tr_a = None;
-        self.tr_b = None;
+        self.tr_a_bg = None;
     }
 
     pub fn context(&self) -> &GpuContext {
@@ -410,7 +429,7 @@ impl Compositor {
     }
 
     pub fn has_transition_targets(&self) -> bool {
-        self.tr_a.is_some() && self.tr_b.is_some()
+        self.tr_a.is_some()
     }
 
     pub fn has_preview_target(&self) -> bool {
@@ -446,9 +465,6 @@ impl Compositor {
     fn ensure_canvas_size(&mut self, width: u32, height: u32) -> bool {
         let w = width.max(1);
         let h = height.max(1);
-        let fmt = self.precision.texture_format();
-        let linear_usage =
-            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
         let device = &self.ctx.device;
         let canvas_resized = if self.canvas.width != w || self.canvas.height != h {
             let (canvas, unorm_view) = create_canvas_target(device, w, h, self.precision);
@@ -461,13 +477,9 @@ impl Compositor {
         if canvas_resized {
             self.present_bg =
                 create_present_bg(device, &self.present_bgl, &self.canvas.view, &self.sampler);
-            // Resize transition scratch targets only if currently allocated.
-            if let Some(a) = &mut self.tr_a {
-                a.ensure_size(device, "kadr_tr_a", w, h, fmt, linear_usage);
-            }
-            if let Some(b) = &mut self.tr_b {
-                b.ensure_size(device, "kadr_tr_b", w, h, fmt, linear_usage);
-            }
+            // Drop any idle scratch transition target on resize; reallocate lazily only if needed.
+            self.tr_a = None;
+            self.tr_a_bg = None;
         }
         canvas_resized
     }
@@ -502,15 +514,13 @@ impl Compositor {
         }
     }
 
-    fn ensure_transition_targets(&mut self, w: u32, h: u32) {
+    fn ensure_transition_target(&mut self, w: u32, h: u32) {
         let fmt = self.precision.texture_format();
         let linear_usage =
             wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
         let device = &self.ctx.device;
-        match &mut self.tr_a {
-            Some(a) => {
-                a.ensure_size(device, "kadr_tr_a", w, h, fmt, linear_usage);
-            }
+        let resized = match &mut self.tr_a {
+            Some(a) => a.ensure_size(device, "kadr_tr_a", w, h, fmt, linear_usage),
             None => {
                 self.tr_a = Some(RenderTarget::new(
                     device,
@@ -520,22 +530,17 @@ impl Compositor {
                     fmt,
                     linear_usage,
                 ));
+                true
             }
-        }
-        match &mut self.tr_b {
-            Some(b) => {
-                b.ensure_size(device, "kadr_tr_b", w, h, fmt, linear_usage);
-            }
-            None => {
-                self.tr_b = Some(RenderTarget::new(
-                    device,
-                    "kadr_tr_b",
-                    w,
-                    h,
-                    fmt,
-                    linear_usage,
-                ));
-            }
+        };
+        if resized || self.tr_a_bg.is_none() {
+            let tr_view = &self.tr_a.as_ref().unwrap().view;
+            self.tr_a_bg = Some(create_present_bg(
+                device,
+                &self.present_bgl,
+                tr_view,
+                &self.sampler,
+            ));
         }
     }
 
@@ -552,14 +557,57 @@ impl Compositor {
     fn begin_frame(&mut self, has_transition: bool) {
         self.uploader.begin_frame();
         self.comp_u_cursor = 0;
-        self.dissolve_u_cursor = 0;
         if has_transition {
             self.frames_without_transition = 0;
         } else {
             self.frames_without_transition = self.frames_without_transition.saturating_add(1);
             if self.frames_without_transition >= TRANSITION_IDLE_FRAMES_RELEASE {
                 self.tr_a = None;
-                self.tr_b = None;
+                self.tr_a_bg = None;
+            }
+        }
+    }
+
+    fn flush_canvas_draws(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        draws: &mut Vec<CanvasDraw>,
+        canvas_cleared: &mut bool,
+    ) {
+        let load = if *canvas_cleared {
+            wgpu::LoadOp::Load
+        } else {
+            *canvas_cleared = true;
+            wgpu::LoadOp::Clear(wgpu::Color::BLACK)
+        };
+        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("canvas_composite_pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &self.canvas.view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            occlusion_query_set: None,
+            timestamp_writes: None,
+            multiview_mask: None,
+        });
+        for draw in draws.drain(..) {
+            match draw {
+                CanvasDraw::Comp(bg) => {
+                    pass.set_pipeline(&self.comp_pipe);
+                    pass.set_bind_group(0, &bg, &[]);
+                    pass.draw(0..6, 0..1);
+                }
+                CanvasDraw::BlitTrA(bg) => {
+                    pass.set_pipeline(&self.blit_pipe);
+                    pass.set_bind_group(0, &bg, &[]);
+                    pass.draw(0..3, 0..1);
+                }
             }
         }
     }
@@ -576,14 +624,15 @@ impl Compositor {
             .any(|l| matches!(l, RenderLayer::Transition { .. }));
         self.begin_frame(has_transition);
 
-        // Clear main canvas to opaque black
-        clear_target(enc, &self.canvas.view, wgpu::Color::BLACK);
+        let mut canvas_cleared = false;
+        let mut pending_draws: Vec<CanvasDraw> = Vec::with_capacity(layers.len());
+        let mut tr_a_in_pending = false;
 
         for layer in layers {
             match layer {
                 RenderLayer::Single(clip) => {
-                    let canvas_view = self.canvas.view.clone();
-                    self.draw_transformed(enc, &canvas_view, w, h, clip);
+                    let bg = self.prepare_clip_bind_group(w, h, clip, 1.0);
+                    pending_draws.push(CanvasDraw::Comp(bg));
                 }
                 RenderLayer::Transition {
                     left,
@@ -591,23 +640,57 @@ impl Compositor {
                     progress,
                     kind: TransitionKind::CrossDissolve,
                 } => {
-                    self.ensure_transition_targets(w, h);
-                    let tr_a_view = self.tr_a.as_ref().unwrap().view.clone();
-                    let tr_b_view = self.tr_b.as_ref().unwrap().view.clone();
+                    // If an earlier transition in this same frame already queued a blit from tr_a,
+                    // flush the canvas pass first so tr_a can be safely reused.
+                    if tr_a_in_pending {
+                        self.flush_canvas_draws(enc, &mut pending_draws, &mut canvas_cleared);
+                    }
 
-                    clear_target(enc, &tr_a_view, wgpu::Color::TRANSPARENT);
-                    clear_target(enc, &tr_b_view, wgpu::Color::TRANSPARENT);
+                    let t = progress.clamp(0.0, 1.0);
+                    self.ensure_transition_target(w, h);
+                    let left_bg = self.prepare_clip_bind_group(w, h, left, 1.0 - t);
+                    let right_bg = self.prepare_clip_bind_group(w, h, right, t);
 
-                    self.draw_transformed(enc, &tr_a_view, w, h, left);
-                    self.draw_transformed(enc, &tr_b_view, w, h, right);
+                    // Single RenderPass on tr_a: left*(1-t) + additive right*t = mix(left, right, t)
+                    {
+                        let tr_view = &self.tr_a.as_ref().unwrap().view;
+                        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("transition_scratch_pass"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: tr_view,
+                                depth_slice: None,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            })],
+                            depth_stencil_attachment: None,
+                            occlusion_query_set: None,
+                            timestamp_writes: None,
+                            multiview_mask: None,
+                        });
+                        pass.set_pipeline(&self.comp_pipe);
+                        pass.set_bind_group(0, &left_bg, &[]);
+                        pass.draw(0..6, 0..1);
 
-                    self.draw_dissolve(enc, &tr_a_view, &tr_b_view, *progress);
+                        pass.set_pipeline(&self.comp_add_pipe);
+                        pass.set_bind_group(0, &right_bg, &[]);
+                        pass.draw(0..6, 0..1);
+                    }
+
+                    pending_draws.push(CanvasDraw::BlitTrA(self.tr_a_bg.as_ref().unwrap().clone()));
+                    tr_a_in_pending = true;
                 }
             }
         }
+
+        if !pending_draws.is_empty() || !canvas_cleared {
+            self.flush_canvas_draws(enc, &mut pending_draws, &mut canvas_cleared);
+        }
     }
 
-    /// Renders `layers` into the linear `Rgba16Float` canvas texture and returns its view.
+    /// Renders `layers` into the canvas texture and returns its view.
     pub fn render_linear(
         &mut self,
         width: u32,
@@ -627,6 +710,39 @@ impl Compositor {
         self.encode_linear(&mut enc, w, h, layers);
         self.ctx.queue.submit([enc.finish()]);
         &self.canvas.view
+    }
+
+    /// Renders `layers` AND encodes GPU RGB->YUV420p compute readback into a single `queue.submit`.
+    /// In `Compact8Unorm` mode, reads the already hardware-sRGB-encoded `Rgba8Unorm` view and
+    /// skips software `linear_to_srgb` inside the compute shader.
+    pub fn render_and_enqueue_yuv(
+        &mut self,
+        yuv_rb: &mut YuvReadback,
+        width: u32,
+        height: u32,
+        layers: &[RenderLayer<'_>],
+        frame_idx: i64,
+    ) -> Result<(), RenderError> {
+        self.ensure_canvas_size(width, height);
+        let w = width.max(1);
+        let h = height.max(1);
+
+        let mut enc = self
+            .ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("kadr_export_frame_enc"),
+            });
+        self.encode_linear(&mut enc, w, h, layers);
+
+        let (src_view, skip_srgb) = match &self.canvas_unorm_view {
+            Some(v) => (v, true),
+            None => (&self.canvas.view, false),
+        };
+        let job = yuv_rb.encode_convert(&mut enc, &self.ctx, src_view, w, h, skip_srgb)?;
+        self.ctx.queue.submit([enc.finish()]);
+        yuv_rb.finish_enqueue(job, frame_idx);
+        Ok(())
     }
 
     /// Renders `layers` into both linear canvas and gamma-encoded `Rgba8Unorm` preview texture in a single submit.
@@ -694,14 +810,13 @@ impl Compositor {
         (&preview.texture, &preview.view)
     }
 
-    fn draw_transformed(
+    fn prepare_clip_bind_group(
         &mut self,
-        enc: &mut wgpu::CommandEncoder,
-        dst_view: &wgpu::TextureView,
         canvas_w: u32,
         canvas_h: u32,
         clip: &LayerClipInput<'_>,
-    ) {
+        opacity_mul: f32,
+    ) -> wgpu::BindGroup {
         let uploaded: UploadedFrame =
             self.uploader
                 .upload(&self.ctx.device, &self.ctx.queue, clip.frame);
@@ -712,7 +827,7 @@ impl Compositor {
             offset: [clip.transform.x, clip.transform.y],
             scale: [clip.transform.scale_x, clip.transform.scale_y],
             rotation_rad: clip.transform.rotation_deg.to_radians(),
-            opacity: clip.opacity.clamp(0.0, 1.0),
+            opacity: (clip.opacity.clamp(0.0, 1.0) * opacity_mul).clamp(0.0, 1.0),
             brightness,
             contrast,
             saturation,
@@ -742,8 +857,7 @@ impl Compositor {
             "comp_u",
             bytemuck::bytes_of(&u),
         );
-        let bg = self
-            .ctx
+        self.ctx
             .device
             .create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("comp_bg"),
@@ -770,95 +884,7 @@ impl Compositor {
                         resource: wgpu::BindingResource::Sampler(&self.sampler),
                     },
                 ],
-            });
-
-        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("composite_pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: dst_view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            occlusion_query_set: None,
-            timestamp_writes: None,
-            multiview_mask: None,
-        });
-        pass.set_pipeline(&self.comp_pipe);
-        pass.set_bind_group(0, &bg, &[]);
-        pass.draw(0..6, 0..1);
-    }
-
-    fn draw_dissolve(
-        &mut self,
-        enc: &mut wgpu::CommandEncoder,
-        tr_a_view: &wgpu::TextureView,
-        tr_b_view: &wgpu::TextureView,
-        progress: f32,
-    ) {
-        let u = DissolveUniform {
-            progress: progress.clamp(0.0, 1.0),
-            _pad0: 0.0,
-            _pad1: 0.0,
-            _pad2: 0.0,
-        };
-        let ubuf = acquire_uniform_buf(
-            &mut self.dissolve_ubufs,
-            &mut self.dissolve_u_cursor,
-            &self.ctx.device,
-            &self.ctx.queue,
-            "dissolve_u",
-            bytemuck::bytes_of(&u),
-        );
-        let bg = self
-            .ctx
-            .device
-            .create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("dissolve_bg"),
-                layout: &self.dissolve_bgl,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: ubuf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(tr_a_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(tr_b_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::Sampler(&self.sampler),
-                    },
-                ],
-            });
-
-        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("dissolve_pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &self.canvas.view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            occlusion_query_set: None,
-            timestamp_writes: None,
-            multiview_mask: None,
-        });
-        pass.set_pipeline(&self.dissolve_pipe);
-        pass.set_bind_group(0, &bg, &[]);
-        pass.draw(0..3, 0..1);
+            })
     }
 }
 
@@ -904,25 +930,6 @@ fn acquire_uniform_buf(
     *cursor += 1;
     queue.write_buffer(&buf, 0, data);
     buf
-}
-
-fn clear_target(enc: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, color: wgpu::Color) {
-    let _pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-        label: Some("clear_target"),
-        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-            view,
-            depth_slice: None,
-            resolve_target: None,
-            ops: wgpu::Operations {
-                load: wgpu::LoadOp::Clear(color),
-                store: wgpu::StoreOp::Store,
-            },
-        })],
-        depth_stencil_attachment: None,
-        occlusion_query_set: None,
-        timestamp_writes: None,
-        multiview_mask: None,
-    });
 }
 
 fn uniform_bgl_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {

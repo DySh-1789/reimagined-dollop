@@ -2,13 +2,62 @@ use kadr_core::MediaId;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WaveformPeaks {
     pub samples_per_peak: u32,
     pub peaks: Vec<(f32, f32)>,
+    /// Precomputed 4x/16x/64x/256x downsampled min/max mipmap pyramid (`levels[k]` has stride `4^(k+1)`).
+    #[serde(skip)]
+    levels: Vec<Vec<(f32, f32)>>,
+}
+
+impl PartialEq for WaveformPeaks {
+    fn eq(&self, other: &Self) -> bool {
+        self.samples_per_peak == other.samples_per_peak && self.peaks == other.peaks
+    }
 }
 
 impl WaveformPeaks {
+    const MIP_FACTOR: usize = 4;
+    const MAX_MIP_LEVELS: usize = 4;
+
+    /// Creates a `WaveformPeaks` from raw peak pairs and builds the mipmap pyramid.
+    pub fn from_peaks(samples_per_peak: u32, peaks: Vec<(f32, f32)>) -> Self {
+        let mut out = Self {
+            samples_per_peak,
+            peaks,
+            levels: Vec::new(),
+        };
+        out.rebuild_mipmaps();
+        out
+    }
+
+    /// Rebuilds the 4x/16x/64x/256x min/max mipmap pyramid (call after deserialization if needed).
+    pub fn rebuild_mipmaps(&mut self) {
+        self.levels.clear();
+        if self.peaks.len() < Self::MIP_FACTOR * 4 {
+            return;
+        }
+        let mut prev: &[(f32, f32)] = &self.peaks;
+        for _ in 0..Self::MAX_MIP_LEVELS {
+            if prev.len() < Self::MIP_FACTOR * 4 {
+                break;
+            }
+            let mut next = Vec::with_capacity(prev.len().div_ceil(Self::MIP_FACTOR));
+            for chunk in prev.chunks(Self::MIP_FACTOR) {
+                let mut lo = f32::MAX;
+                let mut hi = f32::MIN;
+                for &(mn, mx) in chunk {
+                    lo = lo.min(mn);
+                    hi = hi.max(mx);
+                }
+                next.push((lo, hi));
+            }
+            self.levels.push(next);
+            prev = self.levels.last().unwrap();
+        }
+    }
+
     pub fn compute(interleaved_stereo: &[f32], samples_per_peak: u32) -> Self {
         let spp = samples_per_peak.max(1) as usize;
         let total_frames = interleaved_stereo.len() / 2;
@@ -33,9 +82,73 @@ impl WaveformPeaks {
             peaks.push((min_v, max_v));
         }
 
-        Self {
-            samples_per_peak: spp as u32,
-            peaks,
+        Self::from_peaks(spp as u32, peaks)
+    }
+
+    /// Downsamples peak bins for `[start_sec, end_sec)` into `out` (reusing allocation).
+    /// Automatically selects the coarsest mipmap level with `stride <= peaks_per_bin / 2`
+    /// so queries stay `O(bins)` even for multi-hour audio files.
+    pub fn query_range_into(
+        &self,
+        start_sec: f64,
+        end_sec: f64,
+        sample_rate: u32,
+        bins: usize,
+        out: &mut Vec<(f32, f32)>,
+    ) {
+        out.clear();
+        if bins == 0 {
+            return;
+        }
+        if self.peaks.is_empty()
+            || end_sec <= start_sec
+            || sample_rate == 0
+            || self.samples_per_peak == 0
+        {
+            out.resize(bins, (0.0, 0.0));
+            return;
+        }
+        out.reserve(bins);
+
+        let peaks_per_sec = sample_rate as f64 / self.samples_per_peak as f64;
+        let peaks_per_bin = (end_sec - start_sec) * peaks_per_sec / bins as f64;
+
+        // Pick coarsest mip level with stride <= peaks_per_bin * 0.5 (caps inner work at <= ~8 items/bin).
+        let mut src: &[(f32, f32)] = &self.peaks;
+        let mut stride: usize = 1;
+        let mut next_stride = Self::MIP_FACTOR;
+        for level in &self.levels {
+            if (next_stride as f64) <= peaks_per_bin * 0.5 && !level.is_empty() {
+                src = level;
+                stride = next_stride;
+                next_stride *= Self::MIP_FACTOR;
+            } else {
+                break;
+            }
+        }
+
+        let level_per_sec = peaks_per_sec / stride as f64;
+        let src_len = src.len();
+        let span = end_sec - start_sec;
+        let inv_bins = 1.0 / bins as f64;
+
+        for i in 0..bins {
+            let t0 = start_sec + span * (i as f64 * inv_bins);
+            let t1 = start_sec + span * ((i + 1) as f64 * inv_bins);
+            let p0 = ((t0 * level_per_sec).floor().max(0.0) as usize).min(src_len);
+            let p1 = ((t1 * level_per_sec).ceil().max(0.0) as usize)
+                .clamp(p0.saturating_add(1).min(src_len), src_len);
+            if p0 >= p1 {
+                out.push((0.0, 0.0));
+                continue;
+            }
+            let mut lo = f32::MAX;
+            let mut hi = f32::MIN;
+            for &(mn, mx) in &src[p0..p1] {
+                lo = lo.min(mn);
+                hi = hi.max(mx);
+            }
+            out.push((lo, hi));
         }
     }
 
@@ -47,34 +160,8 @@ impl WaveformPeaks {
         sample_rate: u32,
         bins: usize,
     ) -> Vec<(f32, f32)> {
-        if bins == 0
-            || self.peaks.is_empty()
-            || end_sec <= start_sec
-            || sample_rate == 0
-            || self.samples_per_peak == 0
-        {
-            return vec![(0.0, 0.0); bins];
-        }
-        let peaks_per_sec = sample_rate as f64 / self.samples_per_peak as f64;
         let mut out = Vec::with_capacity(bins);
-        for i in 0..bins {
-            let t0 = start_sec + (end_sec - start_sec) * (i as f64 / bins as f64);
-            let t1 = start_sec + (end_sec - start_sec) * ((i + 1) as f64 / bins as f64);
-            let p0 = ((t0 * peaks_per_sec).floor().max(0.0) as usize).min(self.peaks.len());
-            let p1 = ((t1 * peaks_per_sec).ceil().max(0.0) as usize)
-                .clamp(p0.saturating_add(1).min(self.peaks.len()), self.peaks.len());
-            if p0 >= p1 {
-                out.push((0.0, 0.0));
-                continue;
-            }
-            let mut lo = f32::MAX;
-            let mut hi = f32::MIN;
-            for &(mn, mx) in &self.peaks[p0..p1] {
-                lo = lo.min(mn);
-                hi = hi.max(mx);
-            }
-            out.push((lo, hi));
-        }
+        self.query_range_into(start_sec, end_sec, sample_rate, bins, &mut out);
         out
     }
 }
