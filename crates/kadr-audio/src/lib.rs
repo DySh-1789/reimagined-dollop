@@ -1,7 +1,9 @@
+pub mod meter;
 pub mod mixer;
 pub mod sink;
 pub mod waveform;
 
+pub use meter::{AudioMeterState, CLIP_THRESHOLD, METER_MIN_DB, MeterSnapshot, linear_to_dbfs};
 pub use mixer::{
     MixInput, PcmSample, db_to_linear, mix_stereo_block, pan_gains, render_timeline_audio_block,
     render_timeline_audio_block_streaming,
@@ -146,6 +148,7 @@ mod tests {
         let timeline = Timeline {
             video_tracks: vec![],
             audio_tracks: vec![a1],
+            markers: vec![],
         };
 
         let mut out = vec![0.0_f32; 512 * 2];
@@ -186,5 +189,36 @@ mod tests {
             &mut out,
         );
         assert!(out[0].abs() < 0.05, "crossfade midpoint={}", out[0]);
+    }
+
+    #[test]
+    fn audio_meter_peaks_clip_and_decay() {
+        let meter = AudioMeterState::new();
+        let snap0 = meter.snapshot();
+        assert_eq!(snap0.peak_l, 0.0);
+        assert!(!snap0.clipped_l);
+
+        // Push stereo block with L=0.5, R=1.0 (R clips at >= 0.999)
+        let block = [0.5_f32, 1.0_f32, -0.5_f32, -1.0_f32];
+        meter.push_stereo_interleaved(&block);
+        let snap1 = meter.snapshot();
+        assert!((snap1.peak_l - 0.5).abs() < 1e-4);
+        assert!((snap1.peak_r - 1.0).abs() < 1e-4);
+        assert!(!snap1.clipped_l);
+        assert!(snap1.clipped_r);
+        assert!((snap1.peak_r_db() - 0.0).abs() < 0.1);
+
+        // Reset clip clears latch & peak hold
+        meter.reset_clip();
+        let snap2 = meter.snapshot();
+        assert!(!snap2.clipped_r);
+        assert_eq!(snap2.hold_r, 0.0);
+
+        // Silence decay brings peak down smoothly
+        for _ in 0..20 {
+            meter.decay_silence();
+        }
+        let snap3 = meter.snapshot();
+        assert!(snap3.peak_r < 0.1);
     }
 }

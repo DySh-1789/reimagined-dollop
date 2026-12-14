@@ -1,8 +1,10 @@
 pub mod audio_decoder;
 pub mod encoder;
 pub mod frame_cache;
+pub mod hw_decode;
 pub mod image_source;
 pub mod probe;
+pub mod proxy;
 pub mod pts_index;
 pub mod thumbnails;
 pub mod ts;
@@ -47,10 +49,18 @@ pub use encoder::{
     ExportCodecConfig, Mp4Encoder, available_h264_encoders, recommended_bitrate_bps,
 };
 pub use frame_cache::{DEFAULT_CACHE_MAX_BYTES, FrameCache};
+pub use hw_decode::{HwDecodeBackend, probe_preferred_hw_backend};
 pub use image_source::{load_image_frame, load_image_frame_capped};
 pub use probe::{MediaError, is_image_extension, probe};
+pub use proxy::{
+    ProxyResolution, ProxyStatus, compute_proxy_dims, delete_proxies_for, find_existing_proxy,
+    find_proxy_for_resolution, generate_proxy, proxy_cache_path,
+};
 pub use pts_index::{PtsEntry, PtsIndex};
-pub use thumbnails::{THUMB_HEIGHT, THUMB_WIDTH, Thumbnail, load_or_generate_thumbnail};
+pub use thumbnails::{
+    SCRUB_STRIP_FRAMES, ScrubStrip, THUMB_HEIGHT, THUMB_WIDTH, Thumbnail,
+    load_or_generate_scrub_strip, load_or_generate_thumbnail,
+};
 pub use video_decoder::{
     DEFAULT_MAX_GOP_BYTES, DEFAULT_MAX_GOP_FRAMES, RepaintCallback, VideoDecoder,
     VideoDecoderWorker,

@@ -1,29 +1,37 @@
 use super::AppAction;
+use crate::i18n::Language;
+use crate::workspace::WorkspacePreset;
 use kadr_core::{
     ClipId, ClipPropsSnapshot, LinkClips, Project, RemoveTransition, SetClipProps,
     SetTransitionDuration, Time, TrackId, TransitionId, UnlinkClips,
 };
+use std::collections::BTreeSet;
 
 pub fn show(
     ui: &mut egui::Ui,
     project: &Project,
-    selected_clip: Option<ClipId>,
+    selected_clips: &BTreeSet<ClipId>,
     selected_transition: Option<(TrackId, TransitionId)>,
+    workspace: WorkspacePreset,
+    lang: Language,
     actions: &mut Vec<AppAction>,
 ) {
-    ui.heading("Inspector");
+    ui.heading(lang.t("Inspector", "Инспектор"));
     ui.separator();
 
     if let Some((trk_id, tr_id)) = selected_transition
         && let Some(trk) = project.timeline.find_track(trk_id)
         && let Some(tr) = trk.transitions.iter().find(|t| t.id == tr_id)
     {
-        ui.strong("Transition: Cross Dissolve");
+        ui.strong(lang.t(
+            "Transition: Cross Dissolve",
+            "Переход: Наплыв (Cross Dissolve)",
+        ));
         ui.add_space(6.0);
         let mut secs = tr.duration.as_secs_f64() as f32;
         let resp = ui.add(
             egui::Slider::new(&mut secs, 0.1..=3.0)
-                .text("Duration (s)")
+                .text(lang.t("Duration (s)", "Длительность (с)"))
                 .fixed_decimals(2),
         );
         if resp.changed() {
@@ -37,7 +45,10 @@ pub fn show(
             )));
         }
         ui.add_space(8.0);
-        if ui.button("Remove Transition").clicked() {
+        if ui
+            .button(lang.t("Remove Transition", "Удалить переход"))
+            .clicked()
+        {
             actions.push(AppAction::ExecuteCommand(Box::new(RemoveTransition::new(
                 trk_id, tr_id,
             ))));
@@ -46,13 +57,59 @@ pub fn show(
         return;
     }
 
-    let Some(clip_id) = selected_clip else {
-        ui.weak("Select a clip or transition on the timeline to inspect properties.");
+    if selected_clips.is_empty() {
+        ui.weak(lang.t(
+            "Select a clip or transition on the timeline to inspect properties.",
+            "Выберите клип или переход на таймлайне для редактирования свойств.",
+        ));
+        return;
+    }
+
+    if selected_clips.len() > 1 {
+        ui.strong(format!(
+            "{} {}",
+            selected_clips.len(),
+            lang.t("clips selected", "клип(а/ов) выбрано")
+        ));
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            if ui
+                .button(lang.t("Link Selected", "Связать выбранные"))
+                .clicked()
+            {
+                actions.push(AppAction::ExecuteCommand(Box::new(LinkClips::new(
+                    selected_clips.iter().copied().collect(),
+                ))));
+            }
+            if ui.button(lang.t("Unlink", "Развязать")).clicked() {
+                actions.push(AppAction::ExecuteCommand(Box::new(UnlinkClips::new(
+                    selected_clips.iter().copied().collect(),
+                ))));
+            }
+        });
+        ui.horizontal(|ui| {
+            if ui.button(lang.t("Delete (Del)", "Удалить (Del)")).clicked() {
+                actions.push(AppAction::DeleteSelected);
+            }
+            if ui
+                .button(lang.t("Ripple Delete", "Удалить со сдвигом"))
+                .clicked()
+            {
+                actions.push(AppAction::RippleDeleteSelected);
+            }
+        });
+        ui.separator();
+    }
+
+    let Some(&clip_id) = selected_clips.iter().next() else {
         return;
     };
 
     let Some((trk, clip)) = project.timeline.find_clip(clip_id) else {
-        ui.weak("Selection no longer exists.");
+        ui.weak(lang.t(
+            "Selection no longer exists.",
+            "Выбранный клип больше не существует.",
+        ));
         return;
     };
 
@@ -63,9 +120,12 @@ pub fn show(
         .unwrap_or("Unknown");
     ui.strong(asset_name);
     ui.small(format!(
-        "Track: {} · Start: {} · Dur: {}",
+        "{}: {} · {}: {} · {}: {}",
+        lang.t("Track", "Дорожка"),
         trk.name,
+        lang.t("Start", "Начало"),
         clip.timeline_start.format_timecode(project.settings.fps),
+        lang.t("Dur", "Длит"),
         clip.duration.format_timecode(project.settings.fps)
     ));
     ui.add_space(6.0);
@@ -77,76 +137,126 @@ pub fn show(
     let mut changed = false;
 
     egui::ScrollArea::vertical().show(ui, |ui| {
-        ui.collapsing("Transform", |ui| {
-            changed |= ui
-                .add(egui::Slider::new(&mut transform.x, -1.5..=1.5).text("Pos X"))
-                .changed();
-            changed |= ui
-                .add(egui::Slider::new(&mut transform.y, -1.5..=1.5).text("Pos Y"))
-                .changed();
-            changed |= ui
-                .add(egui::Slider::new(&mut transform.scale_x, 0.1..=3.0).text("Scale X"))
-                .changed();
-            changed |= ui
-                .add(egui::Slider::new(&mut transform.scale_y, 0.1..=3.0).text("Scale Y"))
-                .changed();
-            changed |= ui
-                .add(
-                    egui::Slider::new(&mut transform.rotation_deg, -180.0..=180.0)
-                        .text("Rotation °"),
-                )
-                .changed();
-            changed |= ui
-                .add(egui::Slider::new(&mut opacity, 0.0..=1.0).text("Opacity"))
-                .changed();
-            if ui.small_button("Reset Transform").clicked() {
-                transform = Default::default();
-                opacity = 1.0;
-                changed = true;
-            }
-        });
+        egui::CollapsingHeader::new(lang.t("Transform", "Трансформация"))
+            .default_open(matches!(workspace, WorkspacePreset::Edit))
+            .show(ui, |ui| {
+                changed |= ui
+                    .add(
+                        egui::Slider::new(&mut transform.x, -1.5..=1.5)
+                            .text(lang.t("Pos X", "Поз. X")),
+                    )
+                    .changed();
+                changed |= ui
+                    .add(
+                        egui::Slider::new(&mut transform.y, -1.5..=1.5)
+                            .text(lang.t("Pos Y", "Поз. Y")),
+                    )
+                    .changed();
+                changed |= ui
+                    .add(
+                        egui::Slider::new(&mut transform.scale_x, 0.1..=3.0)
+                            .text(lang.t("Scale X", "Масштаб X")),
+                    )
+                    .changed();
+                changed |= ui
+                    .add(
+                        egui::Slider::new(&mut transform.scale_y, 0.1..=3.0)
+                            .text(lang.t("Scale Y", "Масштаб Y")),
+                    )
+                    .changed();
+                changed |= ui
+                    .add(
+                        egui::Slider::new(&mut transform.rotation_deg, -180.0..=180.0)
+                            .text(lang.t("Rotation °", "Поворот °")),
+                    )
+                    .changed();
+                changed |= ui
+                    .add(
+                        egui::Slider::new(&mut opacity, 0.0..=1.0)
+                            .text(lang.t("Opacity", "Непрозрачн.")),
+                    )
+                    .changed();
+                if ui
+                    .small_button(lang.t("Reset Transform", "Сбросить трансформацию"))
+                    .clicked()
+                {
+                    transform = Default::default();
+                    opacity = 1.0;
+                    changed = true;
+                }
+            });
 
-        ui.collapsing("Color Adjust", |ui| {
-            changed |= ui
-                .add(egui::Slider::new(&mut brightness, -0.5..=0.5).text("Brightness"))
-                .changed();
-            changed |= ui
-                .add(egui::Slider::new(&mut contrast, 0.2..=2.5).text("Contrast"))
-                .changed();
-            changed |= ui
-                .add(egui::Slider::new(&mut saturation, 0.0..=2.5).text("Saturation"))
-                .changed();
-            if ui.small_button("Reset Color").clicked() {
-                brightness = 0.0;
-                contrast = 1.0;
-                saturation = 1.0;
-                changed = true;
-            }
-        });
+        egui::CollapsingHeader::new(lang.t("Color Adjust", "Цветокоррекция"))
+            .default_open(matches!(
+                workspace,
+                WorkspacePreset::Edit | WorkspacePreset::Color
+            ))
+            .show(ui, |ui| {
+                changed |= ui
+                    .add(
+                        egui::Slider::new(&mut brightness, -0.5..=0.5)
+                            .text(lang.t("Brightness", "Яркость")),
+                    )
+                    .changed();
+                changed |= ui
+                    .add(
+                        egui::Slider::new(&mut contrast, 0.2..=2.5)
+                            .text(lang.t("Contrast", "Контраст")),
+                    )
+                    .changed();
+                changed |= ui
+                    .add(
+                        egui::Slider::new(&mut saturation, 0.0..=2.5)
+                            .text(lang.t("Saturation", "Насыщенность")),
+                    )
+                    .changed();
+                if ui
+                    .small_button(lang.t("Reset Color", "Сбросить цвет"))
+                    .clicked()
+                {
+                    brightness = 0.0;
+                    contrast = 1.0;
+                    saturation = 1.0;
+                    changed = true;
+                }
+            });
 
-        ui.collapsing("Audio", |ui| {
-            changed |= ui
-                .add(egui::Slider::new(&mut audio.gain_db, -48.0..=12.0).text("Gain (dB)"))
-                .changed();
-            changed |= ui
-                .add(egui::Slider::new(&mut audio.pan, -1.0..=1.0).text("Pan"))
-                .changed();
-        });
+        egui::CollapsingHeader::new(lang.t("Audio", "Аудио"))
+            .default_open(matches!(
+                workspace,
+                WorkspacePreset::Edit | WorkspacePreset::Audio
+            ))
+            .show(ui, |ui| {
+                changed |= ui
+                    .add(
+                        egui::Slider::new(&mut audio.gain_db, -48.0..=12.0)
+                            .text(lang.t("Gain (dB)", "Громкость (дБ)")),
+                    )
+                    .changed();
+                changed |= ui
+                    .add(
+                        egui::Slider::new(&mut audio.pan, -1.0..=1.0)
+                            .text(lang.t("Pan", "Панорама")),
+                    )
+                    .changed();
+            });
 
         ui.add_space(6.0);
         if let Some(link) = clip.link {
             let linked_count = project.timeline.linked_clip_ids(link).len();
             ui.horizontal(|ui| {
-                ui.label(format!("Linked ({linked_count} clips)"));
-                if ui.button("Unlink").clicked() {
+                ui.label(format!(
+                    "{} ({linked_count})",
+                    lang.t("Linked clips", "Связано клипов")
+                ));
+                if ui.button(lang.t("Unlink", "Развязать")).clicked() {
                     actions.push(AppAction::ExecuteCommand(Box::new(UnlinkClips::new(vec![
                         clip_id,
                     ]))));
                 }
             });
         } else {
-            ui.weak("Unlinked clip");
-            let _ = LinkClips::new;
+            ui.weak(lang.t("Unlinked clip", "Несвязанный клип"));
         }
     });
 

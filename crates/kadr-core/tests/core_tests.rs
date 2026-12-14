@@ -787,3 +787,214 @@ fn relative_paths_survive_save_as_and_autosave() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn v020_ripple_delete_ripple_trim_rolling_slip_slide_and_undo() {
+    let mut proj = Project::new("v020_edits");
+    let mut hist = History::new();
+    let asset = sample_video_audio_asset("src", 20.0);
+    hist.execute(&mut proj, Box::new(ImportMedia::new(asset.clone())))
+        .unwrap();
+    let v1 = proj.timeline.video_tracks[0].id;
+    let a1 = proj.timeline.audio_tracks[0].id;
+
+    // Place 3 touching linked pairs: [0..4), [4..8), [8..12) with source handles [2..6), [2..6), [2..6)
+    let (v_c1, _a_c1, _) = setup_linked_pair(&mut proj, &mut hist, &asset, 0.0, 2.0, 4.0);
+    let (v_c2, a_c2, _) = setup_linked_pair(&mut proj, &mut hist, &asset, 4.0, 2.0, 4.0);
+    let (v_c3, a_c3, _) = setup_linked_pair(&mut proj, &mut hist, &asset, 8.0, 2.0, 4.0);
+
+    // 1. RollingEdit on junction v_c1 | v_c2 by +1.0s (total stays 12s, linked audio rolls too!)
+    let before_roll = proj.clone();
+    hist.execute(
+        &mut proj,
+        Box::new(RollingEdit::new(
+            v1,
+            v_c1,
+            v_c2,
+            Time::from_secs_f64(1.0),
+            false,
+        )),
+    )
+    .unwrap();
+    assert_eq!(proj.timeline.duration(), Time::from_secs_f64(12.0));
+    assert_eq!(
+        proj.timeline.find_clip(v_c1).unwrap().1.duration,
+        Time::from_secs_f64(5.0)
+    );
+    assert_eq!(
+        proj.timeline.find_clip(v_c2).unwrap().1.timeline_start,
+        Time::from_secs_f64(5.0)
+    );
+    assert_eq!(
+        proj.timeline.find_clip(v_c2).unwrap().1.source_in,
+        Time::from_secs_f64(3.0)
+    );
+    assert_eq!(
+        proj.timeline.find_clip(a_c2).unwrap().1.timeline_start,
+        Time::from_secs_f64(5.0)
+    );
+    assert!(hist.undo(&mut proj));
+    assert_eq!(proj, before_roll);
+
+    // 2. SlipClip shifts source_in without changing timeline_start or duration
+    let before_slip = proj.clone();
+    hist.execute(
+        &mut proj,
+        Box::new(SlipClip::new(v_c2, Time::from_secs_f64(1.5), false)),
+    )
+    .unwrap();
+    let vc2_now = proj.timeline.find_clip(v_c2).unwrap().1;
+    assert_eq!(vc2_now.timeline_start, Time::from_secs_f64(4.0));
+    assert_eq!(vc2_now.duration, Time::from_secs_f64(4.0));
+    assert_eq!(vc2_now.source_in, Time::from_secs_f64(3.5));
+    assert_eq!(
+        proj.timeline.find_clip(a_c2).unwrap().1.source_in,
+        Time::from_secs_f64(3.5)
+    );
+    assert!(hist.undo(&mut proj));
+    assert_eq!(proj, before_slip);
+
+    // 3. SlideClip moves v_c2 by +1.0s, lengthening v_c1 and shortening v_c3, keeping total 12s
+    let before_slide = proj.clone();
+    hist.execute(
+        &mut proj,
+        Box::new(SlideClip::new(v_c2, Time::from_secs_f64(1.0), false)),
+    )
+    .unwrap();
+    assert_eq!(proj.timeline.duration(), Time::from_secs_f64(12.0));
+    assert_eq!(
+        proj.timeline.find_clip(v_c1).unwrap().1.duration,
+        Time::from_secs_f64(5.0)
+    );
+    assert_eq!(
+        proj.timeline.find_clip(v_c2).unwrap().1.timeline_start,
+        Time::from_secs_f64(5.0)
+    );
+    assert_eq!(
+        proj.timeline.find_clip(v_c3).unwrap().1.timeline_start,
+        Time::from_secs_f64(9.0)
+    );
+    assert_eq!(
+        proj.timeline.find_clip(v_c3).unwrap().1.duration,
+        Time::from_secs_f64(3.0)
+    );
+    assert!(hist.undo(&mut proj));
+    assert_eq!(proj, before_slide);
+
+    // 4. RippleTrim right edge of v_c1 by -1.0s pulls v_c2 and v_c3 left by 1.0s
+    let before_rtrim = proj.clone();
+    hist.execute(
+        &mut proj,
+        Box::new(RippleTrim::new(
+            v_c1,
+            TrimEdge::Right,
+            Time::from_secs_f64(-1.0),
+            false,
+        )),
+    )
+    .unwrap();
+    assert_eq!(proj.timeline.duration(), Time::from_secs_f64(11.0));
+    assert_eq!(
+        proj.timeline.find_clip(v_c2).unwrap().1.timeline_start,
+        Time::from_secs_f64(3.0)
+    );
+    assert_eq!(
+        proj.timeline.find_clip(a_c3).unwrap().1.timeline_start,
+        Time::from_secs_f64(7.0)
+    );
+    assert!(hist.undo(&mut proj));
+    assert_eq!(proj, before_rtrim);
+
+    // 5. RippleDelete v_c2 removes linked pair and pulls v_c3 / a_c3 from 8.0s -> 4.0s
+    let before_rdel = proj.clone();
+    hist.execute(&mut proj, Box::new(RippleDelete::new(vec![v_c2], false)))
+        .unwrap();
+    assert_eq!(proj.timeline.find_track(v1).unwrap().clips.len(), 2);
+    assert_eq!(proj.timeline.find_track(a1).unwrap().clips.len(), 2);
+    assert_eq!(
+        proj.timeline.find_clip(v_c3).unwrap().1.timeline_start,
+        Time::from_secs_f64(4.0)
+    );
+    assert_eq!(
+        proj.timeline.find_clip(a_c3).unwrap().1.timeline_start,
+        Time::from_secs_f64(4.0)
+    );
+    assert_eq!(proj.timeline.duration(), Time::from_secs_f64(8.0));
+    assert!(hist.undo(&mut proj));
+    assert_eq!(proj, before_rdel);
+}
+
+#[test]
+fn v020_markers_crud_clip_tracking_and_legacy_ron_compat() {
+    let mut proj = Project::new("markers");
+    let mut hist = History::new();
+    let asset = sample_video_audio_asset("m", 10.0);
+    hist.execute(&mut proj, Box::new(ImportMedia::new(asset.clone())))
+        .unwrap();
+    let (vc, _, _) = setup_linked_pair(&mut proj, &mut hist, &asset, 2.0, 1.0, 4.0);
+
+    // Add timeline marker + clip marker
+    let tm = Marker::timeline(Time::from_secs_f64(5.0), "Beat Drop", MarkerColor::Yellow);
+    let tm_id = tm.id;
+    let cm = Marker::on_clip(vc, Time::from_secs_f64(2.5), "Cue", MarkerColor::Cyan);
+    let cm_id = cm.id;
+
+    hist.execute(&mut proj, Box::new(AddMarker::new(tm)))
+        .unwrap();
+    hist.execute(&mut proj, Box::new(AddMarker::new(cm)))
+        .unwrap();
+    assert_eq!(proj.timeline.markers.len(), 2);
+
+    // Clip starts at 2.0s with source_in 1.0s -> source_time 2.5s maps to timeline 3.5s
+    assert_eq!(
+        proj.timeline
+            .marker_timeline_time(proj.timeline.find_marker(cm_id).unwrap()),
+        Some(Time::from_secs_f64(3.5))
+    );
+
+    // Update marker label & color and verify undo
+    hist.execute(
+        &mut proj,
+        Box::new(UpdateMarker::new(
+            tm_id,
+            None,
+            Some("Chorus".into()),
+            Some(MarkerColor::Red),
+        )),
+    )
+    .unwrap();
+    assert_eq!(proj.timeline.find_marker(tm_id).unwrap().label, "Chorus");
+    assert_eq!(
+        proj.timeline.find_marker(tm_id).unwrap().color,
+        MarkerColor::Red
+    );
+    assert!(hist.undo(&mut proj));
+    assert_eq!(proj.timeline.find_marker(tm_id).unwrap().label, "Beat Drop");
+
+    // Removing the clip prunes its clip marker, and undo restores it
+    hist.execute(&mut proj, Box::new(RemoveClips::new(vec![vc], false)))
+        .unwrap();
+    assert!(proj.timeline.find_marker(cm_id).is_none());
+    assert!(hist.undo(&mut proj));
+    assert!(proj.timeline.find_marker(cm_id).is_some());
+
+    // Remove timeline marker
+    hist.execute(&mut proj, Box::new(RemoveMarker::new(tm_id)))
+        .unwrap();
+    assert!(proj.timeline.find_marker(tm_id).is_none());
+    assert!(hist.undo(&mut proj));
+    assert!(proj.timeline.find_marker(tm_id).is_some());
+
+    // Verify round-trip with markers AND legacy v0.1.x RON without `markers` field
+    let serialized = ron::ser::to_string_pretty(&proj, ron::ser::PrettyConfig::default()).unwrap();
+    let roundtrip = migrate_ron(&serialized).expect("v0.2.0 RON with markers must load");
+    assert_eq!(roundtrip.timeline.markers.len(), 2);
+
+    let empty_proj = Project::new("legacy");
+    let legacy_ron =
+        ron::ser::to_string_pretty(&empty_proj, ron::ser::PrettyConfig::default()).unwrap();
+    let without_markers = legacy_ron.replace("markers: [],", "");
+    assert!(!without_markers.contains("markers:"));
+    let loaded = migrate_ron(&without_markers).expect("v0.1.x RON without markers must load");
+    assert!(loaded.timeline.markers.is_empty());
+}

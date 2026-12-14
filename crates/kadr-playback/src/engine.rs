@@ -1,11 +1,13 @@
-use kadr_audio::{AudioSink, CpalSink, NullSink, render_timeline_audio_block_streaming};
+use kadr_audio::{
+    AudioMeterState, AudioSink, CpalSink, NullSink, render_timeline_audio_block_streaming,
+};
 use kadr_core::{
     ActiveVideoSource, MediaId, MemoryBudget, Project, Time, Transform, TransitionKind, VideoFrame,
     is_opaque_fullscreen_geometry,
 };
 use kadr_media::{
-    FrameCache, PtsIndex, RepaintCallback, StreamingAudioDecoder, VideoDecoderWorker,
-    load_image_frame_capped,
+    FrameCache, HwDecodeBackend, PtsIndex, RepaintCallback, StreamingAudioDecoder,
+    VideoDecoderWorker, load_image_frame_capped, probe_preferred_hw_backend,
 };
 use kadr_render::{LayerClipInput, RenderLayer};
 use parking_lot::{Condvar, Mutex, RwLock};
@@ -409,6 +411,10 @@ pub struct PlaybackEngine {
     cache_epoch: Arc<AtomicU64>,
     budget: MemoryBudget,
     decode_scale_div: u32,
+    hw_decode_enabled: bool,
+    preferred_hw_backend: HwDecodeBackend,
+    use_proxies: bool,
+    proxy_paths: HashMap<MediaId, PathBuf>,
     project_gen: u64,
 
     project: Arc<RwLock<Arc<Project>>>,
@@ -869,6 +875,10 @@ impl PlaybackEngine {
             cache_epoch,
             budget,
             decode_scale_div: 1,
+            hw_decode_enabled: true,
+            preferred_hw_backend: probe_preferred_hw_backend(),
+            use_proxies: false,
+            proxy_paths: HashMap::new(),
             project_gen: 0,
             project: project_arc,
             missing_media: HashSet::new(),
@@ -1048,6 +1058,98 @@ impl PlaybackEngine {
 
     pub fn playhead(&self) -> Time {
         self.playhead
+    }
+
+    pub fn audio_meter(&self) -> Arc<AudioMeterState> {
+        self.sink.meter()
+    }
+
+    pub fn hw_decode_enabled(&self) -> bool {
+        self.hw_decode_enabled
+    }
+
+    pub fn set_hw_decode_enabled(&mut self, enabled: bool) {
+        if self.hw_decode_enabled == enabled {
+            return;
+        }
+        self.hw_decode_enabled = enabled;
+        self.clear_workers_async();
+        self.frame_cache.lock().clear();
+        self.cached_snapshot = None;
+        if !self.caches_released {
+            self.schedule_decodes(
+                self.playhead,
+                matches!(self.state, PlaybackState::Playing { .. }),
+            );
+        }
+    }
+
+    /// Returns the currently active hardware decode backend (or `Cpu` if disabled/unavailable).
+    pub fn active_hw_backend(&self) -> HwDecodeBackend {
+        if !self.hw_decode_enabled {
+            return HwDecodeBackend::Cpu;
+        }
+        for (worker, _) in self.workers.values() {
+            let b = worker.active_backend();
+            if b.is_hardware() {
+                return b;
+            }
+        }
+        if !self.workers.is_empty() {
+            // Workers are open and none succeeded with HW -> CPU fallback is active.
+            if self.workers.values().any(|(w, _)| w.pts_index().is_some()) {
+                return HwDecodeBackend::Cpu;
+            }
+        }
+        self.preferred_hw_backend
+    }
+
+    pub fn use_proxies(&self) -> bool {
+        self.use_proxies
+    }
+
+    pub fn set_use_proxies(&mut self, enabled: bool) {
+        if self.use_proxies == enabled {
+            return;
+        }
+        self.use_proxies = enabled;
+        self.clear_workers_async();
+        self.pts_indexes.clear();
+        self.frame_cache.lock().clear();
+        self.cached_snapshot = None;
+        if !self.caches_released {
+            self.schedule_decodes(
+                self.playhead,
+                matches!(self.state, PlaybackState::Playing { .. }),
+            );
+        }
+    }
+
+    pub fn set_proxy_path(&mut self, media_id: MediaId, path: Option<PathBuf>) {
+        let changed = match path {
+            Some(p) => self.proxy_paths.insert(media_id, p.clone()).as_ref() != Some(&p),
+            None => self.proxy_paths.remove(&media_id).is_some(),
+        };
+        if changed && self.use_proxies {
+            if let Some((w, _)) = self.workers.remove(&media_id)
+                && let Some(tx) = &self.reaper_tx
+            {
+                let _ = tx.send(w);
+            }
+            self.pts_indexes.remove(&media_id);
+            self.frame_cache.lock().clear();
+            self.cached_snapshot = None;
+            if !self.caches_released {
+                self.schedule_decodes(
+                    self.playhead,
+                    matches!(self.state, PlaybackState::Playing { .. }),
+                );
+            }
+        }
+    }
+
+    pub fn clear_proxy_paths(&mut self) {
+        self.proxy_paths.clear();
     }
 
     pub fn frame_cache(&self) -> &Arc<Mutex<FrameCache>> {
@@ -1254,15 +1356,25 @@ impl PlaybackEngine {
             }
         }
 
-        let worker = VideoDecoderWorker::spawn_with_limits_and_scale(
+        let (decode_path, decode_stream) = if self.use_proxies
+            && let Some(proxy_path) = self.proxy_paths.get(&media_id)
+            && proxy_path.is_file()
+        {
+            (proxy_path.clone(), 0usize)
+        } else {
+            (asset.path.clone(), v.stream_index.0)
+        };
+
+        let worker = VideoDecoderWorker::spawn_with_options(
             asset.id,
-            asset.path.clone(),
-            v.stream_index.0,
+            decode_path,
+            decode_stream,
             Arc::clone(&self.frame_cache),
             Arc::clone(&self.repaint),
             self.budget.max_gop_frames,
             self.budget.max_gop_bytes,
             self.decode_scale_div,
+            self.hw_decode_enabled,
         );
         self.workers.insert(media_id, (worker, now));
         true

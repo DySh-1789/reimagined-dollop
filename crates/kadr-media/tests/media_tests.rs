@@ -353,3 +353,107 @@ fn encoder_rejects_odd_or_zero_dimensions() {
     assert!(matches!(err, MediaError::InvalidDimensions(191, 108)));
     assert!(!out.exists());
 }
+
+#[test]
+fn v020_hw_decode_opens_with_automatic_cpu_fallback() {
+    let p = fixture("clip_red_30fps.mp4");
+    let pts = std::sync::Arc::new(PtsIndex::build_or_load(&p, 0).unwrap());
+
+    let mut cpu_dec = VideoDecoder::open_with_options(
+        &p,
+        0,
+        std::sync::Arc::clone(&pts),
+        DEFAULT_MAX_GOP_FRAMES,
+        DEFAULT_MAX_GOP_BYTES,
+        1,
+        false,
+    )
+    .unwrap();
+    assert_eq!(cpu_dec.active_backend(), HwDecodeBackend::Cpu);
+
+    // Enabling HW decode must succeed (using platform HW backend if present, or CPU fallback).
+    let mut hw_dec = VideoDecoder::open_with_options(
+        &p,
+        0,
+        pts,
+        DEFAULT_MAX_GOP_FRAMES,
+        DEFAULT_MAX_GOP_BYTES,
+        1,
+        true,
+    )
+    .unwrap();
+    let _probe = probe_preferred_hw_backend();
+    let f_cpu = cpu_dec.decode_at(Time::from_secs_f64(0.5)).unwrap();
+    let f_hw = hw_dec.decode_at(Time::from_secs_f64(0.5)).unwrap();
+    assert_eq!(f_cpu.width, f_hw.width);
+    assert_eq!(f_cpu.height, f_hw.height);
+    assert_eq!(f_cpu.pts, f_hw.pts);
+}
+
+#[test]
+fn v020_proxy_generation_cache_lookup_and_delete() {
+    // Dimension scaling checks
+    assert_eq!(
+        compute_proxy_dims(3840, 2160, ProxyResolution::P720),
+        (1280, 720)
+    );
+    assert_eq!(
+        compute_proxy_dims(3840, 2160, ProxyResolution::P1080),
+        (1920, 1080)
+    );
+    assert_eq!(
+        compute_proxy_dims(320, 180, ProxyResolution::P720),
+        (320, 180)
+    );
+    assert_eq!(
+        compute_proxy_dims(1080, 1920, ProxyResolution::P720),
+        (720, 1280)
+    );
+
+    let p = fixture("clip_bars_60fps.mp4");
+    let asset = probe(&p).unwrap();
+    delete_proxies_for(&asset.path);
+    assert!(find_existing_proxy(&asset.path).is_none());
+
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let mut last_prog = 0.0_f32;
+    let proxy_path = generate_proxy(&asset, ProxyResolution::P720, &cancel, |prog| {
+        last_prog = prog;
+    })
+    .expect("generate proxy");
+    assert!(proxy_path.exists());
+    assert!((last_prog - 1.0).abs() < 1e-4);
+
+    let found = find_existing_proxy(&asset.path).expect("find cached proxy");
+    assert_eq!(found.0, ProxyResolution::P720);
+    assert_eq!(found.1, proxy_path);
+
+    // Proxy must be decodable as a valid MP4 video stream
+    let proxy_asset = probe(&proxy_path).unwrap();
+    assert!(proxy_asset.video.is_some());
+    let mut dec = VideoDecoder::open(&proxy_path, 0).unwrap();
+    let frame = dec.decode_at(Time::from_secs_f64(0.25)).unwrap();
+    assert_eq!(frame.width, 320);
+    assert_eq!(frame.height, 180);
+
+    delete_proxies_for(&asset.path);
+    assert!(find_existing_proxy(&asset.path).is_none());
+}
+
+#[test]
+fn v020_hover_scrub_strip_generates_and_caches() {
+    let p = fixture("clip_blue_30fps.mp4");
+    let asset = probe(&p).unwrap();
+    let strip = load_or_generate_scrub_strip(&asset).expect("generate scrub strip");
+    assert_eq!(strip.frame_count, SCRUB_STRIP_FRAMES);
+    assert_eq!(strip.frame_width, THUMB_WIDTH);
+    assert_eq!(strip.frame_height, THUMB_HEIGHT);
+    assert_eq!(
+        strip.rgba8.len(),
+        (strip.total_width() * strip.frame_height * 4) as usize
+    );
+    // Second call hits the PNG cache cleanly
+    let cached = load_or_generate_scrub_strip(&asset).expect("load cached scrub strip");
+    assert_eq!(cached.frame_width, strip.frame_width);
+    assert_eq!(cached.frame_height, strip.frame_height);
+}

@@ -288,9 +288,60 @@ pub struct Timeline {
     /// Bottom-to-top order: `video_tracks[0]` is `V1` (base layer).
     pub video_tracks: Vec<Track>,
     pub audio_tracks: Vec<Track>,
+    /// Timeline and clip markers (`M` shortcut). Defaults to empty for v0.1.x project compatibility.
+    #[serde(default)]
+    pub markers: Vec<crate::marker::Marker>,
 }
 
 impl Timeline {
+    pub fn find_marker(&self, id: crate::marker::MarkerId) -> Option<&crate::marker::Marker> {
+        self.markers.iter().find(|m| m.id == id)
+    }
+
+    pub fn find_marker_mut(
+        &mut self,
+        id: crate::marker::MarkerId,
+    ) -> Option<&mut crate::marker::Marker> {
+        self.markers.iter_mut().find(|m| m.id == id)
+    }
+
+    /// Resolves a marker's current timeline timestamp (`None` if attached to a clip that was
+    /// removed or trimmed such that the marker lies outside the clip's visible range).
+    pub fn marker_timeline_time(&self, marker: &crate::marker::Marker) -> Option<Time> {
+        match marker.clip_id {
+            None => Some(marker.time),
+            Some(cid) => {
+                let (_, clip) = self.find_clip(cid)?;
+                if marker.time < clip.source_in || marker.time > clip.source_end() {
+                    return None;
+                }
+                let dt = (marker.time - clip.source_in).div_rational(clip.speed);
+                Some(clip.timeline_start + dt)
+            }
+        }
+    }
+
+    /// Returns all currently visible markers paired with their resolved timeline timestamps.
+    pub fn resolved_markers(&self) -> Vec<(Time, &crate::marker::Marker)> {
+        let mut out: Vec<(Time, &crate::marker::Marker)> = self
+            .markers
+            .iter()
+            .filter_map(|m| self.marker_timeline_time(m).map(|t| (t, m)))
+            .collect();
+        out.sort_by_key(|(t, _)| *t);
+        out
+    }
+
+    /// Removes clip-attached markers whose clip no longer exists on the timeline.
+    pub fn prune_orphan_clip_markers(&mut self) {
+        let existing: std::collections::HashSet<ClipId> = self
+            .all_tracks()
+            .flat_map(|t| t.clips.iter().map(|c| c.id))
+            .collect();
+        self.markers
+            .retain(|m| m.clip_id.is_none_or(|cid| existing.contains(&cid)));
+    }
+
     pub fn duration(&self) -> Time {
         self.video_tracks
             .iter()

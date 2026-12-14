@@ -2,8 +2,11 @@ pub mod inspector;
 pub mod media_pool;
 pub mod preview;
 pub mod timeline;
+pub mod vu_meter;
 
-use kadr_core::{ClipId, Command, MediaId, Time, TrackId, TransitionId, TransitionKind};
+use crate::i18n::Language;
+use kadr_core::{ClipId, Command, MarkerId, MediaId, Time, TrackId, TransitionId, TransitionKind};
+use kadr_media::ProxyResolution;
 
 #[derive(Clone, Debug)]
 pub struct DragAssetPayload(pub MediaId);
@@ -17,10 +20,52 @@ pub enum PoolTab {
     Transitions,
 }
 
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum EditTool {
+    #[default]
+    Select,
+    Ripple,
+    Rolling,
+    Slip,
+    Slide,
+}
+
+impl EditTool {
+    pub const ALL: [Self; 5] = [
+        Self::Select,
+        Self::Ripple,
+        Self::Rolling,
+        Self::Slip,
+        Self::Slide,
+    ];
+
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Select => "V",
+            Self::Ripple => "B",
+            Self::Rolling => "N",
+            Self::Slip => "Y",
+            Self::Slide => "U",
+        }
+    }
+
+    pub const fn tooltip(self, lang: Language) -> &'static str {
+        match self {
+            Self::Select => lang.t("Select / Move (V)", "Выделение / Перемещение (V)"),
+            Self::Ripple => lang.t("Ripple Trim (B)", "Обрезка со сдвигом — Ripple (B)"),
+            Self::Rolling => lang.t("Rolling Edit (N)", "Сдвиг стыка — Rolling (N)"),
+            Self::Slip => lang.t("Slip Clip (Y)", "Прокрутка контента — Slip (Y)"),
+            Self::Slide => lang.t("Slide Clip (U)", "Скольжение клипа — Slide (U)"),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum AppAction {
     OpenImportDialog,
     RelocateAsset(MediaId),
+    GenerateProxy(MediaId, ProxyResolution),
+    DeleteProxy(MediaId),
     AddAssetToTimeline {
         asset_id: MediaId,
         target_track: Option<TrackId>,
@@ -28,6 +73,20 @@ pub enum AppAction {
     },
     ExecuteCommand(Box<dyn Command>),
     SelectClip(Option<ClipId>),
+    SelectClips(Vec<ClipId>),
+    ToggleSelectClip(ClipId),
+    AddSelectClip(ClipId),
     SelectTransition(Option<(TrackId, TransitionId)>),
+    SetEditTool(EditTool),
+    SplitAtPlayhead,
+    CopySelected,
+    PasteAt(Option<Time>),
+    DeleteSelected,
+    RippleDeleteSelected,
+    AddMarkerAt {
+        time: Time,
+        clip_id: Option<ClipId>,
+    },
+    EditMarkerPrompt(MarkerId),
     SetStatus(String),
 }

@@ -10,6 +10,16 @@ pub enum ShortcutAction {
     StepNextFrame,
     SplitAtPlayhead,
     DeleteSelected,
+    RippleDeleteSelected,
+    Copy,
+    Paste,
+    AddMarker,
+    CommandPalette,
+    ToolSelect,
+    ToolRipple,
+    ToolRolling,
+    ToolSlip,
+    ToolSlide,
     Undo,
     Redo,
     Save,
@@ -19,6 +29,12 @@ pub enum ShortcutAction {
 }
 
 pub fn poll_shortcuts(ctx: &egui::Context) -> Option<ShortcutAction> {
+    // Allow Ctrl+Shift+P even when another widget has focus
+    let palette_pressed =
+        ctx.input(|i| i.modifiers.command && i.modifiers.shift && i.key_pressed(Key::P));
+    if palette_pressed {
+        return Some(ShortcutAction::CommandPalette);
+    }
     if ctx.egui_wants_keyboard_input() {
         return None;
     }
@@ -49,6 +65,20 @@ pub fn poll_shortcuts(ctx: &egui::Context) -> Option<ShortcutAction> {
         if cmd && i.key_pressed(Key::K) {
             return Some(ShortcutAction::SplitAtPlayhead);
         }
+        if cmd && i.key_pressed(Key::C) {
+            return Some(ShortcutAction::Copy);
+        }
+        if cmd && i.key_pressed(Key::V) {
+            return Some(ShortcutAction::Paste);
+        }
+        if !cmd
+            && !m.ctrl
+            && !m.alt
+            && m.shift
+            && (i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace))
+        {
+            return Some(ShortcutAction::RippleDeleteSelected);
+        }
         if !cmd && !m.ctrl && !m.alt && !m.shift {
             if i.key_pressed(Key::Space) {
                 return Some(ShortcutAction::TogglePlay);
@@ -70,6 +100,24 @@ pub fn poll_shortcuts(ctx: &egui::Context) -> Option<ShortcutAction> {
             }
             if i.key_pressed(Key::S) {
                 return Some(ShortcutAction::SplitAtPlayhead);
+            }
+            if i.key_pressed(Key::M) {
+                return Some(ShortcutAction::AddMarker);
+            }
+            if i.key_pressed(Key::V) {
+                return Some(ShortcutAction::ToolSelect);
+            }
+            if i.key_pressed(Key::B) {
+                return Some(ShortcutAction::ToolRipple);
+            }
+            if i.key_pressed(Key::N) {
+                return Some(ShortcutAction::ToolRolling);
+            }
+            if i.key_pressed(Key::Y) {
+                return Some(ShortcutAction::ToolSlip);
+            }
+            if i.key_pressed(Key::U) {
+                return Some(ShortcutAction::ToolSlide);
             }
             if i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace) {
                 return Some(ShortcutAction::DeleteSelected);

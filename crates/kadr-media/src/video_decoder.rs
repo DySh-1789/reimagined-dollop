@@ -1,4 +1,7 @@
 use crate::frame_cache::FrameCache;
+use crate::hw_decode::{
+    HwDecodeBackend, HwDecodeState, transfer_if_hw_frame, try_attach_hw_device,
+};
 use crate::probe::MediaError;
 use crate::pts_index::PtsIndex;
 use crate::ts::ff_ts_to_time;
@@ -19,7 +22,11 @@ pub struct VideoDecoder {
     ictx: format::context::Input,
     stream_index: usize,
     time_base: ffmpeg_next::Rational,
+    // IMPORTANT: `decoder` must be declared BEFORE `hw_state` so `decoder` drops first
+    // while `AVCodecContext.opaque` still points to `hw_state`'s boxed `AVPixelFormat`.
     decoder: codec::decoder::Video,
+    hw_state: Option<HwDecodeState>,
+    sw_transfer_frame: frame::Video,
     pts_index: Arc<PtsIndex>,
     gop_buffer: BTreeMap<i64, Arc<VideoFrame>>,
     gop_bytes: usize,
@@ -87,23 +94,77 @@ impl VideoDecoder {
         max_gop_bytes: usize,
         scale_div: u32,
     ) -> Result<Self, MediaError> {
+        Self::open_with_options(
+            path,
+            stream_index,
+            pts_index,
+            max_gop_frames,
+            max_gop_bytes,
+            scale_div,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_with_options(
+        path: &Path,
+        stream_index: usize,
+        pts_index: Arc<PtsIndex>,
+        max_gop_frames: usize,
+        max_gop_bytes: usize,
+        scale_div: u32,
+        hw_decode: bool,
+    ) -> Result<Self, MediaError> {
         crate::init();
         let mut ictx = format::input(path)?;
         let stream = ictx
             .stream(stream_index)
             .ok_or(MediaError::InvalidStream(stream_index))?;
         let time_base = stream.time_base();
-        let mut ctx = codec::context::Context::from_parameters(stream.parameters())?;
+        let params = stream.parameters();
+        let codec_id = params.id();
         // Cap libavcodec frame-threading worker count so each open decoder does not allocate
         // dozens of full-resolution internal DPB reference buffers on high-core-count CPUs.
         let threads = thread::available_parallelism()
             .map(|n| n.get().clamp(1, 4))
             .unwrap_or(2);
-        ctx.set_threading(codec::threading::Config {
-            kind: codec::threading::Type::Frame,
-            count: threads,
-        });
-        let decoder = ctx.decoder().video()?;
+
+        let (decoder, hw_state) = if hw_decode {
+            let mut hw_ctx = codec::context::Context::from_parameters(params.clone())?;
+            hw_ctx.set_threading(codec::threading::Config {
+                kind: codec::threading::Type::Frame,
+                count: threads,
+            });
+            let attached = try_attach_hw_device(&mut hw_ctx, codec_id);
+            if let Some(hw) = attached {
+                match hw_ctx.decoder().video() {
+                    Ok(dec) => (dec, Some(hw)),
+                    Err(e) => {
+                        tracing::warn!(
+                            "HW decoder open failed ({}) for {}, falling back to CPU: {e}",
+                            hw.backend.label(),
+                            path.display()
+                        );
+                        drop(hw);
+                        let mut cpu_ctx = codec::context::Context::from_parameters(params)?;
+                        cpu_ctx.set_threading(codec::threading::Config {
+                            kind: codec::threading::Type::Frame,
+                            count: threads,
+                        });
+                        (cpu_ctx.decoder().video()?, None)
+                    }
+                }
+            } else {
+                (hw_ctx.decoder().video()?, None)
+            }
+        } else {
+            let mut ctx = codec::context::Context::from_parameters(params)?;
+            ctx.set_threading(codec::threading::Config {
+                kind: codec::threading::Type::Frame,
+                count: threads,
+            });
+            (ctx.decoder().video()?, None)
+        };
         crate::pts_index::discard_other_streams(&mut ictx, stream_index);
 
         let space = match decoder.color_space() {
@@ -127,6 +188,8 @@ impl VideoDecoder {
             stream_index,
             time_base,
             decoder,
+            hw_state,
+            sw_transfer_frame: frame::Video::empty(),
             pts_index,
             gop_buffer: BTreeMap::new(),
             gop_bytes: 0,
@@ -140,6 +203,13 @@ impl VideoDecoder {
             scaled_yuv: frame::Video::empty(),
             packets_decoded: 0,
         })
+    }
+
+    pub fn active_backend(&self) -> HwDecodeBackend {
+        self.hw_state
+            .as_ref()
+            .map(|h| h.backend)
+            .unwrap_or(HwDecodeBackend::Cpu)
     }
 
     pub fn pts_index(&self) -> &PtsIndex {
@@ -288,7 +358,27 @@ impl VideoDecoder {
                 }
             }
 
-            if let Ok(vf) = self.convert_ff_frame(ff_frame, pts) {
+            let convert_res = if let Some(hw) = &self.hw_state {
+                let hw_pix_fmt = hw.hw_pix_fmt;
+                match transfer_if_hw_frame(ff_frame, &mut self.sw_transfer_frame, hw_pix_fmt) {
+                    Ok(true) => {
+                        let sw =
+                            std::mem::replace(&mut self.sw_transfer_frame, frame::Video::empty());
+                        let res = self.convert_ff_frame(&sw, pts);
+                        self.sw_transfer_frame = sw;
+                        res
+                    }
+                    Ok(false) => self.convert_ff_frame(ff_frame, pts),
+                    Err(rc) => {
+                        tracing::debug!("av_hwframe_transfer_data failed (rc={rc})");
+                        Err(MediaError::Ffmpeg(ffmpeg_next::Error::from(rc)))
+                    }
+                }
+            } else {
+                self.convert_ff_frame(ff_frame, pts)
+            };
+
+            if let Ok(vf) = convert_res {
                 let bytes = vf.byte_len();
                 let arc = Arc::new(vf);
                 if let Some(old) = self.gop_buffer.insert(pts.0, arc) {
@@ -700,6 +790,7 @@ pub struct VideoDecoderWorker {
     state: Arc<(Mutex<WorkerState>, Condvar)>,
     cancel: Arc<AtomicBool>,
     pts_index: Arc<RwLock<Option<Arc<PtsIndex>>>>,
+    active_backend: Arc<RwLock<HwDecodeBackend>>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -754,8 +845,35 @@ impl VideoDecoderWorker {
         max_gop_bytes: usize,
         scale_div: u32,
     ) -> Self {
+        Self::spawn_with_options(
+            media_id,
+            path,
+            stream_index,
+            cache,
+            repaint,
+            max_gop_frames,
+            max_gop_bytes,
+            scale_div,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_with_options(
+        media_id: MediaId,
+        path: PathBuf,
+        stream_index: usize,
+        cache: Arc<Mutex<FrameCache>>,
+        repaint: RepaintCallback,
+        max_gop_frames: usize,
+        max_gop_bytes: usize,
+        scale_div: u32,
+        hw_decode: bool,
+    ) -> Self {
         let pts_index = Arc::new(RwLock::new(None));
         let pts_bg = Arc::clone(&pts_index);
+        let active_backend = Arc::new(RwLock::new(HwDecodeBackend::Cpu));
+        let backend_bg = Arc::clone(&active_backend);
         let state = Arc::new((Mutex::new(WorkerState::default()), Condvar::new()));
         let state_bg = Arc::clone(&state);
         let cancel = Arc::new(AtomicBool::new(false));
@@ -779,13 +897,14 @@ impl VideoDecoderWorker {
                 if cancel_bg.load(Ordering::Acquire) {
                     return;
                 }
-                let mut decoder = match VideoDecoder::open_with_limits_and_scale(
+                let mut decoder = match VideoDecoder::open_with_options(
                     &path,
                     stream_index,
                     Arc::clone(&pts_idx),
                     max_gop_frames,
                     max_gop_bytes,
                     scale_div,
+                    hw_decode,
                 ) {
                     Ok(d) => d,
                     Err(e) => {
@@ -793,6 +912,7 @@ impl VideoDecoderWorker {
                         return;
                     }
                 };
+                *backend_bg.write() = decoder.active_backend();
                 *pts_bg.write() = Some(pts_idx);
                 (repaint)();
 
@@ -854,8 +974,13 @@ impl VideoDecoderWorker {
             state,
             cancel,
             pts_index,
+            active_backend,
             handle,
         }
+    }
+
+    pub fn active_backend(&self) -> HwDecodeBackend {
+        *self.active_backend.read()
     }
 
     pub fn pts_index(&self) -> Option<Arc<PtsIndex>> {

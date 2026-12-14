@@ -73,6 +73,7 @@ impl Project {
                     Track::new("A1", TrackKind::Audio),
                     Track::new("A2", TrackKind::Audio),
                 ],
+                markers: Vec::new(),
             },
         }
     }

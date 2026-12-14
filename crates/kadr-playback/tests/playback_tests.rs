@@ -436,3 +436,83 @@ fn offline_v2_clip_does_not_occlude_valid_v1_decoding() {
         "valid V1 clip must still decode and render when an offline fullscreen clip sits on V2"
     );
 }
+
+#[test]
+fn v020_proxy_switch_hw_toggle_and_audio_vu_meter() {
+    let red = probe(&fixture("clip_red_30fps.mp4")).unwrap();
+    let blue_path = fixture("clip_blue_30fps.mp4");
+    let red_id = red.id;
+    let red_dur = red.duration;
+    let red_orig_path = red.path.clone();
+
+    let mut proj = Project::new("v020_pb");
+    let v1 = proj.timeline.video_tracks[0].id;
+    let a1 = proj.timeline.audio_tracks[0].id;
+    proj.media.insert(red);
+
+    let mut hist = History::new();
+    let vc = Clip::new(red_id, StreamIndex(0), Time::ZERO, Time::ZERO, red_dur);
+    let ac = Clip::new(red_id, StreamIndex(1), Time::ZERO, Time::ZERO, red_dur);
+    hist.execute(&mut proj, Box::new(AddClips::new(vec![(v1, vc), (a1, ac)])))
+        .unwrap();
+
+    let mut engine = PlaybackEngine::new(
+        proj.clone(),
+        Box::new(NullSink::new(48_000)),
+        Arc::new(|| {}),
+    );
+
+    // 1. Toggle HW decode off & on cleanly and resolve a frame
+    engine.set_hw_decode_enabled(false);
+    assert_eq!(engine.active_hw_backend(), kadr_media::HwDecodeBackend::Cpu);
+    engine.set_hw_decode_enabled(true);
+    engine.seek(Time::from_secs_f64(0.25));
+
+    let wait_for_frame = |eng: &mut PlaybackEngine| -> Arc<VideoFrame> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            let (_, snap) = eng.tick_and_snapshot();
+            if let Some(ResolvedLayer::Single(c)) = snap.layers.first() {
+                return Arc::clone(&c.frame);
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        panic!("timed out waiting for decoded video frame");
+    };
+
+    let orig_frame = wait_for_frame(&mut engine);
+    assert_eq!(orig_frame.width, 320);
+
+    // 2. Register proxy path and enable Use Proxies -> playback decodes proxy while Project keeps original path
+    engine.set_proxy_path(red_id, Some(blue_path));
+    engine.set_use_proxies(true);
+    assert!(engine.use_proxies());
+    let proxy_frame = wait_for_frame(&mut engine);
+    assert_eq!(proxy_frame.width, 320);
+    assert_eq!(
+        proj.media.get(red_id).unwrap().path,
+        red_orig_path,
+        "Project asset path must stay original for export"
+    );
+
+    // 3. Play audio and confirm lock-free VU meter detects non-zero signal
+    let meter = engine.audio_meter();
+    engine.seek(Time::ZERO);
+    engine.play();
+    let deadline = std::time::Instant::now() + Duration::from_secs(4);
+    let mut saw_audio_level = false;
+    while std::time::Instant::now() < deadline {
+        engine.tick();
+        let snap = meter.snapshot();
+        if snap.peak_l > 0.01 || snap.peak_r > 0.01 {
+            saw_audio_level = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    engine.pause();
+    assert!(
+        saw_audio_level,
+        "expected VU meter to register audio level during playback"
+    );
+}

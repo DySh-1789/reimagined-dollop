@@ -1,4 +1,5 @@
 use crate::clip::{Clip, ClipAudio, ClipId, LinkId, Transform};
+use crate::marker::{Marker, MarkerColor, MarkerId};
 use crate::media::{MediaAsset, MediaId};
 use crate::project::Project;
 use crate::time::Time;
@@ -19,6 +20,8 @@ pub enum EditError {
     ClipNotFound(ClipId),
     #[error("transition {0:?} not found")]
     TransitionNotFound(TransitionId),
+    #[error("marker {0:?} not found")]
+    MarkerNotFound(MarkerId),
     #[error("media asset {0:?} not found")]
     MediaNotFound(MediaId),
     #[error("cannot remove the last track of this kind")]
@@ -29,6 +32,8 @@ pub enum EditError {
     InsufficientHandles,
     #[error("incompatible track kind for move")]
     IncompatibleTrackKind,
+    #[error("invalid edit: {0}")]
+    InvalidEdit(&'static str),
     #[error("validation failed: {0}")]
     Validation(#[from] ValidationError),
 }
@@ -335,6 +340,7 @@ impl Command for RemoveClips {
                 trk.remove_broken_transitions();
             }
         }
+        project.timeline.prune_orphan_clip_markers();
         if let Err(e) = project.timeline.validate(&project.media) {
             project.timeline = backup;
             return Err(e.into());
@@ -1438,6 +1444,645 @@ impl Command for RelocateMedia {
 
     fn label(&self) -> &str {
         "Relocate Media"
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RippleDelete
+// ---------------------------------------------------------------------------
+
+/// Removes selected clips (and linked siblings unless `unlinked`) and closes the resulting gaps
+/// on each affected track by shifting subsequent clips left while preserving transitions.
+#[derive(Debug)]
+pub struct RippleDelete {
+    pub clip_ids: Vec<ClipId>,
+    pub unlinked: bool,
+    prev_timeline: Option<Timeline>,
+}
+
+impl RippleDelete {
+    pub fn new(clip_ids: Vec<ClipId>, unlinked: bool) -> Self {
+        Self {
+            clip_ids,
+            unlinked,
+            prev_timeline: None,
+        }
+    }
+}
+
+impl Command for RippleDelete {
+    fn apply(&mut self, project: &mut Project) -> Result<(), EditError> {
+        if self.clip_ids.is_empty() {
+            return Ok(());
+        }
+        let targets: BTreeSet<ClipId> =
+            expand_linked(&project.timeline, &self.clip_ids, self.unlinked)?
+                .into_iter()
+                .collect();
+        for trk in project.timeline.all_tracks() {
+            if trk.locked && trk.clips.iter().any(|c| targets.contains(&c.id)) {
+                return Err(EditError::TrackLocked(trk.id));
+            }
+        }
+        let backup = project.timeline.clone();
+
+        for trk in project.timeline.all_tracks_mut() {
+            let mut removed_spans: Vec<(Time, Time)> = trk
+                .clips
+                .iter()
+                .filter(|c| targets.contains(&c.id))
+                .map(|c| (c.timeline_start, c.duration))
+                .collect();
+            if removed_spans.is_empty() {
+                continue;
+            }
+            trk.clips.retain(|c| !targets.contains(&c.id));
+            // Process removed spans from right to left so shifting subsequent clips is exact
+            // even when multiple clips are ripple-deleted on the same track.
+            removed_spans.sort_by_key(|(start, _)| *start);
+            for (rem_start, rem_dur) in removed_spans.into_iter().rev() {
+                for c in &mut trk.clips {
+                    if c.timeline_start >= rem_start {
+                        c.timeline_start = Time((c.timeline_start - rem_dur).0.max(0));
+                    }
+                }
+            }
+            trk.sort_clips();
+            prune_invalid_transitions_on_track(trk, &project.media);
+        }
+        project.timeline.prune_orphan_clip_markers();
+
+        if let Err(e) = project.timeline.validate(&project.media) {
+            project.timeline = backup;
+            return Err(e.into());
+        }
+        self.prev_timeline = Some(backup);
+        Ok(())
+    }
+
+    fn revert(&mut self, project: &mut Project) {
+        if let Some(prev) = self.prev_timeline.take() {
+            project.timeline = prev;
+        }
+    }
+
+    fn label(&self) -> &str {
+        "Ripple Delete"
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RippleTrim
+// ---------------------------------------------------------------------------
+
+/// Trims a clip's left or right edge and ripples all subsequent clips on affected tracks
+/// so no gap or overlap is created.
+#[derive(Debug)]
+pub struct RippleTrim {
+    pub clip_id: ClipId,
+    pub edge: TrimEdge,
+    pub delta: Time,
+    pub unlinked: bool,
+    prev_timeline: Option<Timeline>,
+}
+
+impl RippleTrim {
+    pub fn new(clip_id: ClipId, edge: TrimEdge, delta: Time, unlinked: bool) -> Self {
+        Self {
+            clip_id,
+            edge,
+            delta,
+            unlinked,
+            prev_timeline: None,
+        }
+    }
+}
+
+impl Command for RippleTrim {
+    fn apply(&mut self, project: &mut Project) -> Result<(), EditError> {
+        if self.delta == Time::ZERO {
+            return Ok(());
+        }
+        let targets: BTreeSet<ClipId> =
+            expand_linked(&project.timeline, &[self.clip_id], self.unlinked)?
+                .into_iter()
+                .collect();
+        for trk in project.timeline.all_tracks() {
+            if trk.locked && trk.clips.iter().any(|c| targets.contains(&c.id)) {
+                return Err(EditError::TrackLocked(trk.id));
+            }
+        }
+        let backup = project.timeline.clone();
+
+        for trk in project.timeline.all_tracks_mut() {
+            let Some(idx) = trk.clips.iter().position(|c| targets.contains(&c.id)) else {
+                continue;
+            };
+            let shift = match self.edge {
+                TrimEdge::Right => {
+                    trk.clips[idx].duration += self.delta;
+                    self.delta
+                }
+                TrimEdge::Left => {
+                    // Ripple trim on left edge trims head content and pulls/pushes the clip tail
+                    // + all downstream clips while keeping `timeline_start` anchored.
+                    let speed = trk.clips[idx].speed;
+                    trk.clips[idx].source_in += self.delta.scale(speed);
+                    trk.clips[idx].duration -= self.delta;
+                    -self.delta
+                }
+            };
+            for c in &mut trk.clips[idx + 1..] {
+                c.timeline_start += shift;
+            }
+            prune_invalid_transitions_on_track(trk, &project.media);
+        }
+
+        if let Err(e) = project.timeline.validate(&project.media) {
+            project.timeline = backup;
+            return Err(e.into());
+        }
+        self.prev_timeline = Some(backup);
+        Ok(())
+    }
+
+    fn revert(&mut self, project: &mut Project) {
+        if let Some(prev) = self.prev_timeline.take() {
+            project.timeline = prev;
+        }
+    }
+
+    fn label(&self) -> &str {
+        "Ripple Trim"
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RollingEdit
+// ---------------------------------------------------------------------------
+
+/// Moves the edit point between two adjacent touching clips `(left, right)` by `delta`,
+/// keeping the combined duration unchanged. Also rolls matching linked junctions unless `unlinked`.
+#[derive(Debug)]
+pub struct RollingEdit {
+    pub track_id: TrackId,
+    pub left_clip_id: ClipId,
+    pub right_clip_id: ClipId,
+    pub delta: Time,
+    pub unlinked: bool,
+    prev_timeline: Option<Timeline>,
+}
+
+impl RollingEdit {
+    pub fn new(
+        track_id: TrackId,
+        left_clip_id: ClipId,
+        right_clip_id: ClipId,
+        delta: Time,
+        unlinked: bool,
+    ) -> Self {
+        Self {
+            track_id,
+            left_clip_id,
+            right_clip_id,
+            delta,
+            unlinked,
+            prev_timeline: None,
+        }
+    }
+}
+
+impl Command for RollingEdit {
+    fn apply(&mut self, project: &mut Project) -> Result<(), EditError> {
+        if self.delta == Time::ZERO {
+            return Ok(());
+        }
+        ensure_unlocked(&project.timeline, self.track_id)?;
+
+        // Collect (track_id, left_id, right_id) pairs to roll.
+        let mut pairs: Vec<(TrackId, ClipId, ClipId)> = Vec::new();
+        let (junction_time, left_link, right_link) = {
+            let trk = project
+                .timeline
+                .find_track(self.track_id)
+                .ok_or(EditError::TrackNotFound(self.track_id))?;
+            let li = trk
+                .clips
+                .iter()
+                .position(|c| c.id == self.left_clip_id)
+                .ok_or(EditError::ClipNotFound(self.left_clip_id))?;
+            let right = trk
+                .clips
+                .get(li + 1)
+                .filter(|c| c.id == self.right_clip_id)
+                .ok_or(EditError::InvalidEdit(
+                    "rolling edit requires two adjacent clips",
+                ))?;
+            let left = &trk.clips[li];
+            if left.timeline_end() != right.timeline_start {
+                return Err(EditError::InvalidEdit(
+                    "rolling edit requires touching clips",
+                ));
+            }
+            (left.timeline_end(), left.link, right.link)
+        };
+        pairs.push((self.track_id, self.left_clip_id, self.right_clip_id));
+
+        if !self.unlinked {
+            for trk in project.timeline.all_tracks() {
+                if trk.id == self.track_id {
+                    continue;
+                }
+                for w in trk.clips.windows(2) {
+                    let (l, r) = (&w[0], &w[1]);
+                    if l.timeline_end() == junction_time
+                        && r.timeline_start == junction_time
+                        && ((left_link.is_some() && l.link == left_link)
+                            || (right_link.is_some() && r.link == right_link))
+                    {
+                        if trk.locked {
+                            return Err(EditError::TrackLocked(trk.id));
+                        }
+                        pairs.push((trk.id, l.id, r.id));
+                    }
+                }
+            }
+        }
+
+        let backup = project.timeline.clone();
+        for (tid, lid, rid) in pairs {
+            if let Some(trk) = project.timeline.find_track_mut(tid) {
+                if let Some(li) = trk.clips.iter().position(|c| c.id == lid)
+                    && trk.clips.get(li + 1).is_some_and(|c| c.id == rid)
+                {
+                    trk.clips[li].duration += self.delta;
+                    let r_speed = trk.clips[li + 1].speed;
+                    trk.clips[li + 1].timeline_start += self.delta;
+                    trk.clips[li + 1].source_in += self.delta.scale(r_speed);
+                    trk.clips[li + 1].duration -= self.delta;
+                }
+                prune_invalid_transitions_on_track(trk, &project.media);
+            }
+        }
+
+        if let Err(e) = project.timeline.validate(&project.media) {
+            project.timeline = backup;
+            return Err(e.into());
+        }
+        self.prev_timeline = Some(backup);
+        Ok(())
+    }
+
+    fn revert(&mut self, project: &mut Project) {
+        if let Some(prev) = self.prev_timeline.take() {
+            project.timeline = prev;
+        }
+    }
+
+    fn label(&self) -> &str {
+        "Rolling Edit"
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SlipClip
+// ---------------------------------------------------------------------------
+
+/// Shifts a clip's `source_in` by `delta` (scaled by clip speed) without moving its
+/// `timeline_start` or changing `duration`.
+#[derive(Debug)]
+pub struct SlipClip {
+    pub clip_id: ClipId,
+    pub delta: Time,
+    pub unlinked: bool,
+    prev_timeline: Option<Timeline>,
+}
+
+impl SlipClip {
+    pub fn new(clip_id: ClipId, delta: Time, unlinked: bool) -> Self {
+        Self {
+            clip_id,
+            delta,
+            unlinked,
+            prev_timeline: None,
+        }
+    }
+}
+
+impl Command for SlipClip {
+    fn apply(&mut self, project: &mut Project) -> Result<(), EditError> {
+        if self.delta == Time::ZERO {
+            return Ok(());
+        }
+        let targets: BTreeSet<ClipId> =
+            expand_linked(&project.timeline, &[self.clip_id], self.unlinked)?
+                .into_iter()
+                .collect();
+        for trk in project.timeline.all_tracks() {
+            if trk.locked && trk.clips.iter().any(|c| targets.contains(&c.id)) {
+                return Err(EditError::TrackLocked(trk.id));
+            }
+        }
+        let backup = project.timeline.clone();
+        for trk in project.timeline.all_tracks_mut() {
+            let mut touched = false;
+            for c in &mut trk.clips {
+                if targets.contains(&c.id) {
+                    touched = true;
+                    c.source_in += self.delta.scale(c.speed);
+                }
+            }
+            if touched {
+                prune_invalid_transitions_on_track(trk, &project.media);
+            }
+        }
+        if let Err(e) = project.timeline.validate(&project.media) {
+            project.timeline = backup;
+            return Err(e.into());
+        }
+        self.prev_timeline = Some(backup);
+        Ok(())
+    }
+
+    fn revert(&mut self, project: &mut Project) {
+        if let Some(prev) = self.prev_timeline.take() {
+            project.timeline = prev;
+        }
+    }
+
+    fn label(&self) -> &str {
+        "Slip Clip"
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SlideClip
+// ---------------------------------------------------------------------------
+
+/// Slides a clip along its track by `delta` while compensating immediately touching left/right
+/// neighbor edges so overall timeline length stays constant.
+#[derive(Debug)]
+pub struct SlideClip {
+    pub clip_id: ClipId,
+    pub delta: Time,
+    pub unlinked: bool,
+    prev_timeline: Option<Timeline>,
+}
+
+impl SlideClip {
+    pub fn new(clip_id: ClipId, delta: Time, unlinked: bool) -> Self {
+        Self {
+            clip_id,
+            delta,
+            unlinked,
+            prev_timeline: None,
+        }
+    }
+}
+
+impl Command for SlideClip {
+    fn apply(&mut self, project: &mut Project) -> Result<(), EditError> {
+        if self.delta == Time::ZERO {
+            return Ok(());
+        }
+        let targets: BTreeSet<ClipId> =
+            expand_linked(&project.timeline, &[self.clip_id], self.unlinked)?
+                .into_iter()
+                .collect();
+        for trk in project.timeline.all_tracks() {
+            if trk.locked && trk.clips.iter().any(|c| targets.contains(&c.id)) {
+                return Err(EditError::TrackLocked(trk.id));
+            }
+        }
+        let backup = project.timeline.clone();
+        for trk in project.timeline.all_tracks_mut() {
+            let Some(idx) = trk.clips.iter().position(|c| targets.contains(&c.id)) else {
+                continue;
+            };
+            let old_start = trk.clips[idx].timeline_start;
+            let old_end = trk.clips[idx].timeline_end();
+
+            if idx > 0 && trk.clips[idx - 1].timeline_end() == old_start {
+                trk.clips[idx - 1].duration += self.delta;
+            }
+            trk.clips[idx].timeline_start += self.delta;
+            if idx + 1 < trk.clips.len() && trk.clips[idx + 1].timeline_start == old_end {
+                let r_speed = trk.clips[idx + 1].speed;
+                trk.clips[idx + 1].timeline_start += self.delta;
+                trk.clips[idx + 1].source_in += self.delta.scale(r_speed);
+                trk.clips[idx + 1].duration -= self.delta;
+            }
+            prune_invalid_transitions_on_track(trk, &project.media);
+        }
+
+        if let Err(e) = project.timeline.validate(&project.media) {
+            project.timeline = backup;
+            return Err(e.into());
+        }
+        self.prev_timeline = Some(backup);
+        Ok(())
+    }
+
+    fn revert(&mut self, project: &mut Project) {
+        if let Some(prev) = self.prev_timeline.take() {
+            project.timeline = prev;
+        }
+    }
+
+    fn label(&self) -> &str {
+        "Slide Clip"
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AddMarker / UpdateMarker / RemoveMarker
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+pub struct AddMarker {
+    pub marker: Marker,
+    applied: bool,
+}
+
+impl AddMarker {
+    pub fn new(marker: Marker) -> Self {
+        Self {
+            marker,
+            applied: false,
+        }
+    }
+}
+
+impl Command for AddMarker {
+    fn apply(&mut self, project: &mut Project) -> Result<(), EditError> {
+        if self.marker.time.0 < 0 {
+            return Err(EditError::InvalidEdit(
+                "marker timestamp cannot be negative",
+            ));
+        }
+        if let Some(cid) = self.marker.clip_id
+            && project.timeline.find_clip(cid).is_none()
+        {
+            return Err(EditError::ClipNotFound(cid));
+        }
+        project.timeline.markers.retain(|m| m.id != self.marker.id);
+        project.timeline.markers.push(self.marker.clone());
+        project.timeline.markers.sort_by_key(|m| m.time);
+        self.applied = true;
+        Ok(())
+    }
+
+    fn revert(&mut self, project: &mut Project) {
+        if self.applied {
+            project.timeline.markers.retain(|m| m.id != self.marker.id);
+        }
+    }
+
+    fn label(&self) -> &str {
+        "Add Marker"
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+#[derive(Debug)]
+pub struct UpdateMarker {
+    pub marker_id: MarkerId,
+    pub time: Option<Time>,
+    pub label: Option<String>,
+    pub color: Option<MarkerColor>,
+    prev_marker: Option<Marker>,
+}
+
+impl UpdateMarker {
+    pub fn new(
+        marker_id: MarkerId,
+        time: Option<Time>,
+        label: Option<String>,
+        color: Option<MarkerColor>,
+    ) -> Self {
+        Self {
+            marker_id,
+            time,
+            label,
+            color,
+            prev_marker: None,
+        }
+    }
+}
+
+impl Command for UpdateMarker {
+    fn apply(&mut self, project: &mut Project) -> Result<(), EditError> {
+        if let Some(t) = self.time
+            && t.0 < 0
+        {
+            return Err(EditError::InvalidEdit(
+                "marker timestamp cannot be negative",
+            ));
+        }
+        let m = project
+            .timeline
+            .find_marker_mut(self.marker_id)
+            .ok_or(EditError::MarkerNotFound(self.marker_id))?;
+        if self.prev_marker.is_none() {
+            self.prev_marker = Some(m.clone());
+        }
+        if let Some(t) = self.time {
+            m.time = t;
+        }
+        if let Some(lbl) = &self.label {
+            m.label = lbl.clone();
+        }
+        if let Some(col) = self.color {
+            m.color = col;
+        }
+        project.timeline.markers.sort_by_key(|m| m.time);
+        Ok(())
+    }
+
+    fn revert(&mut self, project: &mut Project) {
+        if let Some(prev) = &self.prev_marker
+            && let Some(m) = project.timeline.find_marker_mut(self.marker_id)
+        {
+            *m = prev.clone();
+            project.timeline.markers.sort_by_key(|m| m.time);
+        }
+    }
+
+    fn label(&self) -> &str {
+        "Update Marker"
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+#[derive(Debug)]
+pub struct RemoveMarker {
+    pub marker_id: MarkerId,
+    removed: Option<Marker>,
+}
+
+impl RemoveMarker {
+    pub fn new(marker_id: MarkerId) -> Self {
+        Self {
+            marker_id,
+            removed: None,
+        }
+    }
+}
+
+impl Command for RemoveMarker {
+    fn apply(&mut self, project: &mut Project) -> Result<(), EditError> {
+        let Some(idx) = project
+            .timeline
+            .markers
+            .iter()
+            .position(|m| m.id == self.marker_id)
+        else {
+            return Err(EditError::MarkerNotFound(self.marker_id));
+        };
+        let m = project.timeline.markers.remove(idx);
+        self.removed = Some(m);
+        Ok(())
+    }
+
+    fn revert(&mut self, project: &mut Project) {
+        if let Some(m) = self.removed.take() {
+            project.timeline.markers.push(m);
+            project.timeline.markers.sort_by_key(|x| x.time);
+        }
+    }
+
+    fn label(&self) -> &str {
+        "Remove Marker"
     }
 
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {

@@ -179,3 +179,176 @@ fn fit_thumb_dims(src_w: u32, src_h: u32) -> (u32, u32) {
     let dst_h = (sh * scale).round().clamp(1.0, THUMB_HEIGHT as f64) as u32;
     (dst_w, dst_h)
 }
+
+/// Number of evenly spaced preview frames packed horizontally in a Media Pool hover-scrub strip.
+pub const SCRUB_STRIP_FRAMES: u32 = 8;
+
+/// Horizontal sprite sheet of `frame_count` thumbnails (`frame_width * frame_count` x `frame_height`)
+/// cached on disk by `media_cache_key` for zero-latency Media Pool hover scrubbing.
+#[derive(Clone, Debug)]
+pub struct ScrubStrip {
+    pub frame_width: u32,
+    pub frame_height: u32,
+    pub frame_count: u32,
+    pub rgba8: Vec<u8>,
+}
+
+impl ScrubStrip {
+    pub fn total_width(&self) -> u32 {
+        self.frame_width * self.frame_count
+    }
+}
+
+pub fn load_or_generate_scrub_strip(asset: &MediaAsset) -> Result<ScrubStrip, MediaError> {
+    let Some(v) = &asset.video else {
+        return Err(MediaError::NoVideoStream);
+    };
+    if asset.is_image || asset.duration.0 <= 0 {
+        return Err(MediaError::NoVideoStream);
+    }
+
+    if let Some(cache_path) = cache_file_for(&asset.path, "scrub_strip_v1.png")
+        && cache_path.exists()
+        && let Ok(img) = image::open(&cache_path)
+    {
+        let rgba = img.to_rgba8();
+        let (tw, th) = rgba.dimensions();
+        if tw >= SCRUB_STRIP_FRAMES && tw.is_multiple_of(SCRUB_STRIP_FRAMES) && th > 0 {
+            return Ok(ScrubStrip {
+                frame_width: tw / SCRUB_STRIP_FRAMES,
+                frame_height: th,
+                frame_count: SCRUB_STRIP_FRAMES,
+                rgba8: rgba.into_raw(),
+            });
+        }
+    }
+
+    let strip = decode_video_scrub_strip(
+        &asset.path,
+        v.stream_index.0,
+        asset.duration.to_micros().max(1),
+    )?;
+    if let Some(cache_path) = cache_file_for(&asset.path, "scrub_strip_v1.png") {
+        let thumb_view = Thumbnail {
+            width: strip.total_width(),
+            height: strip.frame_height,
+            rgba8: strip.rgba8.clone(),
+        };
+        save_png(&cache_path, &thumb_view);
+    }
+    Ok(strip)
+}
+
+fn decode_video_scrub_strip(
+    path: &Path,
+    stream_index: usize,
+    duration_us: i64,
+) -> Result<ScrubStrip, MediaError> {
+    crate::init();
+    let mut ictx = format::input(path)?;
+    let stream = ictx
+        .stream(stream_index)
+        .ok_or(MediaError::InvalidStream(stream_index))?;
+    let mut ctx = codec::context::Context::from_parameters(stream.parameters())?;
+    ctx.set_threading(codec::threading::Config {
+        kind: codec::threading::Type::Frame,
+        count: 1,
+    });
+    let mut decoder = ctx.decoder().video()?;
+    discard_other_streams(&mut ictx, stream_index);
+
+    let (dst_w, dst_h) = fit_thumb_dims(decoder.width().max(1), decoder.height().max(1));
+    let total_w = dst_w * SCRUB_STRIP_FRAMES;
+    let mut strip_rgba = vec![0u8; (total_w * dst_h * 4) as usize];
+    let mut scaler: Option<(format::Pixel, u32, u32, software::scaling::Context)> = None;
+    let mut ff_frame = frame::Video::empty();
+    let mut rgba_frame = frame::Video::empty();
+    let mut pkt = Packet::empty();
+    let mut got_any = false;
+
+    for idx in 0..SCRUB_STRIP_FRAMES {
+        let frac = (idx as f64 + 0.5) / SCRUB_STRIP_FRAMES as f64;
+        let sample_us = ((duration_us as f64) * frac).round().max(0.0) as i64;
+        let _ = ictx.seek(sample_us, ..sample_us);
+        decoder.flush();
+
+        let mut decoded = false;
+        while crate::read_packet(&mut ictx, &mut pkt).is_ok() {
+            if pkt.stream() != stream_index {
+                continue;
+            }
+            if decoder.send_packet(&pkt).is_err() {
+                continue;
+            }
+            if decoder.receive_frame(&mut ff_frame).is_ok() {
+                decoded = true;
+                break;
+            }
+        }
+        if !decoded {
+            let _ = ictx.seek(0, ..0);
+            decoder.flush();
+            while crate::read_packet(&mut ictx, &mut pkt).is_ok() {
+                if pkt.stream() != stream_index {
+                    continue;
+                }
+                if decoder.send_packet(&pkt).is_err() {
+                    continue;
+                }
+                if decoder.receive_frame(&mut ff_frame).is_ok() {
+                    decoded = true;
+                    break;
+                }
+            }
+        }
+        if !decoded {
+            continue;
+        }
+        got_any = true;
+        let fw = ff_frame.width().max(1);
+        let fh = ff_frame.height().max(1);
+        let ffmt = ff_frame.format();
+        let rebuild = match &scaler {
+            Some((pf, sw, sh, _)) => *pf != ffmt || *sw != fw || *sh != fh,
+            None => true,
+        };
+        if rebuild {
+            let s = software::scaling::Context::get(
+                ffmt,
+                fw,
+                fh,
+                format::Pixel::RGBA,
+                dst_w,
+                dst_h,
+                software::scaling::Flags::FAST_BILINEAR,
+            )?;
+            scaler = Some((ffmt, fw, fh, s));
+        }
+        let (_, _, _, s) = scaler.as_mut().unwrap();
+        s.run(&ff_frame, &mut rgba_frame)?;
+
+        let src_stride = rgba_frame.stride(0);
+        let src_data = rgba_frame.data(0);
+        let row_bytes = (dst_w * 4) as usize;
+        let dst_stride = (total_w * 4) as usize;
+        let x_off = (idx * dst_w * 4) as usize;
+        for r in 0..dst_h as usize {
+            let s0 = r * src_stride;
+            let s1 = (s0 + row_bytes).min(src_data.len());
+            let d0 = r * dst_stride + x_off;
+            if s0 < src_data.len() && d0 + (s1 - s0) <= strip_rgba.len() {
+                strip_rgba[d0..d0 + (s1 - s0)].copy_from_slice(&src_data[s0..s1]);
+            }
+        }
+    }
+
+    if !got_any {
+        return Err(MediaError::FrameNotFound);
+    }
+    Ok(ScrubStrip {
+        frame_width: dst_w,
+        frame_height: dst_h,
+        frame_count: SCRUB_STRIP_FRAMES,
+        rgba8: strip_rgba,
+    })
+}

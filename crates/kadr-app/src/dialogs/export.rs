@@ -65,6 +65,7 @@ pub fn show(
     ctx: &egui::Context,
     project: &Project,
     state: &mut Option<ExportDialogState>,
+    lang: crate::i18n::Language,
 ) -> ExportDialogEvent {
     let Some(dlg) = state.as_mut() else {
         return ExportDialogEvent::None;
@@ -135,18 +136,23 @@ pub fn show(
     }
 
     let mut close_requested = false;
-    egui::Window::new("Export Video (MP4)")
+    egui::Window::new(lang.t("Export Video (MP4)", "Экспорт видео (MP4)"))
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .show(ctx, |ui| {
             ui.set_min_width(430.0);
+            ui.weak(lang.t(
+                "Final export always renders from original full-resolution source files.",
+                "Финальный экспорт всегда использует оригинальные исходные файлы.",
+            ));
+            ui.add_space(4.0);
             ui.add_enabled_ui(!is_running, |ui| {
                 egui::Grid::new("export_grid")
                     .num_columns(2)
                     .spacing([12.0, 8.0])
                     .show(ui, |ui| {
-                        ui.label("Preset:");
+                        ui.label(lang.t("Preset:", "Пресет:"));
                         egui::ComboBox::from_id_salt("export_preset")
                             .selected_text(dlg.settings.preset.label())
                             .show_ui(ui, |ui| {
@@ -167,7 +173,7 @@ pub fn show(
                             });
                         ui.end_row();
 
-                        ui.label("Resolution:");
+                        ui.label(lang.t("Resolution:", "Разрешение:"));
                         ui.horizontal(|ui| {
                             let mut w = dlg.settings.width as i32;
                             let mut h = dlg.settings.height as i32;
@@ -189,7 +195,7 @@ pub fn show(
                         });
                         ui.end_row();
 
-                        ui.label("Encoder:");
+                        ui.label(lang.t("Encoder:", "Кодировщик:"));
                         egui::ComboBox::from_id_salt("export_encoder")
                             .selected_text(&dlg.selected_encoder)
                             .show_ui(ui, |ui| {
@@ -203,28 +209,31 @@ pub fn show(
                             });
                         ui.end_row();
 
-                        ui.label("Quality (CRF):");
+                        ui.label(lang.t("Quality (CRF):", "Качество (CRF):"));
                         let mut crf = dlg.settings.crf as i32;
                         if ui.add(egui::Slider::new(&mut crf, 12..=32)).changed() {
                             dlg.settings.crf = crf as u8;
                         }
                         ui.end_row();
 
-                        ui.label("GPU Target:");
+                        ui.label(lang.t("GPU Target:", "GPU режим:"));
                         ui.checkbox(
                             &mut dlg.settings.compact_vram,
-                            "8-bit sRGB compositing (lower VRAM for iGPU)",
+                            lang.t(
+                                "8-bit sRGB compositing (lower VRAM for iGPU)",
+                                "8-бит sRGB композитинг (меньше VRAM для iGPU)",
+                            ),
                         );
                         ui.end_row();
 
-                        ui.label("Output File:");
+                        ui.label(lang.t("Output File:", "Выходной файл:"));
                         ui.horizontal(|ui| {
                             let mut path_str =
                                 dlg.settings.output_path.to_string_lossy().into_owned();
                             if ui.text_edit_singleline(&mut path_str).changed() {
                                 dlg.settings.output_path = PathBuf::from(path_str);
                             }
-                            if ui.button("Browse...").clicked()
+                            if ui.button(lang.t("Browse...", "Обзор...")).clicked()
                                 && let Some(p) = rfd::FileDialog::new()
                                     .add_filter("MP4 Video", &["mp4"])
                                     .set_file_name("export.mp4")
@@ -242,11 +251,13 @@ pub fn show(
                 let fallback = enc != &dlg.selected_encoder || enc == "libopenh264";
                 let msg = if enc != &dlg.selected_encoder {
                     format!(
-                        "Active encoder: {enc} (fallback from {})",
+                        "{}: {enc} ({} {})",
+                        lang.t("Active encoder", "Активный кодировщик"),
+                        lang.t("fallback from", "фолбэк с"),
                         dlg.selected_encoder
                     )
                 } else {
-                    format!("Active encoder: {enc}")
+                    format!("{}: {enc}", lang.t("Active encoder", "Активный кодировщик"))
                 };
                 if fallback {
                     ui.colored_label(egui::Color32::from_rgb(250, 204, 21), msg);
@@ -266,13 +277,19 @@ pub fn show(
                     egui::ProgressBar::new(prog.fraction)
                         .show_percentage()
                         .text(if let Some(err) = &prog.error {
-                            format!("Error: {err}")
+                            format!("{}: {err}", lang.t("Error", "Ошибка"))
                         } else if prog.done {
-                            format!("Export Complete{enc_suffix}!")
+                            format!(
+                                "{}{enc_suffix}!",
+                                lang.t("Export Complete", "Экспорт завершён")
+                            )
                         } else {
                             format!(
-                                "Frame {}/{} (ETA {:.1}s)",
-                                prog.current_frame, prog.total_frames, prog.eta_secs
+                                "{} {}/{} (ETA {:.1}s)",
+                                lang.t("Frame", "Кадр"),
+                                prog.current_frame,
+                                prog.total_frames,
+                                prog.eta_secs
                             )
                         }),
                 );
@@ -281,13 +298,18 @@ pub fn show(
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 if is_running {
-                    if ui.button("Cancel Export").clicked()
+                    if ui
+                        .button(lang.t("Cancel Export", "Отменить экспорт"))
+                        .clicked()
                         && let Some(h) = &dlg.active_export
                     {
                         h.request_cancel();
                     }
                 } else {
-                    if ui.button("Start Export").clicked() {
+                    if ui
+                        .button(lang.t("Start Export", "Начать экспорт"))
+                        .clicked()
+                    {
                         let mut cfg = dlg.settings.clone();
                         let mut pref = vec![dlg.selected_encoder.clone()];
                         for e in &dlg.settings.encoder_preference {
@@ -309,7 +331,7 @@ pub fn show(
                         dlg.was_running = true;
                         event = ExportDialogEvent::Started;
                     }
-                    if ui.button("Close").clicked() {
+                    if ui.button(lang.t("Close", "Закрыть")).clicked() {
                         close_requested = true;
                     }
                 }

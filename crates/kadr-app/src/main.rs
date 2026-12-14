@@ -5,9 +5,11 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 mod app;
 mod dialogs;
+mod i18n;
 mod media_workers;
 mod panels;
 mod shortcuts;
+mod workspace;
 
 use app::{CliOptions, KadrApp};
 use std::path::PathBuf;

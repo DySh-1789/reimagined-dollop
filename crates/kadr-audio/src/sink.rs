@@ -1,3 +1,4 @@
+use crate::meter::AudioMeterState;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::sync::Arc;
@@ -22,6 +23,8 @@ pub trait AudioSink: Send {
     fn set_playing(&mut self, playing: bool);
     fn reset_clock(&mut self, sample_pos: u64);
     fn take_producer(&mut self) -> Option<Producer<f32>>;
+    /// Lock-free real-time stereo VU / Peak audio meter updated directly by the sink.
+    fn meter(&self) -> Arc<AudioMeterState>;
     /// Optional `(seek_gen, ack_gen)` pair: while `seek_gen != ack_gen`, the audio feeder
     /// must wait for the RT callback to finish draining stale samples before writing new audio.
     fn flush_gate(&self) -> Option<(Arc<AtomicU64>, Arc<AtomicU64>)> {
@@ -39,6 +42,7 @@ pub struct CpalSink {
     seek_gen: Arc<AtomicU64>,
     ack_gen: Arc<AtomicU64>,
     pending_clock_pos: Arc<AtomicU64>,
+    meter: Arc<AudioMeterState>,
     producer: Option<Producer<f32>>,
 }
 
@@ -61,6 +65,7 @@ impl CpalSink {
         let seek_gen = Arc::new(AtomicU64::new(0));
         let ack_gen = Arc::new(AtomicU64::new(0));
         let pending_clock_pos = Arc::new(AtomicU64::new(0));
+        let meter = Arc::new(AudioMeterState::new());
 
         let stream = match sample_format {
             cpal::SampleFormat::F32 => build_stream_for_format::<f32>(
@@ -73,6 +78,7 @@ impl CpalSink {
                 Arc::clone(&seek_gen),
                 Arc::clone(&ack_gen),
                 Arc::clone(&pending_clock_pos),
+                Arc::clone(&meter),
             )?,
             cpal::SampleFormat::I16 => build_stream_for_format::<i16>(
                 &device,
@@ -84,6 +90,7 @@ impl CpalSink {
                 Arc::clone(&seek_gen),
                 Arc::clone(&ack_gen),
                 Arc::clone(&pending_clock_pos),
+                Arc::clone(&meter),
             )?,
             cpal::SampleFormat::U16 => build_stream_for_format::<u16>(
                 &device,
@@ -95,6 +102,7 @@ impl CpalSink {
                 Arc::clone(&seek_gen),
                 Arc::clone(&ack_gen),
                 Arc::clone(&pending_clock_pos),
+                Arc::clone(&meter),
             )?,
             cpal::SampleFormat::I32 => build_stream_for_format::<i32>(
                 &device,
@@ -106,6 +114,7 @@ impl CpalSink {
                 Arc::clone(&seek_gen),
                 Arc::clone(&ack_gen),
                 Arc::clone(&pending_clock_pos),
+                Arc::clone(&meter),
             )?,
             cpal::SampleFormat::F64 => build_stream_for_format::<f64>(
                 &device,
@@ -117,6 +126,7 @@ impl CpalSink {
                 Arc::clone(&seek_gen),
                 Arc::clone(&ack_gen),
                 Arc::clone(&pending_clock_pos),
+                Arc::clone(&meter),
             )?,
             _ => build_stream_for_format::<f32>(
                 &device,
@@ -128,6 +138,7 @@ impl CpalSink {
                 Arc::clone(&seek_gen),
                 Arc::clone(&ack_gen),
                 Arc::clone(&pending_clock_pos),
+                Arc::clone(&meter),
             )?,
         };
         stream.play()?;
@@ -140,6 +151,7 @@ impl CpalSink {
             seek_gen,
             ack_gen,
             pending_clock_pos,
+            meter,
             producer: Some(producer),
         })
     }
@@ -167,6 +179,7 @@ fn build_stream_for_format<T>(
     seek_gen_cb: Arc<AtomicU64>,
     ack_gen_cb: Arc<AtomicU64>,
     pending_clock_cb: Arc<AtomicU64>,
+    meter_cb: Arc<AudioMeterState>,
 ) -> Result<cpal::Stream, AudioError>
 where
     T: cpal::SizedSample + cpal::FromSample<f32>,
@@ -189,10 +202,15 @@ where
             }
             if !playing_cb.load(Ordering::Acquire) {
                 data.fill(T::EQUILIBRIUM);
+                meter_cb.decay_silence();
                 return;
             }
             let out_frames = data.len() / channels;
             let avail_frames = (consumer.slots() / 2).min(out_frames);
+            let mut pk_l = 0.0_f32;
+            let mut pk_r = 0.0_f32;
+            let mut sum_sq_l = 0.0_f32;
+            let mut sum_sq_r = 0.0_f32;
             if avail_frames > 0
                 && let Ok(chunk) = consumer.read_chunk(avail_frames * 2)
             {
@@ -212,6 +230,16 @@ where
                         } else {
                             0.0
                         };
+                        let al = l.abs();
+                        let ar = r.abs();
+                        if al > pk_l {
+                            pk_l = al;
+                        }
+                        if ar > pk_r {
+                            pk_r = ar;
+                        }
+                        sum_sq_l += al * al;
+                        sum_sq_r += ar * ar;
                         let base = f * channels;
                         if channels == 1 {
                             data[base] = T::from_sample((l + r) * 0.5);
@@ -227,6 +255,17 @@ where
                 chunk.commit_all();
             }
             data[avail_frames * channels..].fill(T::EQUILIBRIUM);
+            if avail_frames > 0 {
+                let inv_n = 1.0 / avail_frames as f32;
+                meter_cb.record_block(
+                    pk_l,
+                    pk_r,
+                    (sum_sq_l * inv_n).sqrt(),
+                    (sum_sq_r * inv_n).sqrt(),
+                );
+            } else {
+                meter_cb.decay_silence();
+            }
             if avail_frames > 0 && seek_gen_cb.load(Ordering::Acquire) == local_ack {
                 played_cb.fetch_add(avail_frames as u64, Ordering::Release);
             }
@@ -269,6 +308,10 @@ impl AudioSink for CpalSink {
         self.producer.take()
     }
 
+    fn meter(&self) -> Arc<AudioMeterState> {
+        Arc::clone(&self.meter)
+    }
+
     fn flush_gate(&self) -> Option<(Arc<AtomicU64>, Arc<AtomicU64>)> {
         Some((Arc::clone(&self.seek_gen), Arc::clone(&self.ack_gen)))
     }
@@ -280,6 +323,7 @@ pub struct NullSink {
     base_samples: u64,
     playing: bool,
     started_at: Option<Instant>,
+    meter: Arc<AudioMeterState>,
     producer: Option<Producer<f32>>,
     consumer: Consumer<f32>,
 }
@@ -292,6 +336,7 @@ impl NullSink {
             base_samples: 0,
             playing: false,
             started_at: None,
+            meter: Arc::new(AudioMeterState::new()),
             producer: Some(producer),
             consumer,
         }
@@ -307,12 +352,44 @@ impl NullSink {
         }
     }
 
-    fn drain_consumer(&mut self) {
-        let avail = self.consumer.slots();
+    fn drain_consumer(&mut self, update_meter: bool) {
+        let avail = self.consumer.slots() & !1;
         if avail > 0
             && let Ok(chunk) = self.consumer.read_chunk(avail)
         {
+            if update_meter && self.playing {
+                let (s1, s2) = chunk.as_slices();
+                let frames = (s1.len() + s2.len()) / 2;
+                let mut cursor = 0usize;
+                let mut pk_l = 0.0_f32;
+                let mut pk_r = 0.0_f32;
+                let mut sum_sq_l = 0.0_f32;
+                let mut sum_sq_r = 0.0_f32;
+                for _ in 0..frames {
+                    let l = next_ring_sample(s1, s2, &mut cursor).abs();
+                    let r = next_ring_sample(s1, s2, &mut cursor).abs();
+                    if l.is_finite() {
+                        pk_l = pk_l.max(l);
+                        sum_sq_l += l * l;
+                    }
+                    if r.is_finite() {
+                        pk_r = pk_r.max(r);
+                        sum_sq_r += r * r;
+                    }
+                }
+                if frames > 0 {
+                    let inv_n = 1.0 / frames as f32;
+                    self.meter.record_block(
+                        pk_l,
+                        pk_r,
+                        (sum_sq_l * inv_n).sqrt(),
+                        (sum_sq_r * inv_n).sqrt(),
+                    );
+                }
+            }
             chunk.commit_all();
+        } else if update_meter {
+            self.meter.decay_silence();
         }
     }
 }
@@ -337,6 +414,7 @@ impl AudioSink for NullSink {
             self.base_samples = self.current_samples();
             self.started_at = None;
             self.playing = false;
+            self.meter.decay_silence();
         }
     }
 
@@ -345,14 +423,18 @@ impl AudioSink for NullSink {
         if self.playing {
             self.started_at = Some(Instant::now());
         }
-        self.drain_consumer();
+        self.drain_consumer(false);
     }
 
     fn take_producer(&mut self) -> Option<Producer<f32>> {
         self.producer.take()
     }
 
+    fn meter(&self) -> Arc<AudioMeterState> {
+        Arc::clone(&self.meter)
+    }
+
     fn advance(&mut self) {
-        self.drain_consumer();
+        self.drain_consumer(true);
     }
 }
