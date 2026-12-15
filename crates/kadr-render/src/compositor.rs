@@ -519,7 +519,8 @@ impl Compositor {
         if canvas_resized {
             self.present_bg =
                 create_present_bg(device, &self.present_bgl, &self.canvas.view, &self.sampler);
-            // Drop any idle scratch transition target on resize; reallocate lazily only if needed.
+            // Drop stale preview and idle scratch transition target on resize; reallocate lazily only if needed.
+            self.preview = None;
             self.tr_a = None;
             self.tr_a_bg = None;
         }

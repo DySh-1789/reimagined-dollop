@@ -193,18 +193,17 @@ where
     let mut tmp_os = dest.as_os_str().to_os_string();
     tmp_os.push(format!(".{}.tmp", Uuid::new_v4()));
     let tmp = PathBuf::from(tmp_os);
-    {
-        let f = std::fs::File::create(&tmp)?;
+    let write_res = std::fs::File::create(&tmp).and_then(|f| {
         let mut bw = std::io::BufWriter::with_capacity(64 * 1024, f);
-        if let Err(e) = write_fn(&mut bw) {
-            drop(bw);
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e);
-        }
+        write_fn(&mut bw)?;
         bw.flush()?;
         bw.into_inner()
             .map_err(std::io::IntoInnerError::into_error)?
-            .sync_all()?;
+            .sync_all()
+    });
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
 
     let mut last_err = None;

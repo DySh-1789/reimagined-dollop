@@ -157,17 +157,28 @@ impl FrameUploader {
             !list.is_empty()
         });
 
-        // Evict stale cached frames (> STALE_BUCKET_FRAMES old).
-        let cached_before = self.cached_frames.len();
-        self.cached_frames.retain(|_, entry| {
-            let keep = cur.saturating_sub(entry.last_used_frame) <= STALE_BUCKET_FRAMES;
-            if !keep {
-                self.pooled_bytes = self.pooled_bytes.saturating_sub(entry.bytes);
-            }
-            keep
-        });
-        if self.cached_frames.len() != cached_before {
+        // Evict stale cached frames (> STALE_BUCKET_FRAMES old) and return their planes to
+        // `free_pool` when within budget so steady playback reuses textures instead of
+        // recreating them every frame.
+        let stale_ids: Vec<u64> = self
+            .cached_frames
+            .iter()
+            .filter(|(_, entry)| cur.saturating_sub(entry.last_used_frame) > STALE_BUCKET_FRAMES)
+            .map(|(id, _)| *id)
+            .collect();
+        if !stale_ids.is_empty() {
             self.eviction_gen = self.eviction_gen.wrapping_add(1);
+            for fid in stale_ids {
+                if let Some(entry) = self.cached_frames.remove(&fid) {
+                    if self.pooled_bytes <= effective_budget {
+                        for (k, pt) in entry.planes {
+                            self.free_pool.entry(k).or_default().push(pt);
+                        }
+                    } else {
+                        self.pooled_bytes = self.pooled_bytes.saturating_sub(entry.bytes);
+                    }
+                }
+            }
         }
 
         // Incremental LRU eviction when over effective budget, protecting prev_frame working set.
@@ -484,6 +495,10 @@ impl FrameUploader {
         stride: u32,
         bpp: u32,
     ) -> Option<(PlaneKey, PooledTex)> {
+        let max_dim = device.limits().max_texture_dimension_2d;
+        if width == 0 || height == 0 || width > max_dim || height > max_dim {
+            return None;
+        }
         let min_row = width.checked_mul(bpp)?;
         let bpr = stride.max(min_row);
         let needed_bytes = (bpr as usize)

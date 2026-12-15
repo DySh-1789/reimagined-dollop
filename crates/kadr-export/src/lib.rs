@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 
 const PROGRESS_THROTTLE_MS: u64 = 66;
+const MAX_EXPORT_HW_DECODERS: usize = 4;
 
 static EXPORT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -538,15 +539,25 @@ impl ExportLifetimes {
 
 /// Lazily opened clip-keyed decoders & images (supports same-file transitions without ping-pong
 /// and keeps peak RAM constant regardless of timeline length or media pool size).
-#[derive(Default)]
 struct ExportMediaPool {
+    max_texture_dim: u32,
     images: HashMap<MediaId, Arc<VideoFrame>>,
     pts_indexes: HashMap<(MediaId, usize), Arc<PtsIndex>>,
-    decoders: HashMap<ClipId, VideoDecoder>,
+    decoders: HashMap<ClipId, (VideoDecoder, bool)>,
     audio_decoders: HashMap<ClipId, StreamingAudioDecoder>,
 }
 
 impl ExportMediaPool {
+    fn new(max_texture_dim: u32) -> Self {
+        Self {
+            max_texture_dim,
+            images: HashMap::new(),
+            pts_indexes: HashMap::new(),
+            decoders: HashMap::new(),
+            audio_decoders: HashMap::new(),
+        }
+    }
+
     fn fetch_video_frame(
         &mut self,
         project: &Project,
@@ -572,15 +583,18 @@ impl ExportMediaPool {
                         .get(&clip.source)
                         .copied()
                         .unwrap_or(1.0);
-                    let cap_w = ((settings.width as f32) * scale).ceil().max(64.0) as u32;
-                    let cap_h = ((settings.height as f32) * scale).ceil().max(64.0) as u32;
+                    let cap_w = (((settings.width as f32) * scale).ceil().max(64.0) as u32)
+                        .min(self.max_texture_dim);
+                    let cap_h = (((settings.height as f32) * scale).ceil().max(64.0) as u32)
+                        .min(self.max_texture_dim);
                     Arc::clone(v.insert(load_image_frame_capped(&asset.path, cap_w, cap_h)?))
                 }
             };
             return Ok(Some((vf, base_rot)));
         }
+        let active_hw_count = self.decoders.values().filter(|(_, hw)| *hw).count();
         let dec = match self.decoders.entry(clip.id) {
-            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Occupied(e) => &mut e.into_mut().0,
             std::collections::hash_map::Entry::Vacant(v) => {
                 let key = (clip.source, clip.stream.0);
                 let idx = match self.pts_indexes.entry(key) {
@@ -596,7 +610,9 @@ impl ExportMediaPool {
                     }
                 };
                 // Export only steps forward sequentially: cap GOP buffer to 2 frames and honor
-                // `settings.hw_decode` (platform HW backend with automatic CPU fallback).
+                // `settings.hw_decode` (platform HW backend with automatic CPU fallback), capped
+                // at `MAX_EXPORT_HW_DECODERS` concurrent HW sessions to avoid exhausting NVDEC/VRAM.
+                let use_hw = settings.hw_decode && active_hw_count < MAX_EXPORT_HW_DECODERS;
                 let opened = VideoDecoder::open_with_options(
                     &asset.path,
                     clip.stream.0,
@@ -604,9 +620,9 @@ impl ExportMediaPool {
                     2,
                     32 * 1024 * 1024,
                     1,
-                    settings.hw_decode,
+                    use_hw,
                 )?;
-                v.insert(opened)
+                &mut v.insert((opened, use_hw)).0
             }
         };
         match dec.decode_at(src_t) {
@@ -1014,6 +1030,13 @@ fn export_project_sync_inner(
     let total_frames = dur.to_frame_ceil(settings.fps).max(1) as u64;
 
     let gpu = GpuContext::new_headless()?;
+    let max_dim = gpu.device.limits().max_texture_dimension_2d;
+    if settings.width > max_dim || settings.height > max_dim {
+        return Err(ExportError::InvalidSettings(format!(
+            "export dimensions {}x{} exceed GPU max texture dimension {}",
+            settings.width, settings.height, max_dim
+        )));
+    }
     let precision = if settings.compact_vram {
         CompositorPrecision::Compact8Unorm
     } else {
@@ -1073,7 +1096,7 @@ fn export_project_sync_inner(
         fps: settings.fps,
         sample_rate: settings.sample_rate,
     };
-    let mut media_pool = ExportMediaPool::default();
+    let mut media_pool = ExportMediaPool::new(max_dim);
     let mut emitter = FrameEmitter::new(
         project,
         settings,

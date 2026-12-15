@@ -1,0 +1,905 @@
+use super::{
+    Command, EditError, TimelineDelta, ensure_unlocked, expand_linked,
+    prune_invalid_transitions_on_track,
+};
+use crate::clip::{Clip, ClipAudio, ClipId, LinkId, Transform};
+use crate::media::MediaAsset;
+use crate::project::Project;
+use crate::time::Time;
+use crate::timeline::TrackId;
+use crate::transition::Transition;
+use std::collections::{BTreeSet, HashMap};
+
+// ---------------------------------------------------------------------------
+// ImportMedia
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+pub struct ImportMedia {
+    pub asset: MediaAsset,
+    prev_asset: Option<MediaAsset>,
+    applied: bool,
+}
+
+impl ImportMedia {
+    pub fn new(asset: MediaAsset) -> Self {
+        Self {
+            asset,
+            prev_asset: None,
+            applied: false,
+        }
+    }
+}
+
+impl Command for ImportMedia {
+    fn apply(&mut self, project: &mut Project) -> Result<(), EditError> {
+        let prev = project.media.get(self.asset.id).cloned();
+        project.media.insert(self.asset.clone());
+        if let Err(msg) = project.validate() {
+            if let Some(old) = prev {
+                project.media.insert(old);
+            } else {
+                project.media.remove(self.asset.id);
+            }
+            return Err(EditError::ProjectValidation(msg));
+        }
+        self.prev_asset = prev;
+        self.applied = true;
+        Ok(())
+    }
+
+    fn revert(&mut self, project: &mut Project) {
+        if !self.applied {
+            return;
+        }
+        if let Some(prev) = self.prev_asset.clone() {
+            project.media.insert(prev);
+        } else {
+            project.media.remove(self.asset.id);
+        }
+    }
+
+    fn label(&self) -> &str {
+        "Import Media"
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AddClips
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+pub struct AddClips {
+    pub placements: Vec<(TrackId, Clip)>,
+    prev_delta: Option<TimelineDelta>,
+}
+
+impl AddClips {
+    pub fn new(placements: Vec<(TrackId, Clip)>) -> Self {
+        Self {
+            placements,
+            prev_delta: None,
+        }
+    }
+}
+
+impl Command for AddClips {
+    fn apply(&mut self, project: &mut Project) -> Result<(), EditError> {
+        for (track_id, _) in &self.placements {
+            ensure_unlocked(&project.timeline, *track_id)?;
+        }
+        let backup = project.timeline.clone();
+        for (track_id, clip) in &self.placements {
+            let trk = project
+                .timeline
+                .find_track_mut(*track_id)
+                .ok_or(EditError::TrackNotFound(*track_id))?;
+            trk.clips.push(clip.clone());
+            trk.sort_clips();
+        }
+        if let Err(e) = project.timeline.validate(&project.media) {
+            project.timeline = backup;
+            return Err(e.into());
+        }
+        if let Err(msg) = project.validate() {
+            project.timeline = backup;
+            return Err(EditError::ProjectValidation(msg));
+        }
+        self.prev_delta = Some(TimelineDelta::from_diff(backup, &project.timeline));
+        Ok(())
+    }
+
+    fn revert(&mut self, project: &mut Project) {
+        if let Some(delta) = self.prev_delta.take() {
+            delta.restore(&mut project.timeline);
+        }
+    }
+
+    fn label(&self) -> &str {
+        "Add Clips"
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RemoveClips
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+pub struct RemoveClips {
+    pub clip_ids: Vec<ClipId>,
+    pub unlinked: bool,
+    prev_delta: Option<TimelineDelta>,
+}
+
+impl RemoveClips {
+    pub fn new(clip_ids: Vec<ClipId>, unlinked: bool) -> Self {
+        Self {
+            clip_ids,
+            unlinked,
+            prev_delta: None,
+        }
+    }
+}
+
+impl Command for RemoveClips {
+    fn apply(&mut self, project: &mut Project) -> Result<(), EditError> {
+        let targets: BTreeSet<ClipId> =
+            expand_linked(&project.timeline, &self.clip_ids, self.unlinked)?
+                .into_iter()
+                .collect();
+        for trk in project.timeline.all_tracks() {
+            if trk.locked && trk.clips.iter().any(|c| targets.contains(&c.id)) {
+                return Err(EditError::TrackLocked(trk.id));
+            }
+        }
+        let backup = project.timeline.clone();
+
+        for trk in project.timeline.all_tracks_mut() {
+            if trk.clips.iter().any(|c| targets.contains(&c.id)) {
+                trk.clips.retain(|c| !targets.contains(&c.id));
+                trk.remove_broken_transitions();
+            }
+        }
+        project.timeline.prune_orphan_clip_markers();
+        if let Err(e) = project.timeline.validate(&project.media) {
+            project.timeline = backup;
+            return Err(e.into());
+        }
+        self.prev_delta = Some(TimelineDelta::from_diff(backup, &project.timeline));
+        Ok(())
+    }
+
+    fn revert(&mut self, project: &mut Project) {
+        if let Some(delta) = self.prev_delta.take() {
+            delta.restore(&mut project.timeline);
+        }
+    }
+
+    fn label(&self) -> &str {
+        "Remove Clips"
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MoveClips
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct ClipMove {
+    pub clip_id: ClipId,
+    pub new_track: TrackId,
+    pub new_start: Time,
+}
+
+#[derive(Debug)]
+pub struct MoveClips {
+    pub moves: Vec<ClipMove>,
+    pub unlinked: bool,
+    prev_delta: Option<TimelineDelta>,
+}
+
+impl MoveClips {
+    pub fn new(moves: Vec<ClipMove>, unlinked: bool) -> Self {
+        Self {
+            moves,
+            unlinked,
+            prev_delta: None,
+        }
+    }
+}
+
+impl Command for MoveClips {
+    fn apply(&mut self, project: &mut Project) -> Result<(), EditError> {
+        if self.moves.is_empty() {
+            return Ok(());
+        }
+        let backup = project.timeline.clone();
+
+        // Build complete map of ClipId -> (target_track, new_start)
+        let mut plan: HashMap<ClipId, (TrackId, Time)> = HashMap::new();
+        let mut delta_by_link: HashMap<LinkId, Time> = HashMap::new();
+        let mut primary_delta = Time::ZERO;
+        if let Some(first) = self.moves.first() {
+            let (_, c) = project
+                .timeline
+                .find_clip(first.clip_id)
+                .ok_or(EditError::ClipNotFound(first.clip_id))?;
+            primary_delta = first.new_start - c.timeline_start;
+        }
+
+        for mv in &self.moves {
+            let (src_trk, src_clip) = project
+                .timeline
+                .find_clip(mv.clip_id)
+                .ok_or(EditError::ClipNotFound(mv.clip_id))?;
+            let dst_trk = project
+                .timeline
+                .find_track(mv.new_track)
+                .ok_or(EditError::TrackNotFound(mv.new_track))?;
+            if src_trk.kind != dst_trk.kind {
+                return Err(EditError::IncompatibleTrackKind);
+            }
+            if src_trk.locked {
+                return Err(EditError::TrackLocked(src_trk.id));
+            }
+            if dst_trk.locked {
+                return Err(EditError::TrackLocked(dst_trk.id));
+            }
+            if let Some(link) = src_clip.link {
+                delta_by_link
+                    .entry(link)
+                    .or_insert(mv.new_start - src_clip.timeline_start);
+            }
+            plan.insert(mv.clip_id, (mv.new_track, mv.new_start));
+        }
+
+        if !self.unlinked {
+            let explicit_ids: Vec<ClipId> = self.moves.iter().map(|m| m.clip_id).collect();
+            for sibling_id in expand_linked(&project.timeline, &explicit_ids, false)? {
+                if let std::collections::hash_map::Entry::Vacant(entry) = plan.entry(sibling_id) {
+                    let (trk, clip) = project
+                        .timeline
+                        .find_clip(sibling_id)
+                        .ok_or(EditError::ClipNotFound(sibling_id))?;
+                    if trk.locked {
+                        return Err(EditError::TrackLocked(trk.id));
+                    }
+                    let delta = clip
+                        .link
+                        .and_then(|l| delta_by_link.get(&l).copied())
+                        .unwrap_or(primary_delta);
+                    let new_start = clip.timeline_start + delta;
+                    entry.insert((trk.id, new_start));
+                }
+            }
+        }
+
+        let mut moved_clips: Vec<(TrackId, Clip)> = Vec::new();
+        let mut moved_transitions: Vec<(TrackId, Transition)> = Vec::new();
+        for trk in project.timeline.all_tracks_mut() {
+            let src_track = trk.id;
+            let mut i = 0;
+            while i < trk.clips.len() {
+                if let Some(&(dst_track, new_start)) = plan.get(&trk.clips[i].id) {
+                    let mut c = trk.clips.remove(i);
+                    c.timeline_start = new_start;
+                    moved_clips.push((dst_track, c));
+                } else {
+                    i += 1;
+                }
+            }
+            // Carry internal transitions along when both clips move together to another track.
+            let mut ti = 0;
+            while ti < trk.transitions.len() {
+                let tr = &trk.transitions[ti];
+                if let (Some(&(dst_l, _)), Some(&(dst_r, _))) =
+                    (plan.get(&tr.left), plan.get(&tr.right))
+                    && dst_l == dst_r
+                    && dst_l != src_track
+                {
+                    let moved_tr = trk.transitions.remove(ti);
+                    moved_transitions.push((dst_l, moved_tr));
+                } else {
+                    ti += 1;
+                }
+            }
+        }
+
+        for (dst_track, c) in moved_clips {
+            let trk = project
+                .timeline
+                .find_track_mut(dst_track)
+                .ok_or(EditError::TrackNotFound(dst_track))?;
+            trk.clips.push(c);
+        }
+        for (dst_track, tr) in moved_transitions {
+            let trk = project
+                .timeline
+                .find_track_mut(dst_track)
+                .ok_or(EditError::TrackNotFound(dst_track))?;
+            trk.transitions.push(tr);
+        }
+
+        for trk in project.timeline.all_tracks_mut() {
+            trk.sort_clips();
+            prune_invalid_transitions_on_track(trk, &project.media);
+        }
+
+        if let Err(e) = project.timeline.validate(&project.media) {
+            project.timeline = backup;
+            return Err(e.into());
+        }
+        self.prev_delta = Some(TimelineDelta::from_diff(backup, &project.timeline));
+        Ok(())
+    }
+
+    fn revert(&mut self, project: &mut Project) {
+        if let Some(delta) = self.prev_delta.take() {
+            delta.restore(&mut project.timeline);
+        }
+    }
+
+    fn label(&self) -> &str {
+        "Move Clips"
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TrimClip
+// ---------------------------------------------------------------------------
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum TrimEdge {
+    Left,
+    Right,
+}
+
+#[derive(Debug)]
+pub struct TrimClip {
+    pub clip_id: ClipId,
+    pub edge: TrimEdge,
+    pub delta: Time,
+    pub unlinked: bool,
+    prev_delta: Option<TimelineDelta>,
+}
+
+impl TrimClip {
+    pub fn new(clip_id: ClipId, edge: TrimEdge, delta: Time, unlinked: bool) -> Self {
+        Self {
+            clip_id,
+            edge,
+            delta,
+            unlinked,
+            prev_delta: None,
+        }
+    }
+}
+
+impl Command for TrimClip {
+    fn apply(&mut self, project: &mut Project) -> Result<(), EditError> {
+        let targets: BTreeSet<ClipId> =
+            expand_linked(&project.timeline, &[self.clip_id], self.unlinked)?
+                .into_iter()
+                .collect();
+        for trk in project.timeline.all_tracks() {
+            if trk.locked && trk.clips.iter().any(|c| targets.contains(&c.id)) {
+                return Err(EditError::TrackLocked(trk.id));
+            }
+        }
+        let backup = project.timeline.clone();
+
+        for trk in project.timeline.all_tracks_mut() {
+            let mut touched = false;
+            for c in &mut trk.clips {
+                if targets.contains(&c.id) {
+                    touched = true;
+                    match self.edge {
+                        TrimEdge::Left => {
+                            c.timeline_start += self.delta;
+                            c.source_in += self.delta.scale(c.speed);
+                            c.duration -= self.delta;
+                        }
+                        TrimEdge::Right => {
+                            c.duration += self.delta;
+                        }
+                    }
+                }
+            }
+            if touched {
+                prune_invalid_transitions_on_track(trk, &project.media);
+            }
+        }
+
+        if let Err(e) = project.timeline.validate(&project.media) {
+            project.timeline = backup;
+            return Err(e.into());
+        }
+        self.prev_delta = Some(TimelineDelta::from_diff(backup, &project.timeline));
+        Ok(())
+    }
+
+    fn revert(&mut self, project: &mut Project) {
+        if let Some(delta) = self.prev_delta.take() {
+            delta.restore(&mut project.timeline);
+        }
+    }
+
+    fn label(&self) -> &str {
+        "Trim Clip"
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SplitAt
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+pub struct SplitAt {
+    pub clip_id: ClipId,
+    pub at: Time,
+    pub unlinked: bool,
+    prev_delta: Option<TimelineDelta>,
+    after_delta: Option<TimelineDelta>,
+}
+
+impl SplitAt {
+    pub fn new(clip_id: ClipId, at: Time, unlinked: bool) -> Self {
+        Self {
+            clip_id,
+            at,
+            unlinked,
+            prev_delta: None,
+            after_delta: None,
+        }
+    }
+}
+
+impl Command for SplitAt {
+    fn apply(&mut self, project: &mut Project) -> Result<(), EditError> {
+        if let Some(after) = &self.after_delta {
+            self.prev_delta = Some(TimelineDelta::capture_matching(&project.timeline, after));
+            after.clone().restore(&mut project.timeline);
+            return Ok(());
+        }
+
+        let (_, primary) = project
+            .timeline
+            .find_clip(self.clip_id)
+            .ok_or(EditError::ClipNotFound(self.clip_id))?;
+        if self.at <= primary.timeline_start || self.at >= primary.timeline_end() {
+            return Err(EditError::InvalidSplitTime);
+        }
+
+        let targets = expand_linked(&project.timeline, &[self.clip_id], self.unlinked)?;
+        for trk in project.timeline.all_tracks() {
+            if trk.locked
+                && trk.clips.iter().any(|c| {
+                    targets.contains(&c.id)
+                        && self.at > c.timeline_start
+                        && self.at < c.timeline_end()
+                })
+            {
+                return Err(EditError::TrackLocked(trk.id));
+            }
+        }
+        let backup = project.timeline.clone();
+        let splittable_count = project
+            .timeline
+            .all_tracks()
+            .flat_map(|t| t.clips.iter())
+            .filter(|c| {
+                targets.contains(&c.id) && self.at > c.timeline_start && self.at < c.timeline_end()
+            })
+            .count();
+        let multi_split = splittable_count > 1;
+        let left_link = multi_split.then(LinkId::new);
+        let right_link = multi_split.then(LinkId::new);
+
+        let mut marker_migrations: Vec<(ClipId, Time, ClipId)> = Vec::new();
+        for target_id in targets {
+            for trk in project.timeline.all_tracks_mut() {
+                if let Some(idx) = trk.clips.iter().position(|c| c.id == target_id) {
+                    let clip = &trk.clips[idx];
+                    if self.at <= clip.timeline_start || self.at >= clip.timeline_end() {
+                        continue;
+                    }
+                    let orig_id = clip.id;
+                    let left_dur = self.at - clip.timeline_start;
+                    let right_dur = clip.timeline_end() - self.at;
+                    let right_source_in = clip.timeline_to_source(self.at);
+
+                    let mut left = clip.clone();
+                    left.duration = left_dur;
+                    if multi_split {
+                        left.link = left_link;
+                    }
+
+                    let mut right = clip.clone();
+                    right.id = ClipId::new();
+                    right.timeline_start = self.at;
+                    right.source_in = right_source_in;
+                    right.duration = right_dur;
+                    right.link = if multi_split { right_link } else { None };
+
+                    let right_id = right.id;
+                    trk.clips[idx] = left;
+                    trk.clips.insert(idx + 1, right);
+                    marker_migrations.push((orig_id, right_source_in, right_id));
+
+                    // Any transition whose left was the original clip now connects from the right half.
+                    for tr in &mut trk.transitions {
+                        if tr.left == orig_id {
+                            tr.left = right_id;
+                        }
+                    }
+                    prune_invalid_transitions_on_track(trk, &project.media);
+                    break;
+                }
+            }
+        }
+        // Migrate clip-attached markers that fall into the right half onto the new clip ID.
+        for (orig_id, split_src_t, right_id) in marker_migrations {
+            for m in &mut project.timeline.markers {
+                if m.clip_id == Some(orig_id) && m.time >= split_src_t {
+                    m.clip_id = Some(right_id);
+                }
+            }
+        }
+
+        if let Err(e) = project.timeline.validate(&project.media) {
+            project.timeline = backup;
+            return Err(e.into());
+        }
+        let prev_delta = TimelineDelta::from_diff(backup, &project.timeline);
+        self.after_delta = Some(TimelineDelta::capture_matching(
+            &project.timeline,
+            &prev_delta,
+        ));
+        self.prev_delta = Some(prev_delta);
+        Ok(())
+    }
+
+    fn revert(&mut self, project: &mut Project) {
+        if let Some(delta) = self.prev_delta.take() {
+            delta.restore(&mut project.timeline);
+        }
+    }
+
+    fn label(&self) -> &str {
+        "Split Clip"
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SetClipProps
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct ClipPropsSnapshot {
+    pub transform: Transform,
+    pub opacity: f32,
+    pub audio: ClipAudio,
+    pub color_adjust: (f32, f32, f32),
+}
+
+#[derive(Debug)]
+pub struct SetClipProps {
+    pub clip_id: ClipId,
+    pub props: ClipPropsSnapshot,
+    pub merge_key: Option<u64>,
+    prev_props: Option<ClipPropsSnapshot>,
+    prev_effects: Option<Vec<crate::clip::EffectInstance>>,
+    applied_effects: Option<Vec<crate::clip::EffectInstance>>,
+}
+
+impl SetClipProps {
+    pub fn new(clip_id: ClipId, props: ClipPropsSnapshot, merge_key: Option<u64>) -> Self {
+        Self {
+            clip_id,
+            props,
+            merge_key,
+            prev_props: None,
+            prev_effects: None,
+            applied_effects: None,
+        }
+    }
+}
+
+impl Command for SetClipProps {
+    fn apply(&mut self, project: &mut Project) -> Result<(), EditError> {
+        for trk in project.timeline.all_tracks_mut() {
+            let locked = trk.locked;
+            let trk_id = trk.id;
+            if let Some(c) = trk.find_clip_mut(self.clip_id) {
+                if locked {
+                    return Err(EditError::TrackLocked(trk_id));
+                }
+                if self.prev_props.is_none() {
+                    self.prev_props = Some(ClipPropsSnapshot {
+                        transform: c.transform,
+                        opacity: c.opacity,
+                        audio: c.audio,
+                        color_adjust: c.color_adjust(),
+                    });
+                    self.prev_effects = Some(c.effects.clone());
+                }
+                let sanitize = |v: f32, fallback: f32| if v.is_finite() { v } else { fallback };
+                let mut tr = self.props.transform;
+                tr.x = sanitize(tr.x, c.transform.x);
+                tr.y = sanitize(tr.y, c.transform.y);
+                tr.scale_x = sanitize(tr.scale_x, c.transform.scale_x);
+                tr.scale_y = sanitize(tr.scale_y, c.transform.scale_y);
+                tr.rotation_deg = sanitize(tr.rotation_deg, c.transform.rotation_deg);
+                c.transform = tr;
+                c.opacity = sanitize(self.props.opacity, c.opacity).clamp(0.0, 1.0);
+                let mut aud = self.props.audio;
+                aud.gain_db = sanitize(aud.gain_db, c.audio.gain_db).clamp(-96.0, 24.0);
+                aud.pan = sanitize(aud.pan, c.audio.pan).clamp(-1.0, 1.0);
+                c.audio = aud;
+                if let Some(cached) = &self.applied_effects {
+                    c.effects = cached.clone();
+                } else {
+                    let (b, con, sat) = self.props.color_adjust;
+                    let cur = c.color_adjust();
+                    c.set_color_adjust(
+                        sanitize(b, cur.0),
+                        sanitize(con, cur.1),
+                        sanitize(sat, cur.2),
+                    );
+                    self.applied_effects = Some(c.effects.clone());
+                }
+                return Ok(());
+            }
+        }
+        Err(EditError::ClipNotFound(self.clip_id))
+    }
+
+    fn revert(&mut self, project: &mut Project) {
+        if let Some(prev) = &self.prev_props {
+            for trk in project.timeline.all_tracks_mut() {
+                if let Some(c) = trk.find_clip_mut(self.clip_id) {
+                    c.transform = prev.transform;
+                    c.opacity = prev.opacity;
+                    c.audio = prev.audio;
+                    if let Some(effects) = &self.prev_effects {
+                        c.effects = effects.clone();
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    fn label(&self) -> &str {
+        "Edit Clip Properties"
+    }
+
+    fn is_clip_props_only(&self) -> bool {
+        true
+    }
+
+    fn try_merge(&mut self, next: &mut dyn Command) -> bool {
+        let Some(k) = self.merge_key else {
+            return false;
+        };
+        if let Some(other) = next.as_any_mut().downcast_mut::<Self>()
+            && other.merge_key == Some(k)
+            && other.clip_id == self.clip_id
+        {
+            self.props = other.props.clone();
+            self.applied_effects = other.applied_effects.clone();
+            return true;
+        }
+        false
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+// ---------------------------------------------------------------------------
+// LinkClips / UnlinkClips
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+pub struct LinkClips {
+    pub clip_ids: Vec<ClipId>,
+    link_id: LinkId,
+    prev_links: Vec<(ClipId, Option<LinkId>)>,
+}
+
+impl LinkClips {
+    pub fn new(clip_ids: Vec<ClipId>) -> Self {
+        Self {
+            clip_ids,
+            link_id: LinkId::new(),
+            prev_links: Vec::new(),
+        }
+    }
+}
+
+impl Command for LinkClips {
+    fn apply(&mut self, project: &mut Project) -> Result<(), EditError> {
+        self.prev_links.clear();
+        for &id in &self.clip_ids {
+            let (trk, _) = project
+                .timeline
+                .find_clip(id)
+                .ok_or(EditError::ClipNotFound(id))?;
+            if trk.locked {
+                return Err(EditError::TrackLocked(trk.id));
+            }
+        }
+        for trk in project.timeline.all_tracks_mut() {
+            for c in &mut trk.clips {
+                if self.clip_ids.contains(&c.id) {
+                    self.prev_links.push((c.id, c.link));
+                    c.link = Some(self.link_id);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn revert(&mut self, project: &mut Project) {
+        for trk in project.timeline.all_tracks_mut() {
+            for c in &mut trk.clips {
+                if let Some((_, old)) = self.prev_links.iter().find(|(id, _)| *id == c.id) {
+                    c.link = *old;
+                }
+            }
+        }
+    }
+
+    fn label(&self) -> &str {
+        "Link Clips"
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+#[derive(Debug)]
+pub struct UnlinkClips {
+    pub clip_ids: Vec<ClipId>,
+    prev_links: Vec<(ClipId, Option<LinkId>)>,
+}
+
+impl UnlinkClips {
+    pub fn new(clip_ids: Vec<ClipId>) -> Self {
+        Self {
+            clip_ids,
+            prev_links: Vec::new(),
+        }
+    }
+}
+
+impl Command for UnlinkClips {
+    fn apply(&mut self, project: &mut Project) -> Result<(), EditError> {
+        self.prev_links.clear();
+        for &id in &self.clip_ids {
+            if project.timeline.find_clip(id).is_none() {
+                return Err(EditError::ClipNotFound(id));
+            }
+        }
+        let expanded: BTreeSet<ClipId> = expand_linked(&project.timeline, &self.clip_ids, false)?
+            .into_iter()
+            .collect();
+        for trk in project.timeline.all_tracks() {
+            if trk.locked && trk.clips.iter().any(|c| expanded.contains(&c.id)) {
+                return Err(EditError::TrackLocked(trk.id));
+            }
+        }
+        for trk in project.timeline.all_tracks_mut() {
+            for c in &mut trk.clips {
+                if expanded.contains(&c.id) {
+                    self.prev_links.push((c.id, c.link));
+                    c.link = None;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn revert(&mut self, project: &mut Project) {
+        for trk in project.timeline.all_tracks_mut() {
+            for c in &mut trk.clips {
+                if let Some((_, old)) = self.prev_links.iter().find(|(id, _)| *id == c.id) {
+                    c.link = *old;
+                }
+            }
+        }
+    }
+
+    fn label(&self) -> &str {
+        "Unlink Clips"
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RelocateMedia
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+pub struct RelocateMedia {
+    pub media_id: crate::media::MediaId,
+    pub updated_asset: MediaAsset,
+    prev_asset: Option<MediaAsset>,
+}
+
+impl RelocateMedia {
+    pub fn new(media_id: crate::media::MediaId, mut updated_asset: MediaAsset) -> Self {
+        updated_asset.id = media_id;
+        Self {
+            media_id,
+            updated_asset,
+            prev_asset: None,
+        }
+    }
+}
+
+impl Command for RelocateMedia {
+    fn apply(&mut self, project: &mut Project) -> Result<(), EditError> {
+        let Some(existing) = project.media.assets.get(&self.media_id).cloned() else {
+            return Err(EditError::MediaNotFound(self.media_id));
+        };
+        project
+            .media
+            .assets
+            .insert(self.media_id, self.updated_asset.clone());
+        if let Err(e) = project.timeline.validate(&project.media) {
+            project.media.assets.insert(self.media_id, existing);
+            return Err(e.into());
+        }
+        if let Err(msg) = project.validate() {
+            project.media.assets.insert(self.media_id, existing);
+            return Err(EditError::ProjectValidation(msg));
+        }
+        self.prev_asset = Some(existing);
+        Ok(())
+    }
+
+    fn revert(&mut self, project: &mut Project) {
+        if let Some(prev) = self.prev_asset.take() {
+            project.media.assets.insert(self.media_id, prev);
+        }
+    }
+
+    fn label(&self) -> &str {
+        "Relocate Media"
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}

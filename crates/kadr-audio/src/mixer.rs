@@ -1,6 +1,7 @@
 use std::f32::consts::{FRAC_PI_4, SQRT_2};
 
 pub const MIN_DB: f32 = -96.0;
+const MAX_WIN_FRAMES: usize = 65_536;
 
 #[inline]
 pub fn db_to_linear(db: f32) -> f32 {
@@ -641,8 +642,13 @@ pub fn render_timeline_audio_block_streaming<F>(
             }
             let s_min = src_f_lo.max(0.0).floor() as u64;
             let s_max = (src_f_hi + src_step.max(1.0)).max(0.0).ceil() as u64;
-            let win_frames = (s_max.saturating_sub(s_min) + 1) as usize;
-            let needed_samples = win_frames * 2;
+            let win_frames = s_max
+                .saturating_sub(s_min)
+                .saturating_add(1)
+                .min(MAX_WIN_FRAMES as u64) as usize;
+            let Some(needed_samples) = win_frames.checked_mul(2) else {
+                continue;
+            };
             if clip_scratch.len() < needed_samples {
                 clip_scratch.resize(needed_samples, 0.0);
             }

@@ -223,21 +223,36 @@ impl Track {
         if left.timeline_end() != right.timeline_start {
             return None;
         }
+        if left.speed.num <= 0
+            || left.speed.den <= 0
+            || right.speed.num <= 0
+            || right.speed.den <= 0
+        {
+            return None;
+        }
         let left_asset = pool.get(left.source)?;
         let right_asset = pool.get(right.source)?;
 
+        let floor_div_speed = |source: Time, speed: crate::time::Rational| -> Time {
+            if source.0 <= 0 {
+                return Time::ZERO;
+            }
+            let ticks = ((source.0 as i128) * (speed.den as i128)) / (speed.num as i128);
+            Time(ticks.clamp(0, i64::MAX as i128) as i64)
+        };
+
         let mut max_left_half = left.duration;
         if !right_asset.is_image {
-            let right_pre_handle = right.source_in.div_rational(right.speed);
+            let right_pre_handle = floor_div_speed(right.source_in, right.speed);
             max_left_half = max_left_half.min(right_pre_handle);
         }
 
         let mut max_right_half = right.duration;
         if !left_asset.is_image {
-            let left_post_handle = left_asset
-                .duration
-                .saturating_sub(left.source_end())
-                .div_rational(left.speed);
+            let left_post_handle = floor_div_speed(
+                left_asset.duration.saturating_sub(left.source_end()),
+                left.speed,
+            );
             max_right_half = max_right_half.min(left_post_handle);
         }
 

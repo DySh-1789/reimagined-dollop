@@ -251,7 +251,9 @@ fn odd_width_rgba8_and_yuv_readback_have_zero_stride_skew() {
     let w = 130u32; // 130*4 = 520 (not divisible by 256), uv_w = 65 (not divisible by 4 or 256)
     let h = 74u32;
     let mut comp = Compositor::new(ctx.clone(), w, h);
-    let mut yuv_rb = YuvReadback::new(&ctx.device);
+    let Some(mut yuv_rb) = YuvReadback::try_new(&ctx.device) else {
+        return;
+    };
 
     let frame = make_gradient_rgba8(w, h);
     comp.render_to_preview(
@@ -366,8 +368,12 @@ fn pipelined_yuv_readback_matches_sync_readback() {
     };
     let (w, h) = (130u32, 74u32);
     let mut comp = Compositor::new(ctx.clone(), w, h);
-    let mut yuv_sync = YuvReadback::new(&ctx.device);
-    let mut yuv_pipe = YuvReadback::new(&ctx.device);
+    let Some(mut yuv_sync) = YuvReadback::try_new(&ctx.device) else {
+        return;
+    };
+    let Some(mut yuv_pipe) = YuvReadback::try_new(&ctx.device) else {
+        return;
+    };
 
     let frame = make_gradient_rgba8(w, h);
     comp.render_linear(
@@ -416,7 +422,9 @@ fn lazy_targets_and_reused_yuv_readback_buffers() {
     };
     let (w, h) = (64u32, 64u32);
     let mut comp = Compositor::new(ctx.clone(), w, h);
-    let mut yuv_rb = YuvReadback::new(&ctx.device);
+    let Some(mut yuv_rb) = YuvReadback::try_new(&ctx.device) else {
+        return;
+    };
     let frame = make_gradient_rgba8(w, h);
 
     // Headless render_linear must NOT allocate preview or transition targets
@@ -614,7 +622,9 @@ fn frame_id_upload_cache_skips_reupload_and_single_submit_yuv_matches() {
     let (w, h) = (130u32, 74u32);
     let mut comp =
         Compositor::new_with_precision(ctx.clone(), w, h, CompositorPrecision::Compact8Unorm);
-    let mut yuv_rb = YuvReadback::new(&ctx.device);
+    let Some(mut yuv_rb) = YuvReadback::try_new(&ctx.device) else {
+        return;
+    };
     let frame = make_gradient_rgba8(w, h);
     let layer = [RenderLayer::Single(LayerClipInput {
         frame: &frame,

@@ -91,7 +91,7 @@ fn decode_single_video_thumb(
                                 seek_us: Option<i64>|
      -> bool {
         if let Some(us) = seek_us {
-            let _ = ictx.seek(us, ..us);
+            crate::seek_with_fallback(ictx, us);
             decoder.flush();
         }
         while crate::read_packet(ictx, &mut pkt).is_ok() {
@@ -289,7 +289,7 @@ fn decode_video_scrub_strip(
         let frac = (idx as f64 + 0.5) / SCRUB_STRIP_FRAMES as f64;
         let rel_us = ((duration_us as f64) * frac).round().max(0.0) as i64;
         let sample_us = origin_us.saturating_add(rel_us);
-        let _ = ictx.seek(sample_us, ..sample_us);
+        crate::seek_with_fallback(&mut ictx, sample_us);
         decoder.flush();
 
         let mut decoded = false;
@@ -309,7 +309,13 @@ fn decode_video_scrub_strip(
             }
         }
         if !decoded {
-            let _ = ictx.seek(origin_us, ..origin_us);
+            let _ = decoder.send_eof();
+            if decoder.receive_frame(&mut ff_frame).is_ok() {
+                decoded = true;
+            }
+        }
+        if !decoded {
+            crate::seek_with_fallback(&mut ictx, origin_us);
             decoder.flush();
             while crate::read_packet(&mut ictx, &mut pkt).is_ok() {
                 if cancel.load(std::sync::atomic::Ordering::Acquire) {
@@ -324,6 +330,12 @@ fn decode_video_scrub_strip(
                 if decoder.receive_frame(&mut ff_frame).is_ok() {
                     decoded = true;
                     break;
+                }
+            }
+            if !decoded {
+                let _ = decoder.send_eof();
+                if decoder.receive_frame(&mut ff_frame).is_ok() {
+                    decoded = true;
                 }
             }
         }

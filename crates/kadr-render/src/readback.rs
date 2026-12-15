@@ -21,6 +21,7 @@ pub struct Yuv420pPlanes {
 struct StagingSlot {
     buf: wgpu::Buffer,
     size: u64,
+    in_use: bool,
 }
 
 impl StagingSlot {
@@ -32,7 +33,11 @@ impl StagingSlot {
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        Self { buf, size: alloc }
+        Self {
+            buf,
+            size: alloc,
+            in_use: false,
+        }
     }
 
     fn ensure_size(&mut self, device: &wgpu::Device, size: u64) {
@@ -56,11 +61,18 @@ impl StagingPool {
         Self { slots, cursor: 0 }
     }
 
-    fn acquire_slot_idx(&mut self, device: &wgpu::Device, total_size: u64) -> usize {
-        let idx = self.cursor;
-        self.cursor = (self.cursor + 1) % self.slots.len();
-        self.slots[idx].ensure_size(device, total_size);
-        idx
+    fn acquire_slot_idx(&mut self, device: &wgpu::Device, total_size: u64) -> Option<usize> {
+        let n = self.slots.len();
+        for offset in 0..n {
+            let idx = (self.cursor + offset) % n;
+            if !self.slots[idx].in_use {
+                self.cursor = (idx + 1) % n;
+                self.slots[idx].ensure_size(device, total_size);
+                self.slots[idx].in_use = true;
+                return Some(idx);
+            }
+        }
+        None
     }
 }
 
@@ -120,11 +132,6 @@ impl YuvReadback {
             return None;
         }
         Some(Self::new_unchecked(device))
-    }
-
-    pub fn new(device: &wgpu::Device) -> Self {
-        Self::try_new(device)
-            .expect("GPU device does not meet compute storage buffer limits for YuvReadback")
     }
 
     fn new_unchecked(device: &wgpu::Device) -> Self {
@@ -292,7 +299,10 @@ impl YuvReadback {
             self.cached_bg = Some((src_view.clone(), self.gpu_buf_gen, bg));
         }
 
-        let slot_idx = self.staging.acquire_slot_idx(&ctx.device, total_size);
+        let slot_idx = self
+            .staging
+            .acquire_slot_idx(&ctx.device, total_size)
+            .ok_or(RenderError::StagingPoolExhausted)?;
         let slot = &self.staging.slots[slot_idx];
 
         if let Some((_, _, bg)) = &self.cached_bg {
@@ -370,13 +380,15 @@ impl YuvReadback {
         let Some(req) = self.pending.pop_front() else {
             return Ok(None);
         };
-        let slot = &self.staging.slots[req.slot_idx];
         if let Err(e) = await_map_rx(ctx, &req.rx) {
+            let slot = &mut self.staging.slots[req.slot_idx];
             slot.buf.unmap();
+            slot.in_use = false;
             return Err(e);
         }
 
         let copy_res = (|| -> Result<(), RenderError> {
+            let slot = &self.staging.slots[req.slot_idx];
             let slice = slot.buf.slice(0..req.total_size);
             let mapped = slice
                 .get_mapped_range()
@@ -393,7 +405,9 @@ impl YuvReadback {
             Ok(())
         })();
 
+        let slot = &mut self.staging.slots[req.slot_idx];
         slot.buf.unmap();
+        slot.in_use = false;
         copy_res?;
 
         dst.width = req.width;
@@ -414,9 +428,10 @@ impl YuvReadback {
 
     pub fn discard_pending(&mut self, ctx: &GpuContext) {
         while let Some(req) = self.pending.pop_front() {
-            let slot = &self.staging.slots[req.slot_idx];
             let _ = await_map_rx(ctx, &req.rx);
+            let slot = &mut self.staging.slots[req.slot_idx];
             slot.buf.unmap();
+            slot.in_use = false;
         }
     }
 
@@ -672,7 +687,10 @@ impl RgbaReadback {
         ctx.queue.submit([enc.finish()]);
 
         let rx = start_map_async(staging, total_size);
-        await_map_rx(ctx, &rx)?;
+        if let Err(e) = await_map_rx(ctx, &rx) {
+            staging.unmap();
+            return Err(e);
+        }
         let res = (|| -> Result<(), RenderError> {
             let slice = staging.slice(0..total_size);
             let mapped = slice
@@ -751,9 +769,7 @@ fn unpad_slice_into(
 ) {
     let total = (row_bytes as usize) * (rows as usize);
     dst.clear();
-    if dst.capacity() < total {
-        dst.reserve(total - dst.capacity());
-    }
+    dst.reserve(total);
     let stride = padded_stride as usize;
     let rb = row_bytes as usize;
     if stride == rb {

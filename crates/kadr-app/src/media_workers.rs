@@ -386,6 +386,7 @@ impl MediaWorkerPool {
                 guard
                     .active_cancels
                     .retain(|c| !Arc::ptr_eq(c, &task_cancel));
+                cv.notify_all();
             }
             if !keep_running {
                 return;
@@ -614,6 +615,7 @@ impl MediaWorkerPool {
             let (lock, _) = &*self.proxy_state;
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             guard.jobs.clear();
+            guard.media_gens.clear();
             if let Some((_, c)) = &guard.active_job {
                 c.store(true, Ordering::Release);
             }
@@ -630,28 +632,59 @@ impl MediaWorkerPool {
         {
             let (lock, _) = &*self.state;
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            guard.imports.clear();
             guard.analyses.clear();
             for c in &guard.active_cancels {
                 c.store(true, Ordering::Release);
             }
         }
+        if let Some(rx) = &self.thumb_rx {
+            while rx.try_recv().is_ok() {}
+        }
+        if let Some(rx) = &self.scrub_rx {
+            while rx.try_recv().is_ok() {}
+        }
+        if let Some(rx) = &self.wave_rx {
+            while rx.try_recv().is_ok() {}
+        }
+        if let Some(rx) = &self.import_rx {
+            while rx.try_recv().is_ok() {}
+        }
+        if let Some(rx) = &self.relocate_rx {
+            while rx.try_recv().is_ok() {}
+        }
     }
 
     /// Cancels background analysis & proxy workers and waits up to `max_wait` for any active
-    /// proxy transcoder to exit before starting an export (preventing RAM/VRAM peaks).
+    /// proxy transcoder and media workers to exit before starting an export (preventing RAM/VRAM peaks).
     pub fn cancel_for_export_and_wait(&self, max_wait: Duration) {
         self.cancel_for_export();
-        let (lock, cv) = &*self.proxy_state;
-        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         let deadline = Instant::now() + max_wait;
-        while guard.active_job.is_some() {
-            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
-                break;
-            };
-            let (g, _) = cv
-                .wait_timeout(guard, rem)
-                .unwrap_or_else(|e| e.into_inner());
-            guard = g;
+        {
+            let (lock, cv) = &*self.proxy_state;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while guard.active_job.is_some() {
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                let (g, _) = cv
+                    .wait_timeout(guard, rem)
+                    .unwrap_or_else(|e| e.into_inner());
+                guard = g;
+            }
+        }
+        {
+            let (lock, cv) = &*self.state;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while !guard.active_cancels.is_empty() {
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                let (g, _) = cv
+                    .wait_timeout(guard, rem)
+                    .unwrap_or_else(|e| e.into_inner());
+                guard = g;
+            }
         }
     }
 
@@ -671,6 +704,7 @@ impl MediaWorkerPool {
             let (lock, _) = &*self.proxy_state;
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             guard.jobs.clear();
+            guard.media_gens.clear();
             if let Some((_, c)) = &guard.active_job {
                 c.store(true, Ordering::Release);
             }

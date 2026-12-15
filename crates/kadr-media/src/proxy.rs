@@ -119,7 +119,7 @@ pub fn delete_proxies_for(source_path: &Path) {
     }
 }
 
-/// Sweeps stale orphaned `*.tmp.mp4` files left behind by crashed proxy jobs (older than 1 hour).
+/// Sweeps stale orphaned `*.tmp.mp4` and `*.bak` files left behind by crashed proxy jobs (older than 1 hour).
 fn sweep_stale_tmp_files(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -130,7 +130,7 @@ fn sweep_stale_tmp_files(dir: &Path) {
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        if !name_str.ends_with(".tmp.mp4") {
+        if !(name_str.ends_with(".tmp.mp4") || name_str.ends_with(".bak")) {
             continue;
         }
         if let Ok(meta) = entry.metadata()

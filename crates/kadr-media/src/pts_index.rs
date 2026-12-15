@@ -20,9 +20,9 @@ pub(crate) fn atomic_write_bytes(dest: &Path, bytes: &[u8]) -> std::io::Result<(
     let mut tmp_os = dest.as_os_str().to_os_string();
     tmp_os.push(format!(".{pid}.{seq}.tmp"));
     let tmp = PathBuf::from(tmp_os);
-    {
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(bytes)?;
+    if let Err(e) = std::fs::File::create(&tmp).and_then(|mut f| f.write_all(bytes)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
     let mut last_err = None;
     for attempt in 0..5 {

@@ -41,6 +41,17 @@ pub(crate) fn read_packet(
     pkt.read(ictx)
 }
 
+/// Seeks `ictx` to `seek_us` (in `AV_TIME_BASE` microseconds) with progressive fallbacks:
+/// 1. Backward seek (`..seek_us`) to land at or before the target keyframe.
+/// 2. Unbounded seek (`..`) when containers reject strict backward range bounds.
+/// 3. Rewind to the start of the stream (`i64::MIN, ..`) as a final fallback.
+#[inline]
+pub(crate) fn seek_with_fallback(ictx: &mut ffmpeg_next::format::context::Input, seek_us: i64) {
+    if ictx.seek(seek_us, ..seek_us).is_err() && ictx.seek(seek_us, ..).is_err() {
+        let _ = ictx.seek(i64::MIN, ..);
+    }
+}
+
 pub use audio_decoder::{
     StreamingAudioDecoder, decode_audio_full, decode_audio_full_i16, decode_audio_streaming,
     slice_stereo_range,

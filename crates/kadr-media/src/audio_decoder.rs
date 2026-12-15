@@ -52,6 +52,7 @@ where
     let mut dst_frame = frame::Audio::empty();
     let mut pkt = ffmpeg_next::Packet::empty();
     let mut leading_synced = false;
+    let mut leading_skip_frames: usize = 0;
     let mut last_pkt_ts: Option<i64> = None;
 
     while crate::read_packet(&mut ictx, &mut pkt).is_ok() {
@@ -76,6 +77,7 @@ where
             time_base,
             origin,
             &mut leading_synced,
+            &mut leading_skip_frames,
             last_pkt_ts,
             &mut on_chunk,
         );
@@ -96,6 +98,7 @@ where
         time_base,
         origin,
         &mut leading_synced,
+        &mut leading_skip_frames,
         last_pkt_ts,
         &mut on_chunk,
     );
@@ -111,8 +114,12 @@ where
                 if n == 0 {
                     break;
                 }
-                let plane = flush_frame.plane::<f32>(0);
-                on_chunk(&plane[..n * 2]);
+                let skip = leading_skip_frames.min(n);
+                leading_skip_frames -= skip;
+                if n > skip {
+                    let plane = flush_frame.plane::<f32>(0);
+                    on_chunk(&plane[skip * 2..n * 2]);
+                }
             }
             Err(_) => break,
         }
@@ -164,6 +171,7 @@ where
     let mut dst_frame = frame::Audio::empty();
     let mut pkt = ffmpeg_next::Packet::empty();
     let mut leading_synced = false;
+    let mut leading_skip_frames: usize = 0;
     let mut last_pkt_ts: Option<i64> = None;
     let mut emit = |samples: &[f32]| on_chunk(native_rate, samples);
 
@@ -192,6 +200,7 @@ where
             time_base,
             origin,
             &mut leading_synced,
+            &mut leading_skip_frames,
             last_pkt_ts,
             &mut emit,
         );
@@ -212,6 +221,7 @@ where
         time_base,
         origin,
         &mut leading_synced,
+        &mut leading_skip_frames,
         last_pkt_ts,
         &mut emit,
     );
@@ -227,8 +237,12 @@ where
                 if n == 0 {
                     break;
                 }
-                let plane = flush_frame.plane::<f32>(0);
-                emit(&plane[..n]);
+                let skip = leading_skip_frames.min(n);
+                leading_skip_frames -= skip;
+                if n > skip {
+                    let plane = flush_frame.plane::<f32>(0);
+                    emit(&plane[skip..n]);
+                }
             }
             Err(_) => break,
         }
@@ -285,6 +299,7 @@ fn drain_audio_frames<F>(
     time_base: ffmpeg_next::Rational,
     origin: Time,
     leading_synced: &mut bool,
+    leading_skip_frames: &mut usize,
     last_pkt_ts: Option<i64>,
     on_chunk: &mut F,
 ) where
@@ -316,6 +331,12 @@ fn drain_audio_frames<F>(
                             rem_samples -= n;
                         }
                     }
+                } else if rel.0 < 0 {
+                    // Drop leading AAC priming / edit-list samples before origin (capped to 60s).
+                    let skip_frames = ((-rel.as_secs_f64() * target_rate as f64).round().max(0.0)
+                        as usize)
+                        .min(target_rate as usize * 60);
+                    *leading_skip_frames = skip_frames;
                 }
             }
         }
@@ -364,17 +385,27 @@ fn drain_audio_frames<F>(
             let rc = unsafe { ffmpeg_next::ffi::av_frame_make_writable(dst_frame.as_mut_ptr()) };
             if rc < 0 {
                 tracing::warn!("av_frame_make_writable failed in drain_audio_frames: {rc}");
-                continue;
+                *dst_frame = frame::Audio::new(
+                    format::Sample::F32(format::sample::Type::Packed),
+                    est_samples,
+                    out_layout,
+                );
+                *dst_cap = est_samples;
+            } else {
+                dst_frame.set_samples(*dst_cap);
             }
-            dst_frame.set_samples(*dst_cap);
         }
         dst_frame.set_rate(target_rate);
         match resampler.run(in_frame, dst_frame) {
             Ok(_) => {
                 let n = dst_frame.samples();
                 if n > 0 {
-                    let plane = dst_frame.plane::<f32>(0);
-                    on_chunk(&plane[..n * out_channels]);
+                    let skip = (*leading_skip_frames).min(n);
+                    *leading_skip_frames -= skip;
+                    if n > skip {
+                        let plane = dst_frame.plane::<f32>(0);
+                        on_chunk(&plane[skip * out_channels..n * out_channels]);
+                    }
                 }
             }
             Err(e) => {
@@ -494,7 +525,7 @@ impl StreamingAudioDecoder {
         // Seek ~200 ms early so codec preroll / frame priming settles before target_frame.
         let rel_seek_us = target_us.saturating_sub(200_000).max(0);
         let container_seek_us = rel_seek_us.saturating_add(self.pts_offset.to_micros());
-        let _ = self.ictx.seek(container_seek_us, ..container_seek_us);
+        crate::seek_with_fallback(&mut self.ictx, container_seek_us);
         self.decoder.flush();
         if let Ok(r) = software::resampling::Context::get(
             self.in_format,
@@ -646,9 +677,15 @@ impl StreamingAudioDecoder {
                 };
                 if rc < 0 {
                     tracing::warn!("av_frame_make_writable failed in StreamingAudioDecoder: {rc}");
-                    continue;
+                    self.dst_frame = frame::Audio::new(
+                        format::Sample::F32(format::sample::Type::Packed),
+                        est_samples,
+                        ChannelLayout::STEREO,
+                    );
+                    self.dst_cap = est_samples;
+                } else {
+                    self.dst_frame.set_samples(self.dst_cap);
                 }
-                self.dst_frame.set_samples(self.dst_cap);
             }
             self.dst_frame.set_rate(self.target_rate);
             match self.resampler.run(&self.in_frame, &mut self.dst_frame) {
@@ -701,6 +738,9 @@ impl StreamingAudioDecoder {
         }
 
         let start = start_frame as i64;
+        if self.eof && start >= self.buf_end_frame() {
+            return;
+        }
         let end = start + frame_count as i64;
         let max_forward_skip = (self.target_rate as i64) * 4;
         if start < self.covered_from_frame || start > self.buf_end_frame() + max_forward_skip {

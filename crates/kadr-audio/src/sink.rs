@@ -30,6 +30,11 @@ pub trait AudioSink: Send {
     fn flush_gate(&self) -> Option<(Arc<AtomicU64>, Arc<AtomicU64>)> {
         None
     }
+    /// Optional flag set when the underlying audio output stream fails or stalls so
+    /// the audio feeder and sink clock stay consistent on flush-gate timeouts.
+    fn stream_failed_flag(&self) -> Option<Arc<AtomicBool>> {
+        None
+    }
     /// Advances software clock and drains queued samples (used by `NullSink`).
     fn advance(&mut self) {}
 }
@@ -214,19 +219,20 @@ where
             let target_gen = seek_gen_cb.load(Ordering::Acquire);
             if target_gen > local_ack {
                 let acked = ack_gen_cb.load(Ordering::Acquire);
-                if target_gen > acked {
-                    let avail = consumer.slots();
-                    if avail > 0
-                        && let Ok(chunk) = consumer.read_chunk(avail)
-                    {
-                        chunk.commit_all();
-                    }
-                    played_cb.store(pending_clock_cb.load(Ordering::Acquire), Ordering::Release);
-                    local_ack = target_gen;
-                    ack_gen_cb.fetch_max(target_gen, Ordering::AcqRel);
-                } else {
-                    local_ack = target_gen.max(acked);
+                let avail = consumer.slots();
+                if avail > 0
+                    && let Ok(chunk) = consumer.read_chunk(avail)
+                {
+                    chunk.commit_all();
                 }
+                let pending = pending_clock_cb.load(Ordering::Acquire);
+                if target_gen > acked {
+                    played_cb.store(pending, Ordering::Release);
+                } else {
+                    played_cb.fetch_max(pending, Ordering::AcqRel);
+                }
+                local_ack = target_gen;
+                ack_gen_cb.fetch_max(target_gen, Ordering::AcqRel);
             }
             if !playing_cb.load(Ordering::Acquire) {
                 data.fill(T::EQUILIBRIUM);
@@ -341,13 +347,20 @@ impl AudioSink for CpalSink {
     }
 
     fn set_playing(&mut self, playing: bool) {
-        if !playing && self.stream_failed.load(Ordering::Acquire) {
-            let cur = self.played_samples();
-            self.played_samples.store(cur, Ordering::Release);
-            self.fallback_clock_start = None;
-        } else if playing {
-            let base = self.played_samples.load(Ordering::Acquire);
+        if playing {
+            let base =
+                if self.ack_gen.load(Ordering::Acquire) != self.seek_gen.load(Ordering::Acquire) {
+                    self.pending_clock_pos.load(Ordering::Acquire)
+                } else {
+                    self.played_samples.load(Ordering::Acquire)
+                };
             self.fallback_clock_start = Some((base, Instant::now()));
+        } else {
+            if self.stream_failed.load(Ordering::Acquire) {
+                let cur = self.played_samples();
+                self.played_samples.store(cur, Ordering::Release);
+            }
+            self.fallback_clock_start = None;
         }
         self.playing.store(playing, Ordering::Release);
         if playing {
@@ -377,6 +390,20 @@ impl AudioSink for CpalSink {
 
     fn flush_gate(&self) -> Option<(Arc<AtomicU64>, Arc<AtomicU64>)> {
         Some((Arc::clone(&self.seek_gen), Arc::clone(&self.ack_gen)))
+    }
+
+    fn stream_failed_flag(&self) -> Option<Arc<AtomicBool>> {
+        Some(Arc::clone(&self.stream_failed))
+    }
+
+    fn advance(&mut self) {
+        if !self.stream_failed.load(Ordering::Acquire)
+            && self.playing.load(Ordering::Acquire)
+            && self.ack_gen.load(Ordering::Acquire) == self.seek_gen.load(Ordering::Acquire)
+        {
+            self.fallback_clock_start =
+                Some((self.played_samples.load(Ordering::Acquire), Instant::now()));
+        }
     }
 }
 

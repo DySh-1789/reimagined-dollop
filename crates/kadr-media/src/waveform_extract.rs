@@ -81,7 +81,8 @@ pub fn load_or_generate_waveform_cancellable(
 
     let target_spp = DEFAULT_SAMPLES_PER_PEAK.max(1);
     let mut peaks_vec = Vec::new();
-    let mut bucket_count: usize = 0;
+    let mut bucket_has_sample = false;
+    let mut bucket_acc: f64 = 0.0;
     let mut min_v = 0.0_f32;
     let mut max_v = 0.0_f32;
 
@@ -90,27 +91,28 @@ pub fn load_or_generate_waveform_cancellable(
         audio.stream_index.0,
         cancel,
         |native_rate, mono_chunk| {
-            let spp_native = ((target_spp as f64 * native_rate as f64
+            let spp_native = (target_spp as f64 * native_rate as f64
                 / target_sample_rate.max(1) as f64)
-                .round() as usize)
-                .max(1);
+                .max(1.0);
             for &mono in mono_chunk {
-                if bucket_count == 0 {
+                if !bucket_has_sample {
                     min_v = mono;
                     max_v = mono;
+                    bucket_has_sample = true;
                 } else {
                     min_v = min_v.min(mono);
                     max_v = max_v.max(mono);
                 }
-                bucket_count += 1;
-                if bucket_count == spp_native {
+                bucket_acc += 1.0;
+                if bucket_acc >= spp_native {
                     peaks_vec.push((min_v, max_v));
-                    bucket_count = 0;
+                    bucket_acc -= spp_native;
+                    bucket_has_sample = false;
                 }
             }
         },
     )?;
-    if bucket_count > 0 {
+    if bucket_has_sample {
         peaks_vec.push((min_v, max_v));
     }
     peaks_vec.shrink_to_fit();

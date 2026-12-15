@@ -3,17 +3,18 @@
 Cross-platform desktop non-linear video editor written in Rust (`egui`/`eframe` + `wgpu` + `ffmpeg-next` + `cpal`).
 
 > [!NOTE]
-> Currently at **Phase 0–1 (MVP NLE)**. See the [Roadmap](#roadmap) below for upcoming audio, AI, keyframe, and release milestones.
+> Currently at **v0.3.0** (Phase 0–1 MVP + low-spec performance, proxy, and hardware-decode milestones). See the [Roadmap](#roadmap) below for upcoming editing, audio, AI, keyframe, and release milestones.
 
-## Features (Phase 1 MVP)
+## Features (v0.3.0)
 
-- **Multi-track timeline:** Unlimited video (`V1`, `V2`, …) and audio (`A1`, `A2`, …) tracks with Mute, Solo, Lock, zoom (`Ctrl+Wheel`), snapping, thumbnail strips, and stereo audio waveforms.
+- **Multi-track timeline:** Unlimited video (`V1`, `V2`, …) and audio (`A1`, `A2`, …) tracks with Mute, Solo, Lock, zoom (`Ctrl+Wheel`), snapping, markers, thumbnail strips, stereo audio waveforms, and a live stereo VU meter.
 - **Linked A/V editing:** Importing video with audio links the clips with a shared `LinkId`; moving, trimming, splitting (`S` / `Ctrl+K`), and deleting operate on the pair together (hold `Alt` to edit independently, or unlink in the Inspector).
 - **Transitions:** Drag-and-drop Cross Dissolve onto clip junctions with handle validation and linear-light GPU blending.
-- **GPU compositor (`wgpu`):** Uploads decoded `YUV420p` / `NV12` / `RGBA8` frames directly to GPU, converts BT.601/BT.709 (limited/full range) in WGSL shaders, applies transforms, rotation metadata (`DisplayMatrix`), opacity, and color adjustments in linear `Rgba16Float`, and encodes via compute RGB→YUV420p readback.
-- **Playback & scrubbing:** Exact rational time (`705_600_000` ticks/s), demuxer `PtsIndex` for CFR & VFR, backward GOP-buffered scrubbing, audio-clock A/V sync (`cpal`, with automatic `NullSink` fallback when no audio device is present), and J/K/L shuttle controls.
+- **GPU compositor (`wgpu`):** Uploads decoded `YUV420p` / `NV12` / `RGBA8` frames directly to GPU, converts BT.601/BT.709 (limited/full range) in WGSL shaders, applies transforms, rotation metadata (`DisplayMatrix`), opacity, and color adjustments in `Linear16Float` or `Compact8Unorm`, and encodes via compute RGB→YUV420p readback (`YuvReadback::try_new`) with automatic CPU fallback when compute storage buffers are unavailable.
+- **Playback, scrubbing & hardware decode:** Exact rational time (`705_600_000` ticks/s), demuxer `PtsIndex` for CFR & VFR, backward GOP-buffered scrubbing, hardware video decoding (`D3D11VA`, `DXVA2`, `VAAPI`, `CUDA`, `VideoToolbox`) with automatic CPU fallback, audio-clock A/V sync (`cpal`, with automatic `NullSink` fallback when no audio device is present), and J/K/L shuttle controls.
+- **Low-spec performance & proxies:** Configurable `MemoryBudgetPreset` (`Low`, `Balanced`, `High`) tuning frame cache, worker, and buffer limits, plus background proxy generation (`720p` / `1080p`) for responsive scrubbing on constrained hardware.
 - **Export:** MP4 (H.264 + AAC) with presets (1080p30, 1080p60, 4K30, Vertical 9:16, Custom), selectable encoder chain (`libx264`, NVENC, VAAPI, QSV, VideoToolbox, `libopenh264`), progress, ETA, and cancellation.
-- **Project format:** Human-readable versioned RON (`.kadr`) storing relative asset paths and periodic 60s + exit autosaves.
+- **Project format & localization:** Human-readable versioned RON (`.kadr`) storing relative asset paths, periodic 60s + exit autosaves, and EN/RU UI localization.
 
 ## Prerequisites
 
@@ -78,23 +79,24 @@ cargo test -p kadr-core -p kadr-render -p kadr-audio
 
 | Crate | Responsibility |
 |---|---|
-| `kadr-core` | Time/Rational math, `Project`, `Timeline`, `Command`/`History`, RON I/O (no FFmpeg, no GPU) |
+| `kadr-core` | Time/Rational math, `Project`, `Timeline`, `Marker`, `Command`/`History`, `MemoryBudgetPreset` (`Low`/`Balanced`/`High`), RON I/O (no FFmpeg, no GPU; zero panicking `.unwrap()`/`.expect()` in `src/`) |
 | `kadr-audio` | Allocation-free real-time stereo mixer, `CpalSink` / `NullSink`, waveform peak cache |
-| `kadr-render` | `wgpu` (via `egui-wgpu`) compositor, WGSL shaders, 256-byte aligned staging readback |
-| `kadr-media` | `ffmpeg-next` probe, `PtsIndex`, `FrameCache`, `GopBuffer` decoder, `Mp4Encoder`, thumbnails |
-| `kadr-playback` | `PlaybackEngine`, audio clock A/V sync, audio feeder thread, decoder prefetch |
+| `kadr-render` | `wgpu` (via `egui-wgpu`) compositor (`Linear16Float`/`Compact8Unorm`), WGSL shaders, 256-byte aligned staging readback with safe `YuvReadback::try_new` + CPU fallback (zero panicking `.unwrap()`/`.expect()` in `src/`) |
+| `kadr-media` | `ffmpeg-next` probe, `PtsIndex`, `FrameCache`, `GopBuffer` decoder, `HwDecodeBackend` (`D3D11VA`/`DXVA2`/`VAAPI`/`CUDA`/`VideoToolbox`), background proxy generator (`720p`/`1080p`), `Mp4Encoder`, thumbnails (zero panicking `.unwrap()`/`.expect()` in production `src/`) |
+| `kadr-playback` | `PlaybackEngine`, audio clock A/V sync, audio feeder thread, decoder prefetch, dynamic `MemoryBudget` application |
 | `kadr-export` | Offline GPU render + readback + audio mix + MP4 export pipeline |
-| `kadr-app` | `eframe` desktop GUI (`kadr` binary) |
+| `kadr-app` | Modular `eframe` desktop GUI (`panels/` — `timeline/`, `preview`, `inspector`, `media_pool`, `vu_meter`; `dialogs/export`; `media_workers`, `i18n`, `shortcuts`, `workspace`) |
 | `xtask` | Deterministic test fixture generator (`cargo xtask fixtures`) |
 
 ## Roadmap
 
 - **Phase 0–1 (Done):** Workspace skeleton, CI, core model, GPU compositor, FFmpeg decode/encode, playback, MVP desktop UI.
-- **Phase 2:** Ripple/roll/slip/slide edits, magnetic timeline, markers, wipe/slide/zoom transitions, speed ramps, background proxy generation, hardware decode (VAAPI/NVDEC/VideoToolbox).
-- **Phase 3:** Track/master mixer UI, VU meters, audio fades, volume keyframes, EBU R128 loudness normalization.
+- **v0.3.0 Reliability & Low-Spec (Done):** Modular `kadr-app` panel/timeline architecture, zero panicking `.unwrap()`/`.expect()` in `kadr-core`/`kadr-render`/`kadr-media` production code, `MemoryBudgetPreset` (`Low`/`Balanced`/`High`), background proxy generation (`720p`/`1080p`), hardware video decoding (`D3D11VA`/`DXVA2`/`VAAPI`/`CUDA`/`VideoToolbox` + CPU fallback), markers, VU meter, EN/RU localization.
+- **Phase 2 (In Progress):** Ripple/roll/slip/slide edits, magnetic timeline, wipe/slide/zoom transitions, speed ramps.
+- **Phase 3:** Track/master mixer UI, audio fades, volume keyframes, EBU R128 loudness normalization.
 - **Phase 4:** AI tools (`whisper-rs` auto-captions with SRT/VTT/burn-in; `ort` background removal with temporal mask smoothing).
 - **Phase 5:** Bezier keyframes, rich text/titles (`cosmic-text`/`glyphon`), blend modes, chroma key, masks, PiP, LUTs, HDR→SDR tone mapping.
-- **Phase 6:** Localization (ru/en), Premiere preset bindings, crash recovery, installers (`cargo-dist`), benchmarks.
+- **Phase 6:** Premiere preset bindings, crash recovery, installers (`cargo-dist`), benchmarks.
 - **Future:** Standalone **Kadr Photo** app reusing `kadr-render`, and Web/WASM backend via WebCodecs.
 
 ## License

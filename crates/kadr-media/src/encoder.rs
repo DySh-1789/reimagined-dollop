@@ -85,8 +85,27 @@ impl Mp4Encoder {
         {
             return Err(MediaError::InvalidDimensions(cfg.width, cfg.height));
         }
+        if cfg.fps.num <= 0 || cfg.fps.den <= 0 {
+            return Err(MediaError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("invalid export fps {}/{}", cfg.fps.num, cfg.fps.den),
+            )));
+        }
         crate::init();
-        let mut octx = format::output(path)?;
+        let octx = format::output(path)?;
+        match Self::create_with_output(octx, cfg) {
+            Ok(enc) => Ok(enc),
+            Err(e) => {
+                let _ = std::fs::remove_file(path);
+                Err(e)
+            }
+        }
+    }
+
+    fn create_with_output(
+        mut octx: format::context::Output,
+        cfg: &ExportCodecConfig,
+    ) -> Result<Self, MediaError> {
         let global_header = octx.format().flags().contains(format::Flags::GLOBAL_HEADER);
 
         // 1. Open video encoder using preference chain

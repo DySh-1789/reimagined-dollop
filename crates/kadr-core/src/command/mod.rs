@@ -1,0 +1,315 @@
+mod clip;
+mod marker;
+mod ripple;
+mod track;
+mod transition;
+
+pub use clip::{
+    AddClips, ClipMove, ClipPropsSnapshot, ImportMedia, LinkClips, MoveClips, RelocateMedia,
+    RemoveClips, SetClipProps, SplitAt, TrimClip, TrimEdge, UnlinkClips,
+};
+pub use marker::{AddMarker, RemoveMarker, UpdateMarker};
+pub use ripple::{RippleDelete, RippleTrim, RollingEdit, SlideClip, SlipClip};
+pub use track::{AddTrack, RemoveTrack, SetTrackFlags};
+pub use transition::{AddTransition, RemoveTransition, SetTransitionDuration};
+
+use crate::clip::ClipId;
+use crate::marker::{Marker, MarkerId};
+use crate::media::MediaId;
+use crate::project::Project;
+use crate::timeline::{Timeline, Track, TrackId, ValidationError};
+use crate::transition::TransitionId;
+use std::collections::{BTreeSet, VecDeque};
+use thiserror::Error;
+
+pub const MAX_HISTORY: usize = 200;
+
+#[derive(Debug, Error)]
+pub enum EditError {
+    #[error("track {0:?} not found")]
+    TrackNotFound(TrackId),
+    #[error("track {0:?} is locked")]
+    TrackLocked(TrackId),
+    #[error("clip {0:?} not found")]
+    ClipNotFound(ClipId),
+    #[error("transition {0:?} not found")]
+    TransitionNotFound(TransitionId),
+    #[error("marker {0:?} not found")]
+    MarkerNotFound(MarkerId),
+    #[error("media asset {0:?} not found")]
+    MediaNotFound(MediaId),
+    #[error("cannot remove the last track of this kind")]
+    CannotRemoveLastTrack,
+    #[error("invalid split time (must lie strictly inside clip)")]
+    InvalidSplitTime,
+    #[error("insufficient source handles for transition")]
+    InsufficientHandles,
+    #[error("incompatible track kind for move")]
+    IncompatibleTrackKind,
+    #[error("invalid edit: {0}")]
+    InvalidEdit(&'static str),
+    #[error("validation failed: {0}")]
+    Validation(#[from] ValidationError),
+    #[error("project validation failed: {0}")]
+    ProjectValidation(String),
+}
+
+pub trait Command: Send + std::fmt::Debug {
+    fn apply(&mut self, project: &mut Project) -> Result<(), EditError>;
+    fn revert(&mut self, project: &mut Project);
+    fn label(&self) -> &str;
+    /// Returns `true` for commands that only mutate clip visual/audio properties without
+    /// altering timeline structure or clip timing (enables fast playback property sync).
+    fn is_clip_props_only(&self) -> bool {
+        false
+    }
+    /// Optional coalescing for continuous UI drags (e.g. inspector sliders).
+    fn try_merge(&mut self, _next: &mut dyn Command) -> bool {
+        false
+    }
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any;
+}
+
+/// Compact per-track undo delta storing only the tracks and markers actually modified by a command,
+/// avoiding full `Timeline::clone()` memory amplification across `MAX_HISTORY` entries.
+#[derive(Debug, Clone)]
+struct TimelineDelta {
+    video_tracks: Vec<(usize, Track)>,
+    audio_tracks: Vec<(usize, Track)>,
+    markers: Option<Vec<Marker>>,
+}
+
+impl TimelineDelta {
+    /// Captures only the tracks and markers from `before` that differ from `after`.
+    fn from_diff(before: Timeline, after: &Timeline) -> Self {
+        let video_tracks = before
+            .video_tracks
+            .into_iter()
+            .enumerate()
+            .filter(|(i, t)| after.video_tracks.get(*i) != Some(t))
+            .collect();
+        let audio_tracks = before
+            .audio_tracks
+            .into_iter()
+            .enumerate()
+            .filter(|(i, t)| after.audio_tracks.get(*i) != Some(t))
+            .collect();
+        let markers = (before.markers != after.markers).then_some(before.markers);
+        Self {
+            video_tracks,
+            audio_tracks,
+            markers,
+        }
+    }
+
+    /// Captures the subset of `source` matching the track/marker slots touched by `mask`.
+    fn capture_matching(source: &Timeline, mask: &TimelineDelta) -> Self {
+        let video_tracks = mask
+            .video_tracks
+            .iter()
+            .filter_map(|(i, _)| source.video_tracks.get(*i).cloned().map(|t| (*i, t)))
+            .collect();
+        let audio_tracks = mask
+            .audio_tracks
+            .iter()
+            .filter_map(|(i, _)| source.audio_tracks.get(*i).cloned().map(|t| (*i, t)))
+            .collect();
+        let markers = mask.markers.as_ref().map(|_| source.markers.clone());
+        Self {
+            video_tracks,
+            audio_tracks,
+            markers,
+        }
+    }
+
+    /// Applies saved tracks and markers back onto `timeline`.
+    fn restore(self, timeline: &mut Timeline) {
+        for (i, t) in self.video_tracks {
+            if let Some(slot) = timeline.video_tracks.get_mut(i) {
+                *slot = t;
+            }
+        }
+        for (i, t) in self.audio_tracks {
+            if let Some(slot) = timeline.audio_tracks.get_mut(i) {
+                *slot = t;
+            }
+        }
+        if let Some(markers) = self.markers {
+            timeline.markers = markers;
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct History {
+    undo_stack: VecDeque<Box<dyn Command>>,
+    redo_stack: Vec<Box<dyn Command>>,
+    revision: u64,
+}
+
+impl History {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
+    pub fn undo_label(&self) -> Option<&str> {
+        self.undo_stack.back().map(|c| c.label())
+    }
+
+    pub fn redo_label(&self) -> Option<&str> {
+        self.redo_stack.last().map(|c| c.label())
+    }
+
+    pub fn execute(
+        &mut self,
+        project: &mut Project,
+        mut cmd: Box<dyn Command>,
+    ) -> Result<(), EditError> {
+        cmd.apply(project)?;
+        self.redo_stack.clear();
+        self.revision += 1;
+        if let Some(prev) = self.undo_stack.back_mut()
+            && prev.try_merge(cmd.as_mut())
+        {
+            return Ok(());
+        }
+        self.undo_stack.push_back(cmd);
+        while self.undo_stack.len() > MAX_HISTORY {
+            self.undo_stack.pop_front();
+        }
+        Ok(())
+    }
+
+    pub fn undo(&mut self, project: &mut Project) -> bool {
+        let Some(mut cmd) = self.undo_stack.pop_back() else {
+            return false;
+        };
+        cmd.revert(project);
+        self.redo_stack.push(cmd);
+        self.revision += 1;
+        true
+    }
+
+    pub fn redo(&mut self, project: &mut Project) -> Result<bool, EditError> {
+        let Some(mut cmd) = self.redo_stack.pop() else {
+            return Ok(false);
+        };
+        if let Err(e) = cmd.apply(project) {
+            self.redo_stack.push(cmd);
+            return Err(e);
+        }
+        self.undo_stack.push_back(cmd);
+        while self.undo_stack.len() > MAX_HISTORY {
+            self.undo_stack.pop_front();
+        }
+        self.revision += 1;
+        Ok(true)
+    }
+
+    pub fn clear(&mut self) {
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.revision = self.revision.wrapping_add(1);
+    }
+}
+
+pub(super) fn ensure_unlocked(timeline: &Timeline, track_id: TrackId) -> Result<(), EditError> {
+    let trk = timeline
+        .find_track(track_id)
+        .ok_or(EditError::TrackNotFound(track_id))?;
+    if trk.locked {
+        return Err(EditError::TrackLocked(track_id));
+    }
+    Ok(())
+}
+
+pub(super) fn expand_linked(
+    timeline: &Timeline,
+    ids: &[ClipId],
+    unlinked: bool,
+) -> Result<Vec<ClipId>, EditError> {
+    let mut set = BTreeSet::new();
+    for &id in ids {
+        let (_, clip) = timeline.find_clip(id).ok_or(EditError::ClipNotFound(id))?;
+        set.insert(id);
+        if !unlinked && let Some(link) = clip.link {
+            for (_, linked_id) in timeline.linked_clip_ids(link) {
+                set.insert(linked_id);
+            }
+        }
+    }
+    Ok(set.into_iter().collect())
+}
+
+pub(super) fn prune_invalid_transitions_on_track(
+    track: &mut Track,
+    pool: &crate::media::MediaPool,
+) {
+    track.remove_broken_transitions();
+    track.transitions.retain(|tr| {
+        let Some(li) = track.clips.iter().position(|c| c.id == tr.left) else {
+            return false;
+        };
+        let Some(right) = track.clips.get(li + 1) else {
+            return false;
+        };
+        if right.id != tr.right || tr.duration.0 <= 0 {
+            return false;
+        }
+        let left = &track.clips[li];
+        let Some(la) = pool.get(left.source) else {
+            return false;
+        };
+        let Some(ra) = pool.get(right.source) else {
+            return false;
+        };
+        let lh = tr.left_half();
+        let rh = tr.right_half();
+        if lh > left.duration || rh > right.duration {
+            return false;
+        }
+        if !la.is_image && left.source_end() + rh.scale(left.speed) > la.duration {
+            return false;
+        }
+        if !ra.is_image && right.source_in < lh.scale(right.speed) {
+            return false;
+        }
+        true
+    });
+
+    if track.transitions.len() > 1 {
+        let clips = &track.clips;
+        let mut with_spans: Vec<_> = track
+            .transitions
+            .drain(..)
+            .filter_map(|tr| {
+                let li = clips.iter().position(|c| c.id == tr.left)?;
+                let (start, end) = tr.span_at_junction(clips[li].timeline_end());
+                Some((start, end, tr))
+            })
+            .collect();
+        with_spans.sort_by_key(|(start, _, _)| *start);
+        let mut prev: Option<(crate::time::Time, crate::time::Time)> = None;
+        for (cur_start, cur_end, tr) in with_spans {
+            if let Some((prev_start, prev_end)) = prev
+                && (cur_start < prev_end || cur_start == prev_start)
+            {
+                continue;
+            }
+            prev = Some((cur_start, cur_end));
+            track.transitions.push(tr);
+        }
+    }
+}

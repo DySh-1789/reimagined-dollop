@@ -67,7 +67,7 @@ impl WaveformPeaks {
         let total_frames = interleaved_stereo.len() / 2;
         let mut peaks = Vec::with_capacity(total_frames.div_ceil(spp));
 
-        for chunk in interleaved_stereo.chunks(spp * 2) {
+        for chunk in interleaved_stereo[..total_frames * 2].chunks(spp * 2) {
             let mut min_v = 0.0_f32;
             let mut max_v = 0.0_f32;
             let mut first = true;
@@ -143,6 +143,10 @@ impl WaveformPeaks {
         for i in 0..bins {
             let t0 = start_sec + span * (i as f64 * inv_bins);
             let t1 = start_sec + span * ((i + 1) as f64 * inv_bins);
+            if t1 <= 0.0 {
+                out.push((0.0, 0.0));
+                continue;
+            }
             let p0 = ((t0 * level_per_sec).floor().max(0.0) as usize).min(src_len);
             let p1 = ((t1 * level_per_sec).ceil().max(0.0) as usize)
                 .clamp(p0.saturating_add(1).min(src_len), src_len);

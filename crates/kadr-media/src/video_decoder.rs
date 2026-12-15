@@ -225,6 +225,7 @@ impl VideoDecoder {
         self.hw_state = None;
         self.hw_silent_cpu_fallback = false;
         self.hw_transfer_failed = false;
+        self.sw_transfer_frame = frame::Video::empty();
         self.gop_buffer.clear();
         self.gop_bytes = 0;
         self.gop_range = None;
@@ -301,7 +302,7 @@ impl VideoDecoder {
             let seek_us = Time(kf_target.0.saturating_add(self.pts_index.pts_offset.0))
                 .to_micros()
                 .saturating_add(2);
-            let _ = self.ictx.seek(seek_us, ..seek_us);
+            crate::seek_with_fallback(&mut self.ictx, seek_us);
             self.decoder.flush();
             self.gop_buffer.clear();
             self.gop_bytes = 0;
@@ -661,6 +662,7 @@ fn convert_ff_frame_fields(
                 None => true,
             };
             if needs_rebuild {
+                *scaled_yuv = frame::Video::empty();
                 let flags = if eff_div > 1 {
                     software::scaling::Flags::FAST_BILINEAR
                 } else {
@@ -1071,11 +1073,11 @@ impl VideoDecoderWorker {
                             if *backend_bg.read() != cur_backend {
                                 *backend_bg.write() = cur_backend;
                             }
-                            if cancel_bg.load(Ordering::Acquire) {
-                                return;
-                            }
                             let inserted = {
                                 let mut c = cache.lock();
+                                if cancel_bg.load(Ordering::Acquire) {
+                                    return;
+                                }
                                 c.insert_if_epoch(cache_epoch, media_id, frame)
                             };
                             if inserted && is_urgent {

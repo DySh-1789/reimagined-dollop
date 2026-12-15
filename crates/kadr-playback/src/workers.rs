@@ -32,6 +32,7 @@ pub(crate) fn spawn_reaper_thread() -> (mpsc::Sender<VideoDecoderWorker>, Option
 pub(crate) fn spawn_image_loader_thread(
     image_cache: Arc<Mutex<ImageCache>>,
     loading_images: Arc<Mutex<HashMap<MediaId, u64>>>,
+    failed_images: Arc<Mutex<HashSet<MediaId>>>,
     project: Arc<RwLock<Arc<Project>>>,
     cache_epoch: Arc<AtomicU64>,
     repaint: RepaintCallback,
@@ -44,6 +45,7 @@ pub(crate) fn spawn_image_loader_thread(
                 rx,
                 image_cache,
                 loading_images,
+                failed_images,
                 project,
                 cache_epoch,
                 repaint,
@@ -57,28 +59,37 @@ fn run_image_loader_loop(
     rx: mpsc::Receiver<ImageLoadReq>,
     image_cache: Arc<Mutex<ImageCache>>,
     loading_images: Arc<Mutex<HashMap<MediaId, u64>>>,
+    failed_images: Arc<Mutex<HashSet<MediaId>>>,
     project: Arc<RwLock<Arc<Project>>>,
     cache_epoch: Arc<AtomicU64>,
     repaint: RepaintCallback,
 ) {
     while let Ok(req) = rx.recv() {
-        if cache_epoch.load(Ordering::Acquire) == req.epoch
-            && let Ok(vf) = load_image_frame_capped(&req.path, req.max_w, req.max_h)
-        {
-            let still_used = cache_epoch.load(Ordering::Acquire) == req.epoch && {
-                let p = project.read();
-                p.media.get(req.media_id).is_some()
-                    && p.timeline
-                        .video_tracks
-                        .iter()
-                        .any(|t| t.clips.iter().any(|c| c.source == req.media_id))
-            };
-            if still_used {
-                let mut cache = image_cache.lock();
-                if cache_epoch.load(Ordering::Acquire) == req.epoch {
-                    cache.insert(req.media_id, vf);
-                    drop(cache);
-                    (repaint)();
+        if cache_epoch.load(Ordering::Acquire) == req.epoch {
+            match load_image_frame_capped(&req.path, req.max_w, req.max_h) {
+                Ok(vf) => {
+                    let still_used = cache_epoch.load(Ordering::Acquire) == req.epoch && {
+                        let p = project.read();
+                        p.media.get(req.media_id).is_some()
+                            && p.timeline
+                                .video_tracks
+                                .iter()
+                                .any(|t| t.clips.iter().any(|c| c.source == req.media_id))
+                    };
+                    if still_used {
+                        let mut cache = image_cache.lock();
+                        if cache_epoch.load(Ordering::Acquire) == req.epoch {
+                            cache.insert(req.media_id, vf);
+                            drop(cache);
+                            (repaint)();
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("image load failed for {}: {e}", req.path.display());
+                    if cache_epoch.load(Ordering::Acquire) == req.epoch {
+                        failed_images.lock().insert(req.media_id);
+                    }
                 }
             }
         }
@@ -136,7 +147,6 @@ fn is_audio_media_used(project: &RwLock<Arc<Project>>, media_id: MediaId) -> boo
 
 fn run_audio_decode_loop(shared: Arc<AudioSharedState>) {
     let mut decoders: HashMap<MediaId, (StreamingAudioDecoder, u64)> = HashMap::new();
-    let mut failed_media: HashSet<MediaId> = HashSet::new();
     let mut dec_tick: u64 = 0;
 
     loop {
@@ -149,12 +159,12 @@ fn run_audio_decode_loop(shared: Arc<AudioSharedState>) {
                 if st.clear_all {
                     st.clear_all = false;
                     decoders.clear();
-                    failed_media.clear();
+                    shared.failed_audio.write().clear();
                 }
                 if let Some(keep) = st.retain_media.take() {
                     decoders.retain(|id, _| keep.contains(id));
                     // Reset failed cache on project sync so relocated media retries cleanly.
-                    failed_media.clear();
+                    shared.failed_audio.write().clear();
                 }
                 if let Some(r) = st.pending.pop_front() {
                     break r;
@@ -167,13 +177,17 @@ fn run_audio_decode_loop(shared: Arc<AudioSharedState>) {
         // Discard stale requests whose epoch predates `release_caches_for_export` BEFORE
         // opening any decoder or touching `audio_chunks`.
         if shared.cache_epoch.load(Ordering::Acquire) != req.epoch {
-            shared.audio_dec_queue.state.lock().in_flight.remove(&key);
+            let mut st = shared.audio_dec_queue.state.lock();
+            if st.in_flight.get(&key).copied() == Some(req.epoch) {
+                st.in_flight.remove(&key);
+            }
             continue;
         }
         let already_cached = shared.audio_chunks.lock().contains(key);
-        if !already_cached && !failed_media.contains(&req.media_id) {
+        let is_failed = shared.failed_audio.read().contains(&req.media_id);
+        if !already_cached && !is_failed {
             if !req.path.exists() {
-                failed_media.insert(req.media_id);
+                shared.failed_audio.write().insert(req.media_id);
             } else if is_audio_media_used(&shared.project, req.media_id) {
                 dec_tick = dec_tick.wrapping_add(1);
                 let cap = shared.max_audio_decoders.load(Ordering::Relaxed).max(1);
@@ -209,7 +223,7 @@ fn run_audio_decode_loop(shared: Arc<AudioSharedState>) {
                                 "audio decode open failed for {}: {e}",
                                 req.path.display()
                             );
-                            failed_media.insert(req.media_id);
+                            shared.failed_audio.write().insert(req.media_id);
                         }
                     }
                 }
@@ -228,7 +242,10 @@ fn run_audio_decode_loop(shared: Arc<AudioSharedState>) {
             }
         }
 
-        shared.audio_dec_queue.state.lock().in_flight.remove(&key);
+        let mut st = shared.audio_dec_queue.state.lock();
+        if st.in_flight.get(&key).copied() == Some(req.epoch) {
+            st.in_flight.remove(&key);
+        }
     }
 }
 
@@ -284,6 +301,9 @@ fn run_audio_feed_loop(shared: Arc<AudioSharedState>, mut prod: rtrb::Producer<f
                                 "audio sink flush_gate timed out after {}ms (device stalled/disconnected); releasing barrier",
                                 FLUSH_GATE_TIMEOUT.as_millis()
                             );
+                            if let Some(failed) = &shared.stream_failed {
+                                failed.store(true, Ordering::Release);
+                            }
                             ack_gen.fetch_max(sg, Ordering::AcqRel);
                             flush_wait = None;
                         } else {
@@ -325,7 +345,9 @@ fn run_audio_feed_loop(shared: Arc<AudioSharedState>, mut prod: rtrb::Producer<f
                         return false;
                     }
                     let first_c = s_min / chunk_frames as u64;
-                    let last_c = (s_min + win_frames as u64 - 1) / chunk_frames as u64;
+                    let last_c = (s_min.saturating_add(win_frames as u64 - 1)
+                        / chunk_frames as u64)
+                        .min(first_c.saturating_add(6));
                     let max_chunk = proj
                         .media
                         .get(media_id)
@@ -378,17 +400,27 @@ fn run_audio_feed_loop(shared: Arc<AudioSharedState>, mut prod: rtrb::Producer<f
                 },
                 &mut mix_buf,
             );
-            for &(media_id, chunk_idx) in &missing_keys {
-                if let Some(asset) = proj.media.get(media_id)
-                    && let Some(a) = &asset.audio
-                {
-                    to_enqueue.push(AudioChunkReq {
-                        media_id,
-                        path: asset.path.clone(),
-                        stream_index: a.stream_index.0,
-                        chunk_idx,
-                        epoch: epoch_before,
-                    });
+            if clip_scratch.capacity() > 65_536 {
+                clip_scratch.clear();
+                clip_scratch.shrink_to(16_384);
+            }
+            if !missing_keys.is_empty() {
+                let failed = shared.failed_audio.read();
+                for &(media_id, chunk_idx) in &missing_keys {
+                    if failed.contains(&media_id) {
+                        continue;
+                    }
+                    if let Some(asset) = proj.media.get(media_id)
+                        && let Some(a) = &asset.audio
+                    {
+                        to_enqueue.push(AudioChunkReq {
+                            media_id,
+                            path: asset.path.clone(),
+                            stream_index: a.stream_index.0,
+                            chunk_idx,
+                            epoch: epoch_before,
+                        });
+                    }
                 }
             }
         }
@@ -420,6 +452,9 @@ fn run_audio_feed_loop(shared: Arc<AudioSharedState>, mut prod: rtrb::Producer<f
             )
             .is_err()
         {
+            continue;
+        }
+        if shared.reset_generation.load(Ordering::Acquire) != gen_before {
             continue;
         }
         if let Ok(mut chunk) = prod.write_chunk(AUDIO_FEED_BLOCK_FRAMES * 2) {
