@@ -12,7 +12,8 @@ fn resolve_channel_layout(layout: ChannelLayout, channels: u16) -> ChannelLayout
 }
 
 /// Streams resampled interleaved stereo `f32` chunks at `target_rate` to `on_chunk` without
-/// buffering the entire audio file in RAM.
+/// buffering the entire audio file in RAM. Prepends leading silence when the audio stream starts
+/// after the container origin so full-stream reads and waveforms align with `StreamingAudioDecoder`.
 pub fn decode_audio_streaming<F>(
     path: &Path,
     stream_index: usize,
@@ -24,9 +25,11 @@ where
 {
     crate::init();
     let mut ictx = format::input(path)?;
+    let origin = crate::ts::resolve_container_origin(path, &ictx, stream_index);
     let stream = ictx
         .stream(stream_index)
         .ok_or(MediaError::InvalidStream(stream_index))?;
+    let time_base = stream.time_base();
     let mut decoder = codec::context::Context::from_parameters(stream.parameters())?
         .decoder()
         .audio()?;
@@ -48,11 +51,14 @@ where
     let mut dst_cap: usize = 0;
     let mut dst_frame = frame::Audio::empty();
     let mut pkt = ffmpeg_next::Packet::empty();
+    let mut leading_synced = false;
+    let mut last_pkt_ts: Option<i64> = None;
 
     while crate::read_packet(&mut ictx, &mut pkt).is_ok() {
         if pkt.stream() != stream_index {
             continue;
         }
+        last_pkt_ts = pkt.pts().or_else(|| pkt.dts());
         if decoder.send_packet(&pkt).is_err() {
             continue;
         }
@@ -67,6 +73,10 @@ where
             target_rate,
             ChannelLayout::STEREO,
             2,
+            time_base,
+            origin,
+            &mut leading_synced,
+            last_pkt_ts,
             &mut on_chunk,
         );
     }
@@ -83,6 +93,10 @@ where
         target_rate,
         ChannelLayout::STEREO,
         2,
+        time_base,
+        origin,
+        &mut leading_synced,
+        last_pkt_ts,
         &mut on_chunk,
     );
 
@@ -123,9 +137,11 @@ where
     }
     crate::init();
     let mut ictx = format::input(path)?;
+    let origin = crate::ts::resolve_container_origin(path, &ictx, stream_index);
     let stream = ictx
         .stream(stream_index)
         .ok_or(MediaError::InvalidStream(stream_index))?;
+    let time_base = stream.time_base();
     let mut decoder = codec::context::Context::from_parameters(stream.parameters())?
         .decoder()
         .audio()?;
@@ -147,6 +163,8 @@ where
     let mut dst_cap: usize = 0;
     let mut dst_frame = frame::Audio::empty();
     let mut pkt = ffmpeg_next::Packet::empty();
+    let mut leading_synced = false;
+    let mut last_pkt_ts: Option<i64> = None;
     let mut emit = |samples: &[f32]| on_chunk(native_rate, samples);
 
     while crate::read_packet(&mut ictx, &mut pkt).is_ok() {
@@ -156,6 +174,7 @@ where
         if pkt.stream() != stream_index {
             continue;
         }
+        last_pkt_ts = pkt.pts().or_else(|| pkt.dts());
         if decoder.send_packet(&pkt).is_err() {
             continue;
         }
@@ -170,6 +189,10 @@ where
             native_rate,
             ChannelLayout::MONO,
             1,
+            time_base,
+            origin,
+            &mut leading_synced,
+            last_pkt_ts,
             &mut emit,
         );
     }
@@ -186,6 +209,10 @@ where
         native_rate,
         ChannelLayout::MONO,
         1,
+        time_base,
+        origin,
+        &mut leading_synced,
+        last_pkt_ts,
         &mut emit,
     );
 
@@ -255,11 +282,43 @@ fn drain_audio_frames<F>(
     target_rate: u32,
     out_layout: ChannelLayout,
     out_channels: usize,
+    time_base: ffmpeg_next::Rational,
+    origin: Time,
+    leading_synced: &mut bool,
+    last_pkt_ts: Option<i64>,
     on_chunk: &mut F,
 ) where
     F: FnMut(&[f32]),
 {
     while decoder.receive_frame(in_frame).is_ok() {
+        if !*leading_synced {
+            *leading_synced = true;
+            if let Some(raw_pts) = in_frame
+                .timestamp()
+                .or_else(|| in_frame.pts())
+                .or(last_pkt_ts)
+            {
+                let rel = Time(
+                    crate::ts::ff_ts_to_time(raw_pts, time_base)
+                        .0
+                        .saturating_sub(origin.0),
+                );
+                if rel.0 > 0 {
+                    // Cap leading silence pad to 60s to protect against corrupt metadata spikes.
+                    let pad_frames = ((rel.as_secs_f64() * target_rate as f64).round() as usize)
+                        .min(target_rate as usize * 60);
+                    if pad_frames > 0 {
+                        let zeros = [0.0_f32; 4096];
+                        let mut rem_samples = pad_frames.saturating_mul(out_channels);
+                        while rem_samples > 0 {
+                            let n = rem_samples.min(zeros.len());
+                            on_chunk(&zeros[..n]);
+                            rem_samples -= n;
+                        }
+                    }
+                }
+            }
+        }
         let frame_layout =
             if !in_frame.channel_layout().is_empty() && in_frame.channel_layout().channels() > 0 {
                 in_frame.channel_layout()
@@ -375,7 +434,7 @@ impl StreamingAudioDecoder {
     pub fn open(path: &Path, stream_index: usize, target_rate: u32) -> Result<Self, MediaError> {
         crate::init();
         let mut ictx = format::input(path)?;
-        let pts_offset = crate::ts::container_start_time(&ictx).unwrap_or(Time::ZERO);
+        let pts_offset = crate::ts::resolve_container_origin(path, &ictx, stream_index);
         let stream = ictx
             .stream(stream_index)
             .ok_or(MediaError::InvalidStream(stream_index))?;
@@ -434,9 +493,7 @@ impl StreamingAudioDecoder {
         let target_us = ((target_frame as f64 / self.target_rate as f64) * 1_000_000.0) as i64;
         // Seek ~200 ms early so codec preroll / frame priming settles before target_frame.
         let rel_seek_us = target_us.saturating_sub(200_000).max(0);
-        let container_seek_us = rel_seek_us
-            .saturating_add(self.pts_offset.to_micros())
-            .max(0);
+        let container_seek_us = rel_seek_us.saturating_add(self.pts_offset.to_micros());
         let _ = self.ictx.seek(container_seek_us, ..container_seek_us);
         self.decoder.flush();
         if let Ok(r) = software::resampling::Context::get(
@@ -522,7 +579,9 @@ impl StreamingAudioDecoder {
                     .or(self.last_pkt_ts);
                 if let Some(raw_pts) = raw_pts {
                     let t = Time(
-                        crate::ts::ff_ts_to_time(raw_pts, self.time_base).0 - self.pts_offset.0,
+                        crate::ts::ff_ts_to_time(raw_pts, self.time_base)
+                            .0
+                            .saturating_sub(self.pts_offset.0),
                     );
                     let frame_pos = (t.as_secs_f64() * self.target_rate as f64).round() as i64;
                     self.buf_start_frame = frame_pos;

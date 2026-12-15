@@ -44,11 +44,86 @@ pub trait Command: Send + std::fmt::Debug {
     fn apply(&mut self, project: &mut Project) -> Result<(), EditError>;
     fn revert(&mut self, project: &mut Project);
     fn label(&self) -> &str;
+    /// Returns `true` for commands that only mutate clip visual/audio properties without
+    /// altering timeline structure or clip timing (enables fast playback property sync).
+    fn is_clip_props_only(&self) -> bool {
+        false
+    }
     /// Optional coalescing for continuous UI drags (e.g. inspector sliders).
     fn try_merge(&mut self, _next: &mut dyn Command) -> bool {
         false
     }
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any;
+}
+
+/// Compact per-track undo delta storing only the tracks and markers actually modified by a command,
+/// avoiding full `Timeline::clone()` memory amplification across `MAX_HISTORY` entries.
+#[derive(Debug, Clone)]
+struct TimelineDelta {
+    video_tracks: Vec<(usize, Track)>,
+    audio_tracks: Vec<(usize, Track)>,
+    markers: Option<Vec<Marker>>,
+}
+
+impl TimelineDelta {
+    /// Captures only the tracks and markers from `before` that differ from `after`.
+    fn from_diff(before: Timeline, after: &Timeline) -> Self {
+        let video_tracks = before
+            .video_tracks
+            .into_iter()
+            .enumerate()
+            .filter(|(i, t)| after.video_tracks.get(*i) != Some(t))
+            .collect();
+        let audio_tracks = before
+            .audio_tracks
+            .into_iter()
+            .enumerate()
+            .filter(|(i, t)| after.audio_tracks.get(*i) != Some(t))
+            .collect();
+        let markers = (before.markers != after.markers).then_some(before.markers);
+        Self {
+            video_tracks,
+            audio_tracks,
+            markers,
+        }
+    }
+
+    /// Captures the subset of `source` matching the track/marker slots touched by `mask`.
+    fn capture_matching(source: &Timeline, mask: &TimelineDelta) -> Self {
+        let video_tracks = mask
+            .video_tracks
+            .iter()
+            .filter_map(|(i, _)| source.video_tracks.get(*i).cloned().map(|t| (*i, t)))
+            .collect();
+        let audio_tracks = mask
+            .audio_tracks
+            .iter()
+            .filter_map(|(i, _)| source.audio_tracks.get(*i).cloned().map(|t| (*i, t)))
+            .collect();
+        let markers = mask.markers.as_ref().map(|_| source.markers.clone());
+        Self {
+            video_tracks,
+            audio_tracks,
+            markers,
+        }
+    }
+
+    /// Applies saved tracks and markers back onto `timeline`.
+    fn restore(self, timeline: &mut Timeline) {
+        for (i, t) in self.video_tracks {
+            if let Some(slot) = timeline.video_tracks.get_mut(i) {
+                *slot = t;
+            }
+        }
+        for (i, t) in self.audio_tracks {
+            if let Some(slot) = timeline.audio_tracks.get_mut(i) {
+                *slot = t;
+            }
+        }
+        if let Some(markers) = self.markers {
+            timeline.markers = markers;
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -262,14 +337,14 @@ impl Command for ImportMedia {
 #[derive(Debug)]
 pub struct AddClips {
     pub placements: Vec<(TrackId, Clip)>,
-    prev_timeline: Option<Timeline>,
+    prev_delta: Option<TimelineDelta>,
 }
 
 impl AddClips {
     pub fn new(placements: Vec<(TrackId, Clip)>) -> Self {
         Self {
             placements,
-            prev_timeline: None,
+            prev_delta: None,
         }
     }
 }
@@ -296,13 +371,13 @@ impl Command for AddClips {
             project.timeline = backup;
             return Err(EditError::ProjectValidation(msg));
         }
-        self.prev_timeline = Some(backup);
+        self.prev_delta = Some(TimelineDelta::from_diff(backup, &project.timeline));
         Ok(())
     }
 
     fn revert(&mut self, project: &mut Project) {
-        if let Some(prev) = self.prev_timeline.take() {
-            project.timeline = prev;
+        if let Some(delta) = self.prev_delta.take() {
+            delta.restore(&mut project.timeline);
         }
     }
 
@@ -323,7 +398,7 @@ impl Command for AddClips {
 pub struct RemoveClips {
     pub clip_ids: Vec<ClipId>,
     pub unlinked: bool,
-    prev_timeline: Option<Timeline>,
+    prev_delta: Option<TimelineDelta>,
 }
 
 impl RemoveClips {
@@ -331,7 +406,7 @@ impl RemoveClips {
         Self {
             clip_ids,
             unlinked,
-            prev_timeline: None,
+            prev_delta: None,
         }
     }
 }
@@ -360,13 +435,13 @@ impl Command for RemoveClips {
             project.timeline = backup;
             return Err(e.into());
         }
-        self.prev_timeline = Some(backup);
+        self.prev_delta = Some(TimelineDelta::from_diff(backup, &project.timeline));
         Ok(())
     }
 
     fn revert(&mut self, project: &mut Project) {
-        if let Some(prev) = self.prev_timeline.take() {
-            project.timeline = prev;
+        if let Some(delta) = self.prev_delta.take() {
+            delta.restore(&mut project.timeline);
         }
     }
 
@@ -394,7 +469,7 @@ pub struct ClipMove {
 pub struct MoveClips {
     pub moves: Vec<ClipMove>,
     pub unlinked: bool,
-    prev_timeline: Option<Timeline>,
+    prev_delta: Option<TimelineDelta>,
 }
 
 impl MoveClips {
@@ -402,7 +477,7 @@ impl MoveClips {
         Self {
             moves,
             unlinked,
-            prev_timeline: None,
+            prev_delta: None,
         }
     }
 }
@@ -528,13 +603,13 @@ impl Command for MoveClips {
             project.timeline = backup;
             return Err(e.into());
         }
-        self.prev_timeline = Some(backup);
+        self.prev_delta = Some(TimelineDelta::from_diff(backup, &project.timeline));
         Ok(())
     }
 
     fn revert(&mut self, project: &mut Project) {
-        if let Some(prev) = self.prev_timeline.take() {
-            project.timeline = prev;
+        if let Some(delta) = self.prev_delta.take() {
+            delta.restore(&mut project.timeline);
         }
     }
 
@@ -563,7 +638,7 @@ pub struct TrimClip {
     pub edge: TrimEdge,
     pub delta: Time,
     pub unlinked: bool,
-    prev_timeline: Option<Timeline>,
+    prev_delta: Option<TimelineDelta>,
 }
 
 impl TrimClip {
@@ -573,7 +648,7 @@ impl TrimClip {
             edge,
             delta,
             unlinked,
-            prev_timeline: None,
+            prev_delta: None,
         }
     }
 }
@@ -617,13 +692,13 @@ impl Command for TrimClip {
             project.timeline = backup;
             return Err(e.into());
         }
-        self.prev_timeline = Some(backup);
+        self.prev_delta = Some(TimelineDelta::from_diff(backup, &project.timeline));
         Ok(())
     }
 
     fn revert(&mut self, project: &mut Project) {
-        if let Some(prev) = self.prev_timeline.take() {
-            project.timeline = prev;
+        if let Some(delta) = self.prev_delta.take() {
+            delta.restore(&mut project.timeline);
         }
     }
 
@@ -645,8 +720,8 @@ pub struct SplitAt {
     pub clip_id: ClipId,
     pub at: Time,
     pub unlinked: bool,
-    prev_timeline: Option<Timeline>,
-    after_timeline: Option<Timeline>,
+    prev_delta: Option<TimelineDelta>,
+    after_delta: Option<TimelineDelta>,
 }
 
 impl SplitAt {
@@ -655,17 +730,17 @@ impl SplitAt {
             clip_id,
             at,
             unlinked,
-            prev_timeline: None,
-            after_timeline: None,
+            prev_delta: None,
+            after_delta: None,
         }
     }
 }
 
 impl Command for SplitAt {
     fn apply(&mut self, project: &mut Project) -> Result<(), EditError> {
-        if let Some(after) = &self.after_timeline {
-            self.prev_timeline = Some(project.timeline.clone());
-            project.timeline = after.clone();
+        if let Some(after) = &self.after_delta {
+            self.prev_delta = Some(TimelineDelta::capture_matching(&project.timeline, after));
+            after.clone().restore(&mut project.timeline);
             return Ok(());
         }
 
@@ -757,14 +832,18 @@ impl Command for SplitAt {
             project.timeline = backup;
             return Err(e.into());
         }
-        self.after_timeline = Some(project.timeline.clone());
-        self.prev_timeline = Some(backup);
+        let prev_delta = TimelineDelta::from_diff(backup, &project.timeline);
+        self.after_delta = Some(TimelineDelta::capture_matching(
+            &project.timeline,
+            &prev_delta,
+        ));
+        self.prev_delta = Some(prev_delta);
         Ok(())
     }
 
     fn revert(&mut self, project: &mut Project) {
-        if let Some(prev) = self.prev_timeline.take() {
-            project.timeline = prev;
+        if let Some(delta) = self.prev_delta.take() {
+            delta.restore(&mut project.timeline);
         }
     }
 
@@ -788,7 +867,7 @@ pub struct AddTransition {
     pub right: ClipId,
     pub kind: TransitionKind,
     pub duration: Time,
-    prev_timeline: Option<Timeline>,
+    prev_delta: Option<TimelineDelta>,
     pub created_id: Option<TransitionId>,
 }
 
@@ -806,7 +885,7 @@ impl AddTransition {
             right,
             kind,
             duration,
-            prev_timeline: None,
+            prev_delta: None,
             created_id: None,
         }
     }
@@ -857,13 +936,13 @@ impl Command for AddTransition {
             project.timeline = backup;
             return Err(e.into());
         }
-        self.prev_timeline = Some(backup);
+        self.prev_delta = Some(TimelineDelta::from_diff(backup, &project.timeline));
         Ok(())
     }
 
     fn revert(&mut self, project: &mut Project) {
-        if let Some(prev) = self.prev_timeline.take() {
-            project.timeline = prev;
+        if let Some(delta) = self.prev_delta.take() {
+            delta.restore(&mut project.timeline);
         }
     }
 
@@ -880,7 +959,7 @@ impl Command for AddTransition {
 pub struct RemoveTransition {
     pub track_id: TrackId,
     pub transition_id: TransitionId,
-    prev_timeline: Option<Timeline>,
+    prev_delta: Option<TimelineDelta>,
 }
 
 impl RemoveTransition {
@@ -888,7 +967,7 @@ impl RemoveTransition {
         Self {
             track_id,
             transition_id,
-            prev_timeline: None,
+            prev_delta: None,
         }
     }
 }
@@ -906,13 +985,13 @@ impl Command for RemoveTransition {
         if trk.transitions.len() == before {
             return Err(EditError::TransitionNotFound(self.transition_id));
         }
-        self.prev_timeline = Some(backup);
+        self.prev_delta = Some(TimelineDelta::from_diff(backup, &project.timeline));
         Ok(())
     }
 
     fn revert(&mut self, project: &mut Project) {
-        if let Some(prev) = self.prev_timeline.take() {
-            project.timeline = prev;
+        if let Some(delta) = self.prev_delta.take() {
+            delta.restore(&mut project.timeline);
         }
     }
 
@@ -1114,6 +1193,10 @@ impl Command for SetClipProps {
         "Edit Clip Properties"
     }
 
+    fn is_clip_props_only(&self) -> bool {
+        true
+    }
+
     fn try_merge(&mut self, next: &mut dyn Command) -> bool {
         let Some(k) = self.merge_key else {
             return false;
@@ -1190,7 +1273,7 @@ impl Command for AddTrack {
 pub struct RemoveTrack {
     pub track_id: TrackId,
     removed: Option<(TrackKind, usize, Track)>,
-    removed_markers: Vec<Marker>,
+    removed_markers: Vec<(usize, Marker)>,
 }
 
 impl RemoveTrack {
@@ -1243,8 +1326,9 @@ impl Command for RemoveTrack {
             .timeline
             .markers
             .iter()
-            .filter(|m| m.clip_id.is_some_and(|cid| removed_clip_ids.contains(&cid)))
-            .cloned()
+            .enumerate()
+            .filter(|(_, m)| m.clip_id.is_some_and(|cid| removed_clip_ids.contains(&cid)))
+            .map(|(i, m)| (i, m.clone()))
             .collect();
         project.timeline.prune_orphan_clip_markers();
         self.removed = Some(removed_entry);
@@ -1257,9 +1341,9 @@ impl Command for RemoveTrack {
                 TrackKind::Video => project.timeline.video_tracks.insert(idx, trk),
                 TrackKind::Audio => project.timeline.audio_tracks.insert(idx, trk),
             }
-            if !self.removed_markers.is_empty() {
-                project.timeline.markers.append(&mut self.removed_markers);
-                project.timeline.markers.sort_by_key(|m| m.time);
+            for (orig_idx, marker) in self.removed_markers.drain(..) {
+                let pos = orig_idx.min(project.timeline.markers.len());
+                project.timeline.markers.insert(pos, marker);
             }
         }
     }
@@ -1532,7 +1616,7 @@ impl Command for RelocateMedia {
 pub struct RippleDelete {
     pub clip_ids: Vec<ClipId>,
     pub unlinked: bool,
-    prev_timeline: Option<Timeline>,
+    prev_delta: Option<TimelineDelta>,
 }
 
 impl RippleDelete {
@@ -1540,7 +1624,7 @@ impl RippleDelete {
         Self {
             clip_ids,
             unlinked,
-            prev_timeline: None,
+            prev_delta: None,
         }
     }
 }
@@ -1671,13 +1755,13 @@ impl Command for RippleDelete {
             project.timeline = backup;
             return Err(e.into());
         }
-        self.prev_timeline = Some(backup);
+        self.prev_delta = Some(TimelineDelta::from_diff(backup, &project.timeline));
         Ok(())
     }
 
     fn revert(&mut self, project: &mut Project) {
-        if let Some(prev) = self.prev_timeline.take() {
-            project.timeline = prev;
+        if let Some(delta) = self.prev_delta.take() {
+            delta.restore(&mut project.timeline);
         }
     }
 
@@ -1702,7 +1786,7 @@ pub struct RippleTrim {
     pub edge: TrimEdge,
     pub delta: Time,
     pub unlinked: bool,
-    prev_timeline: Option<Timeline>,
+    prev_delta: Option<TimelineDelta>,
 }
 
 impl RippleTrim {
@@ -1712,7 +1796,7 @@ impl RippleTrim {
             edge,
             delta,
             unlinked,
-            prev_timeline: None,
+            prev_delta: None,
         }
     }
 }
@@ -1732,52 +1816,205 @@ impl Command for RippleTrim {
             }
         }
         let backup = project.timeline.clone();
+        let shift_per_target = match self.edge {
+            TrimEdge::Right => self.delta,
+            TrimEdge::Left => -self.delta,
+        };
 
+        // 1. Apply the edge trim directly to each target clip and compute initial per-clip
+        //    downstream ripple shifts on the tracks containing those targets.
+        let mut shifts: HashMap<ClipId, Time> = HashMap::new();
         for trk in project.timeline.all_tracks_mut() {
-            let indices: Vec<usize> = trk
-                .clips
-                .iter()
-                .enumerate()
-                .filter_map(|(i, c)| targets.contains(&c.id).then_some(i))
-                .collect();
-            if indices.is_empty() {
-                continue;
-            }
-            // Process right-to-left so cumulative downstream shifts apply accurately when
-            // multiple linked clips reside on the same track.
-            for idx in indices.into_iter().rev() {
-                let shift = match self.edge {
-                    TrimEdge::Right => {
-                        trk.clips[idx].duration += self.delta;
-                        self.delta
+            let mut cumulative = Time::ZERO;
+            for c in &mut trk.clips {
+                if targets.contains(&c.id) {
+                    if cumulative != Time::ZERO {
+                        shifts.insert(c.id, cumulative);
                     }
-                    TrimEdge::Left => {
-                        // Ripple trim on left edge trims head content and pulls/pushes the clip tail
-                        // + all downstream clips while keeping `timeline_start` anchored.
-                        let speed = trk.clips[idx].speed;
-                        trk.clips[idx].source_in += self.delta.scale(speed);
-                        trk.clips[idx].duration -= self.delta;
-                        -self.delta
+                    match self.edge {
+                        TrimEdge::Right => {
+                            c.duration += self.delta;
+                        }
+                        TrimEdge::Left => {
+                            let speed = c.speed;
+                            c.source_in += self.delta.scale(speed);
+                            c.duration -= self.delta;
+                        }
                     }
-                };
-                for c in &mut trk.clips[idx + 1..] {
-                    c.timeline_start += shift;
+                    cumulative += shift_per_target;
+                } else if cumulative != Time::ZERO {
+                    shifts.insert(c.id, cumulative);
                 }
             }
-            prune_invalid_transitions_on_track(trk, &project.media);
+        }
+
+        // 2. Collect surviving LinkId groups so linked downstream A/V clips stay synchronized.
+        let mut link_groups: HashMap<LinkId, Vec<(TrackId, ClipId)>> = HashMap::new();
+        if !self.unlinked {
+            for trk in project.timeline.all_tracks() {
+                for c in &trk.clips {
+                    if let Some(lid) = c.link {
+                        link_groups.entry(lid).or_default().push((trk.id, c.id));
+                    }
+                }
+            }
+        }
+
+        // 3. Propagate shifts across LinkId groups & resolve overlaps/locks via monotonic
+        //    fixed-point iteration for both pull-left (< 0) and push-right (> 0) trims.
+        if shift_per_target < Time::ZERO {
+            // Pull-left: propagate largest-magnitude negative shift across linked groups first.
+            if !self.unlinked {
+                for members in link_groups.values() {
+                    let min_s = members
+                        .iter()
+                        .filter_map(|(_, cid)| shifts.get(cid).copied())
+                        .min()
+                        .unwrap_or(Time::ZERO);
+                    if min_s < Time::ZERO {
+                        for &(trk_id, cid) in members {
+                            if project
+                                .timeline
+                                .find_track(trk_id)
+                                .is_some_and(|t| t.locked)
+                            {
+                                project.timeline = backup;
+                                return Err(EditError::TrackLocked(trk_id));
+                            }
+                            shifts.insert(cid, min_s);
+                        }
+                    }
+                }
+            }
+
+            // Monotonic clamp toward 0 so no clip becomes negative or overlaps its predecessor,
+            // while keeping every linked group on the exact same shift.
+            let mut changed = true;
+            while changed {
+                changed = false;
+                for trk in project.timeline.all_tracks() {
+                    let mut prev_new_end = Time::ZERO;
+                    for c in &trk.clips {
+                        let cur = shifts.get(&c.id).copied().unwrap_or(Time::ZERO);
+                        let min_start = prev_new_end;
+                        let candidate = c.timeline_start + cur;
+                        let clamped = if candidate < min_start {
+                            Time((min_start - c.timeline_start).0.min(0))
+                        } else {
+                            cur
+                        };
+                        if clamped != cur {
+                            shifts.insert(c.id, clamped);
+                            changed = true;
+                        }
+                        prev_new_end = (c.timeline_start + clamped) + c.duration;
+                    }
+                }
+                if !self.unlinked {
+                    for members in link_groups.values() {
+                        let least_neg = members
+                            .iter()
+                            .filter_map(|(_, cid)| shifts.get(cid).copied())
+                            .max()
+                            .unwrap_or(Time::ZERO);
+                        for &(_, cid) in members {
+                            let cur = shifts.get(&cid).copied().unwrap_or(Time::ZERO);
+                            if cur < least_neg {
+                                shifts.insert(cid, least_neg);
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            // Push-right: monotonically propagate positive shifts through LinkId groups and
+            // downstream track collisions until no overlaps remain.
+            let mut changed = true;
+            while changed {
+                changed = false;
+                if !self.unlinked {
+                    for members in link_groups.values() {
+                        let max_s = members
+                            .iter()
+                            .filter_map(|(_, cid)| shifts.get(cid).copied())
+                            .max()
+                            .unwrap_or(Time::ZERO);
+                        if max_s > Time::ZERO {
+                            for &(trk_id, cid) in members {
+                                let cur = shifts.get(&cid).copied().unwrap_or(Time::ZERO);
+                                if cur < max_s {
+                                    if project
+                                        .timeline
+                                        .find_track(trk_id)
+                                        .is_some_and(|t| t.locked)
+                                    {
+                                        project.timeline = backup;
+                                        return Err(EditError::TrackLocked(trk_id));
+                                    }
+                                    shifts.insert(cid, max_s);
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                let mut locked_track: Option<TrackId> = None;
+                for trk in project.timeline.all_tracks() {
+                    let mut prev_new_end = Time::ZERO;
+                    for c in &trk.clips {
+                        let mut cur = shifts.get(&c.id).copied().unwrap_or(Time::ZERO);
+                        let new_start = c.timeline_start + cur;
+                        if new_start < prev_new_end {
+                            if trk.locked {
+                                locked_track = Some(trk.id);
+                                break;
+                            }
+                            cur = prev_new_end - c.timeline_start;
+                            shifts.insert(c.id, cur);
+                            changed = true;
+                        }
+                        prev_new_end = (c.timeline_start + cur) + c.duration;
+                    }
+                    if locked_track.is_some() {
+                        break;
+                    }
+                }
+                if let Some(tid) = locked_track {
+                    project.timeline = backup;
+                    return Err(EditError::TrackLocked(tid));
+                }
+            }
+        }
+
+        // 4. Commit computed shifts and prune invalidated transitions.
+        for trk in project.timeline.all_tracks_mut() {
+            let mut track_touched = trk.clips.iter().any(|c| targets.contains(&c.id));
+            for c in &mut trk.clips {
+                if let Some(&s) = shifts.get(&c.id)
+                    && s != Time::ZERO
+                {
+                    c.timeline_start += s;
+                    track_touched = true;
+                }
+            }
+            if track_touched {
+                trk.sort_clips();
+                prune_invalid_transitions_on_track(trk, &project.media);
+            }
         }
 
         if let Err(e) = project.timeline.validate(&project.media) {
             project.timeline = backup;
             return Err(e.into());
         }
-        self.prev_timeline = Some(backup);
+        self.prev_delta = Some(TimelineDelta::from_diff(backup, &project.timeline));
         Ok(())
     }
 
     fn revert(&mut self, project: &mut Project) {
-        if let Some(prev) = self.prev_timeline.take() {
-            project.timeline = prev;
+        if let Some(delta) = self.prev_delta.take() {
+            delta.restore(&mut project.timeline);
         }
     }
 
@@ -1803,7 +2040,7 @@ pub struct RollingEdit {
     pub right_clip_id: ClipId,
     pub delta: Time,
     pub unlinked: bool,
-    prev_timeline: Option<Timeline>,
+    prev_delta: Option<TimelineDelta>,
 }
 
 impl RollingEdit {
@@ -1820,7 +2057,7 @@ impl RollingEdit {
             right_clip_id,
             delta,
             unlinked,
-            prev_timeline: None,
+            prev_delta: None,
         }
     }
 }
@@ -1902,13 +2139,13 @@ impl Command for RollingEdit {
             project.timeline = backup;
             return Err(e.into());
         }
-        self.prev_timeline = Some(backup);
+        self.prev_delta = Some(TimelineDelta::from_diff(backup, &project.timeline));
         Ok(())
     }
 
     fn revert(&mut self, project: &mut Project) {
-        if let Some(prev) = self.prev_timeline.take() {
-            project.timeline = prev;
+        if let Some(delta) = self.prev_delta.take() {
+            delta.restore(&mut project.timeline);
         }
     }
 
@@ -1932,7 +2169,7 @@ pub struct SlipClip {
     pub clip_id: ClipId,
     pub delta: Time,
     pub unlinked: bool,
-    prev_timeline: Option<Timeline>,
+    prev_delta: Option<TimelineDelta>,
 }
 
 impl SlipClip {
@@ -1941,7 +2178,7 @@ impl SlipClip {
             clip_id,
             delta,
             unlinked,
-            prev_timeline: None,
+            prev_delta: None,
         }
     }
 }
@@ -1977,13 +2214,13 @@ impl Command for SlipClip {
             project.timeline = backup;
             return Err(e.into());
         }
-        self.prev_timeline = Some(backup);
+        self.prev_delta = Some(TimelineDelta::from_diff(backup, &project.timeline));
         Ok(())
     }
 
     fn revert(&mut self, project: &mut Project) {
-        if let Some(prev) = self.prev_timeline.take() {
-            project.timeline = prev;
+        if let Some(delta) = self.prev_delta.take() {
+            delta.restore(&mut project.timeline);
         }
     }
 
@@ -2007,7 +2244,7 @@ pub struct SlideClip {
     pub clip_id: ClipId,
     pub delta: Time,
     pub unlinked: bool,
-    prev_timeline: Option<Timeline>,
+    prev_delta: Option<TimelineDelta>,
 }
 
 impl SlideClip {
@@ -2016,7 +2253,7 @@ impl SlideClip {
             clip_id,
             delta,
             unlinked,
-            prev_timeline: None,
+            prev_delta: None,
         }
     }
 }
@@ -2077,13 +2314,13 @@ impl Command for SlideClip {
             project.timeline = backup;
             return Err(e.into());
         }
-        self.prev_timeline = Some(backup);
+        self.prev_delta = Some(TimelineDelta::from_diff(backup, &project.timeline));
         Ok(())
     }
 
     fn revert(&mut self, project: &mut Project) {
-        if let Some(prev) = self.prev_timeline.take() {
-            project.timeline = prev;
+        if let Some(delta) = self.prev_delta.take() {
+            delta.restore(&mut project.timeline);
         }
     }
 

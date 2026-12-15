@@ -78,6 +78,7 @@ pub enum PaletteCommand {
     AddAudioTrack,
     ToggleUseProxies,
     ToggleHwDecode,
+    ToggleHwProxyEncode,
     ToggleSafeMargins,
     TogglePreviewGizmos,
     ResetAudioClipLed,
@@ -232,6 +233,12 @@ pub const PALETTE_ENTRIES: &[PaletteEntry] = &[
         cmd: PaletteCommand::ToggleHwDecode,
         en: "Toggle Hardware Video Decoding",
         ru: "Переключить аппаратное декодирование",
+        shortcut: "",
+    },
+    PaletteEntry {
+        cmd: PaletteCommand::ToggleHwProxyEncode,
+        en: "Toggle Hardware Proxy Encoding",
+        ru: "Переключить аппаратное кодирование прокси",
         shortcut: "",
     },
     PaletteEntry {

@@ -1,9 +1,31 @@
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 /// Floor of the dBFS meter display.
 pub const METER_MIN_DB: f32 = -60.0;
 /// Linear threshold considered clipping (`~0 dBFS`).
 pub const CLIP_THRESHOLD: f32 = 0.999;
+
+/// Bit 31 (IEEE-754 sign bit) stores the latched clip flag alongside non-negative `f32` hold levels.
+const CLIP_BIT: u32 = 0x8000_0000;
+const MAG_MASK: u32 = !CLIP_BIT;
+
+#[inline]
+fn pack_hold_and_clip(hold_l: f32, hold_r: f32, clipped_l: bool, clipped_r: bool) -> u64 {
+    let lo = (sanitize_level(hold_l).to_bits() & MAG_MASK) | if clipped_l { CLIP_BIT } else { 0 };
+    let hi = (sanitize_level(hold_r).to_bits() & MAG_MASK) | if clipped_r { CLIP_BIT } else { 0 };
+    (lo as u64) | ((hi as u64) << 32)
+}
+
+#[inline]
+fn unpack_hold_and_clip(packed: u64) -> (f32, f32, bool, bool) {
+    let lo = packed as u32;
+    let hi = (packed >> 32) as u32;
+    let hl = sanitize_level(f32::from_bits(lo & MAG_MASK));
+    let hr = sanitize_level(f32::from_bits(hi & MAG_MASK));
+    let cl = (lo & CLIP_BIT) != 0;
+    let cr = (hi & CLIP_BIT) != 0;
+    (hl, hr, cl, cr)
+}
 
 /// Converts linear amplitude (`>= 0.0`) to dBFS, clamped to `[METER_MIN_DB, 0.0]`.
 #[inline]
@@ -88,11 +110,9 @@ pub struct AudioMeterState {
     peak_r: AtomicU32,
     rms_l: AtomicU32,
     rms_r: AtomicU32,
-    hold_l: AtomicU32,
-    hold_r: AtomicU32,
-    clipped_l: AtomicBool,
-    clipped_r: AtomicBool,
-    reset_epoch: AtomicU32,
+    /// Packed `(hold_l | clip_l << 31, hold_r | clip_r << 31)` updated atomically via CAS so
+    /// concurrent UI `reset_clip()` calls have zero TOCTOU window.
+    hold_and_clip: AtomicU64,
 }
 
 impl Default for AudioMeterState {
@@ -109,11 +129,7 @@ impl AudioMeterState {
             peak_r: AtomicU32::new(zero),
             rms_l: AtomicU32::new(zero),
             rms_r: AtomicU32::new(zero),
-            hold_l: AtomicU32::new(zero),
-            hold_r: AtomicU32::new(zero),
-            clipped_l: AtomicBool::new(false),
-            clipped_r: AtomicBool::new(false),
-            reset_epoch: AtomicU32::new(0),
+            hold_and_clip: AtomicU64::new(0),
         }
     }
 
@@ -205,22 +221,24 @@ impl AudioMeterState {
         self.rms_l.store(next_rl.to_bits(), Ordering::Relaxed);
         self.rms_r.store(next_rr.to_bits(), Ordering::Relaxed);
 
-        // Snapshot reset_epoch before reading hold values so a concurrent UI `reset_clip()`
-        // cannot be clobbered by stale pre-reset peak-hold / clip values.
-        let epoch_before = self.reset_epoch.load(Ordering::Acquire);
-        let prev_hl = sanitize_level(f32::from_bits(self.hold_l.load(Ordering::Relaxed)));
-        let prev_hr = sanitize_level(f32::from_bits(self.hold_r.load(Ordering::Relaxed)));
-        let next_hl = flush_denormal(pk_l.max(prev_hl * hold_decay));
-        let next_hr = flush_denormal(pk_r.max(prev_hr * hold_decay));
-
-        if self.reset_epoch.load(Ordering::Acquire) == epoch_before {
-            self.hold_l.store(next_hl.to_bits(), Ordering::Relaxed);
-            self.hold_r.store(next_hr.to_bits(), Ordering::Relaxed);
-            if pk_l >= CLIP_THRESHOLD {
-                self.clipped_l.store(true, Ordering::Relaxed);
-            }
-            if pk_r >= CLIP_THRESHOLD {
-                self.clipped_r.store(true, Ordering::Relaxed);
+        // Lock-free bounded CAS on packed hold + clip flags prevents any TOCTOU clobbering
+        // when the UI calls `reset_clip()` concurrently.
+        let mut cur = self.hold_and_clip.load(Ordering::Acquire);
+        for _ in 0..4 {
+            let (prev_hl, prev_hr, prev_cl, prev_cr) = unpack_hold_and_clip(cur);
+            let next_hl = flush_denormal(pk_l.max(prev_hl * hold_decay));
+            let next_hr = flush_denormal(pk_r.max(prev_hr * hold_decay));
+            let next_cl = prev_cl || pk_l >= CLIP_THRESHOLD;
+            let next_cr = prev_cr || pk_r >= CLIP_THRESHOLD;
+            let next = pack_hold_and_clip(next_hl, next_hr, next_cl, next_cr);
+            match self.hold_and_clip.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
             }
         }
     }
@@ -240,25 +258,22 @@ impl AudioMeterState {
 
     /// Reads the latest meter snapshot for UI rendering.
     pub fn snapshot(&self) -> MeterSnapshot {
+        let (hold_l, hold_r, clipped_l, clipped_r) =
+            unpack_hold_and_clip(self.hold_and_clip.load(Ordering::Acquire));
         MeterSnapshot {
             peak_l: sanitize_level(f32::from_bits(self.peak_l.load(Ordering::Relaxed))),
             peak_r: sanitize_level(f32::from_bits(self.peak_r.load(Ordering::Relaxed))),
             rms_l: sanitize_level(f32::from_bits(self.rms_l.load(Ordering::Relaxed))),
             rms_r: sanitize_level(f32::from_bits(self.rms_r.load(Ordering::Relaxed))),
-            hold_l: sanitize_level(f32::from_bits(self.hold_l.load(Ordering::Relaxed))),
-            hold_r: sanitize_level(f32::from_bits(self.hold_r.load(Ordering::Relaxed))),
-            clipped_l: self.clipped_l.load(Ordering::Relaxed),
-            clipped_r: self.clipped_r.load(Ordering::Relaxed),
+            hold_l,
+            hold_r,
+            clipped_l,
+            clipped_r,
         }
     }
 
-    /// Resets the latched clip LEDs and peak hold bars safely against concurrent RT updates.
+    /// Resets the latched clip LEDs and peak hold bars atomically against concurrent RT updates.
     pub fn reset_clip(&self) {
-        self.reset_epoch.fetch_add(1, Ordering::AcqRel);
-        self.clipped_l.store(false, Ordering::Release);
-        self.clipped_r.store(false, Ordering::Release);
-        let zero = 0.0_f32.to_bits();
-        self.hold_l.store(zero, Ordering::Release);
-        self.hold_r.store(zero, Ordering::Release);
+        self.hold_and_clip.store(0, Ordering::Release);
     }
 }

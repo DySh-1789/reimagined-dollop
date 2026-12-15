@@ -219,6 +219,7 @@ pub(crate) struct AudioChunkReq {
     pub(crate) path: PathBuf,
     pub(crate) stream_index: usize,
     pub(crate) chunk_idx: u64,
+    pub(crate) epoch: u64,
 }
 
 #[derive(Default)]
@@ -423,7 +424,7 @@ pub struct PlaybackEngine {
     video_cache_gen: Arc<AtomicU64>,
     image_cache: Arc<Mutex<ImageCache>>,
     image_cache_gen: Arc<AtomicU64>,
-    loading_images: Arc<Mutex<HashSet<MediaId>>>,
+    loading_images: Arc<Mutex<HashMap<MediaId, u64>>>,
     cached_snapshot: Option<(Time, u64, u64, u64, ResolvedFrameSet)>,
     /// Bounded LRU of active video decoder workers (`budget.max_active_video_workers`).
     workers: HashMap<MediaId, (VideoDecoderWorker, Instant)>,
@@ -493,7 +494,7 @@ impl PlaybackEngine {
         let image_cache_inner = ImageCache::new(budget.image_cache_bytes);
         let image_cache_gen = image_cache_inner.write_gen();
         let image_cache = Arc::new(Mutex::new(image_cache_inner));
-        let loading_images = Arc::new(Mutex::new(HashSet::new()));
+        let loading_images = Arc::new(Mutex::new(HashMap::new()));
 
         let audio_shared = Arc::new(AudioSharedState {
             project: Arc::clone(&project_arc),
@@ -905,15 +906,20 @@ impl PlaybackEngine {
                 let Some(asset) = project.media.get(clip.source) else {
                     return false;
                 };
-                if self.missing_media.contains(&asset.id) {
-                    return false;
-                }
                 if asset.is_image {
+                    if self.missing_media.contains(&asset.id) {
+                        return false;
+                    }
                     if !self.image_cache.lock().contains_key(&asset.id) {
                         needs_decode = true;
                     }
-                } else if asset.video.is_some() && !self.workers.contains_key(&asset.id) {
-                    needs_decode = true;
+                } else if asset.video.is_some() {
+                    if !self.has_playable_video_source(asset.id) {
+                        return false;
+                    }
+                    if !self.workers.contains_key(&asset.id) {
+                        needs_decode = true;
+                    }
                 }
                 self.is_opaque_fullscreen_clip(clip, asset, &project.settings)
             };
@@ -1136,13 +1142,14 @@ impl PlaybackEngine {
         if !asset.is_image || self.image_cache.lock().contains_key(&media_id) {
             return;
         }
+        let epoch = self.cache_epoch.load(Ordering::Acquire);
         {
             let mut loading = self.loading_images.lock();
-            if !loading.insert(media_id) {
+            if loading.get(&media_id).copied() == Some(epoch) {
                 return;
             }
+            loading.insert(media_id, epoch);
         }
-        let epoch = self.cache_epoch.load(Ordering::Acquire);
         let max_w = proj.settings.width.max(64);
         let max_h = proj.settings.height.max(64);
         if let Some(tx) = &self.img_loader_tx {
@@ -1156,16 +1163,23 @@ impl PlaybackEngine {
                 })
                 .is_err()
             {
-                self.loading_images.lock().remove(&media_id);
+                let mut loading = self.loading_images.lock();
+                if loading.get(&media_id).copied() == Some(epoch) {
+                    loading.remove(&media_id);
+                }
             }
         } else {
-            self.loading_images.lock().remove(&media_id);
+            let mut loading = self.loading_images.lock();
+            if loading.get(&media_id).copied() == Some(epoch) {
+                loading.remove(&media_id);
+            }
         }
     }
 
     fn prefetch_audio_around(&self, proj: &Project, t: Time) {
         let sr = self.audio_shared.sample_rate as f64;
         let chunk_frames = self.audio_shared.chunk_frames as u64;
+        let epoch = self.cache_epoch.load(Ordering::Acquire);
         let win_end = t + Time::from_secs_f64(AUDIO_CHUNK_SECS as f64 * 2.0);
         let mut reqs = Vec::new();
         let mut active_audio = HashSet::new();
@@ -1216,18 +1230,29 @@ impl PlaybackEngine {
                     continue;
                 };
                 active_audio.insert(asset.id);
-                let probe_t = t.max(eff_start);
-                let src_t = clip.timeline_to_source(probe_t).max(Time::ZERO);
-                let src_frame = (src_t.as_secs_f64() * sr).floor().max(0.0) as u64;
-                let base_chunk = src_frame / chunk_frames;
-                let max_chunk = ((asset.duration.as_secs_f64() * sr).ceil() as u64) / chunk_frames;
-                for c_idx in base_chunk..=(base_chunk + 1).min(max_chunk) {
+                let probe_start = t.max(eff_start);
+                let probe_end = win_end.min(eff_end).max(probe_start);
+                let src_start = clip.timeline_to_source(probe_start).max(Time::ZERO);
+                let src_end = clip.timeline_to_source(probe_end).max(src_start);
+                let start_frame = (src_start.as_secs_f64() * sr).floor().max(0.0) as u64;
+                let end_frame = (src_end.as_secs_f64() * sr).ceil().max(0.0) as u64;
+                let base_chunk = start_frame / chunk_frames;
+                let total_samples = (asset.duration.as_secs_f64() * sr).ceil() as u64;
+                let max_chunk = total_samples.saturating_sub(1) / chunk_frames;
+                // Cover the full speed-scaled source span plus one look-ahead chunk, capped
+                // to avoid enqueuing excessive chunks on extreme speedups.
+                let end_chunk = (end_frame.saturating_sub(1) / chunk_frames)
+                    .max(base_chunk + 1)
+                    .min(base_chunk + 6)
+                    .min(max_chunk);
+                for c_idx in base_chunk..=end_chunk {
                     if !chunks.contains((asset.id, c_idx)) {
                         reqs.push(AudioChunkReq {
                             media_id: asset.id,
                             path: asset.path.clone(),
                             stream_index: a.stream_index.0,
                             chunk_idx: c_idx,
+                            epoch,
                         });
                     }
                 }
@@ -1450,13 +1475,6 @@ impl PlaybackEngine {
                         .entry(clip.source)
                         .or_default()
                         .push(source_time);
-                    if prefetch {
-                        let pref_list = prefetch_by_media.entry(clip.source).or_default();
-                        for k in 1..=prefetch_depth {
-                            let dt = Time((step.0 as f64 * k as f64 * rate as f64) as i64);
-                            pref_list.push(clip.timeline_to_source(t + dt).max(Time::ZERO));
-                        }
-                    }
                     if let Some(asset) = proj.media.get(clip.source)
                         && self.is_opaque_fullscreen_clip(clip, asset, &proj.settings)
                     {
@@ -1482,6 +1500,54 @@ impl PlaybackEngine {
             }
         }
 
+        // Look ahead along the timeline so transitions and upcoming clip junctions are prefetched
+        // smoothly while never requesting frames past any clip's out-point.
+        if prefetch {
+            for k in 1..=prefetch_depth {
+                let dt = Time((step.0 as f64 * k as f64 * rate as f64) as i64);
+                let future_t = t + dt;
+                if future_t < Time::ZERO {
+                    continue;
+                }
+                for layer in proj
+                    .timeline
+                    .active_video_layers_at(future_t)
+                    .into_iter()
+                    .rev()
+                {
+                    match layer.source {
+                        ActiveVideoSource::Single { clip, source_time } => {
+                            prefetch_by_media
+                                .entry(clip.source)
+                                .or_default()
+                                .push(source_time);
+                            if let Some(asset) = proj.media.get(clip.source)
+                                && self.is_opaque_fullscreen_clip(clip, asset, &proj.settings)
+                            {
+                                break;
+                            }
+                        }
+                        ActiveVideoSource::Transition {
+                            left_clip,
+                            left_source_time,
+                            right_clip,
+                            right_source_time,
+                            ..
+                        } => {
+                            prefetch_by_media
+                                .entry(left_clip.source)
+                                .or_default()
+                                .push(left_source_time);
+                            prefetch_by_media
+                                .entry(right_clip.source)
+                                .or_default()
+                                .push(right_source_time);
+                        }
+                    }
+                }
+            }
+        }
+
         let protected_video: HashSet<MediaId> = urgent_by_media.keys().copied().collect();
 
         for (media_id, times) in urgent_by_media {
@@ -1495,16 +1561,35 @@ impl PlaybackEngine {
             if self.ensure_video_worker(&proj, media_id, &protected_video)
                 && let Some((worker, _)) = self.workers.get(&media_id)
             {
-                let pref = prefetch_by_media
-                    .get(&media_id)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                worker.request_urgent_and_prefetch(&times, pref);
+                let pref = prefetch_by_media.remove(&media_id).unwrap_or_default();
+                worker.request_urgent_and_prefetch(&times, &pref);
             }
         }
 
-        // Skip audio chunk prefetch while scrubbing so audio decoders don't churn on every mouse move.
-        if !matches!(self.state, PlaybackState::Scrubbing) {
+        // Pre-warm upcoming clips across cuts/transitions without evicting urgent playhead workers.
+        for (media_id, pref_times) in prefetch_by_media {
+            if pref_times.is_empty() {
+                continue;
+            }
+            let Some(asset) = proj.media.get(media_id) else {
+                continue;
+            };
+            if asset.is_image {
+                self.request_lazy_image(&proj, media_id);
+                continue;
+            }
+            if self.ensure_video_worker(&proj, media_id, &protected_video)
+                && let Some((worker, _)) = self.workers.get(&media_id)
+            {
+                worker.request_urgent_and_prefetch(&[], &pref_times);
+            }
+        }
+
+        // Skip audio chunk prefetch while scrubbing or shuttling at non-1x rates (audio is muted
+        // when rate != 1.0), avoiding unnecessary CPU/RAM churn on fast shuttle.
+        let is_non_unity_shuttle =
+            matches!(self.state, PlaybackState::Playing { rate } if (rate - 1.0).abs() >= 0.01);
+        if !matches!(self.state, PlaybackState::Scrubbing) && !is_non_unity_shuttle {
             self.prefetch_audio_around(&proj, t);
         }
     }
@@ -1662,6 +1747,9 @@ fn is_opaque_fullscreen_frame(
 
 impl Drop for PlaybackEngine {
     fn drop(&mut self) {
+        // Bump cache_epoch before closing channels so kadr-img-loader and kadr-audio-dec skip
+        // any queued disk decodes immediately instead of blocking shutdown.
+        self.cache_epoch.fetch_add(1, Ordering::AcqRel);
         self.audio_shared.quit.store(true, Ordering::Release);
         self.audio_shared.notify_feed();
         self.audio_shared.audio_dec_queue.quit();

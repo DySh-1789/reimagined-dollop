@@ -34,6 +34,8 @@ pub trait AudioSink: Send {
     fn advance(&mut self) {}
 }
 
+const FLUSH_GATE_TIMEOUT_MS: u64 = 250;
+
 pub struct CpalSink {
     stream: cpal::Stream,
     sample_rate: u32,
@@ -42,6 +44,9 @@ pub struct CpalSink {
     seek_gen: Arc<AtomicU64>,
     ack_gen: Arc<AtomicU64>,
     pending_clock_pos: Arc<AtomicU64>,
+    stream_failed: Arc<AtomicBool>,
+    reset_at: Option<Instant>,
+    fallback_clock_start: Option<(u64, Instant)>,
     meter: Arc<AudioMeterState>,
     producer: Option<Producer<f32>>,
 }
@@ -65,6 +70,7 @@ impl CpalSink {
         let seek_gen = Arc::new(AtomicU64::new(0));
         let ack_gen = Arc::new(AtomicU64::new(0));
         let pending_clock_pos = Arc::new(AtomicU64::new(0));
+        let stream_failed = Arc::new(AtomicBool::new(false));
         let meter = Arc::new(AudioMeterState::new());
 
         let stream = match sample_format {
@@ -78,6 +84,7 @@ impl CpalSink {
                 Arc::clone(&seek_gen),
                 Arc::clone(&ack_gen),
                 Arc::clone(&pending_clock_pos),
+                Arc::clone(&stream_failed),
                 Arc::clone(&meter),
             )?,
             cpal::SampleFormat::I16 => build_stream_for_format::<i16>(
@@ -90,6 +97,7 @@ impl CpalSink {
                 Arc::clone(&seek_gen),
                 Arc::clone(&ack_gen),
                 Arc::clone(&pending_clock_pos),
+                Arc::clone(&stream_failed),
                 Arc::clone(&meter),
             )?,
             cpal::SampleFormat::U16 => build_stream_for_format::<u16>(
@@ -102,6 +110,7 @@ impl CpalSink {
                 Arc::clone(&seek_gen),
                 Arc::clone(&ack_gen),
                 Arc::clone(&pending_clock_pos),
+                Arc::clone(&stream_failed),
                 Arc::clone(&meter),
             )?,
             cpal::SampleFormat::I32 => build_stream_for_format::<i32>(
@@ -114,6 +123,7 @@ impl CpalSink {
                 Arc::clone(&seek_gen),
                 Arc::clone(&ack_gen),
                 Arc::clone(&pending_clock_pos),
+                Arc::clone(&stream_failed),
                 Arc::clone(&meter),
             )?,
             cpal::SampleFormat::F64 => build_stream_for_format::<f64>(
@@ -126,6 +136,7 @@ impl CpalSink {
                 Arc::clone(&seek_gen),
                 Arc::clone(&ack_gen),
                 Arc::clone(&pending_clock_pos),
+                Arc::clone(&stream_failed),
                 Arc::clone(&meter),
             )?,
             _ => build_stream_for_format::<f32>(
@@ -138,6 +149,7 @@ impl CpalSink {
                 Arc::clone(&seek_gen),
                 Arc::clone(&ack_gen),
                 Arc::clone(&pending_clock_pos),
+                Arc::clone(&stream_failed),
                 Arc::clone(&meter),
             )?,
         };
@@ -151,6 +163,9 @@ impl CpalSink {
             seek_gen,
             ack_gen,
             pending_clock_pos,
+            stream_failed,
+            reset_at: None,
+            fallback_clock_start: None,
             meter,
             producer: Some(producer),
         })
@@ -179,6 +194,7 @@ fn build_stream_for_format<T>(
     seek_gen_cb: Arc<AtomicU64>,
     ack_gen_cb: Arc<AtomicU64>,
     pending_clock_cb: Arc<AtomicU64>,
+    stream_failed_cb: Arc<AtomicBool>,
     meter_cb: Arc<AudioMeterState>,
 ) -> Result<cpal::Stream, AudioError>
 where
@@ -186,9 +202,13 @@ where
 {
     let mut local_ack = 0u64;
     let sample_rate_f = config.sample_rate.max(1) as f32;
+    let err_seek_gen = Arc::clone(&seek_gen_cb);
+    let err_ack_gen = Arc::clone(&ack_gen_cb);
+    let err_failed = Arc::clone(&stream_failed_cb);
     let stream = device.build_output_stream(
         *config,
         move |data: &mut [T], _| {
+            stream_failed_cb.store(false, Ordering::Release);
             let out_frames = data.len() / channels;
             let block_dt = out_frames.max(1) as f32 / sample_rate_f;
             let target_gen = seek_gen_cb.load(Ordering::Acquire);
@@ -269,7 +289,11 @@ where
                 played_cb.fetch_add(avail_frames as u64, Ordering::Release);
             }
         },
-        |err| {
+        move |err| {
+            err_failed.store(true, Ordering::Release);
+            // Release any pending flush barrier immediately if the output device fails/disconnects.
+            let sg = err_seek_gen.load(Ordering::Acquire);
+            err_ack_gen.store(sg, Ordering::Release);
             tracing::warn!("cpal output stream error: {err}");
         },
         None,
@@ -285,12 +309,34 @@ impl AudioSink for CpalSink {
     fn played_samples(&self) -> u64 {
         let sg = self.seek_gen.load(Ordering::Acquire);
         if self.ack_gen.load(Ordering::Acquire) != sg {
-            return self.pending_clock_pos.load(Ordering::Acquire);
+            let timed_out = self
+                .reset_at
+                .is_some_and(|t| t.elapsed().as_millis() >= FLUSH_GATE_TIMEOUT_MS as u128);
+            if self.stream_failed.load(Ordering::Acquire) || timed_out {
+                self.ack_gen.store(sg, Ordering::Release);
+            } else {
+                return self.pending_clock_pos.load(Ordering::Acquire);
+            }
+        }
+        if self.stream_failed.load(Ordering::Acquire)
+            && self.playing.load(Ordering::Acquire)
+            && let Some((base, started)) = self.fallback_clock_start
+        {
+            return base
+                + (started.elapsed().as_secs_f64() * self.sample_rate as f64).round() as u64;
         }
         self.played_samples.load(Ordering::Acquire)
     }
 
     fn set_playing(&mut self, playing: bool) {
+        if !playing && self.stream_failed.load(Ordering::Acquire) {
+            let cur = self.played_samples();
+            self.played_samples.store(cur, Ordering::Release);
+            self.fallback_clock_start = None;
+        } else if playing {
+            let base = self.played_samples.load(Ordering::Acquire);
+            self.fallback_clock_start = Some((base, Instant::now()));
+        }
         self.playing.store(playing, Ordering::Release);
         if playing {
             let _ = self.stream.play();
@@ -300,6 +346,12 @@ impl AudioSink for CpalSink {
     fn reset_clock(&mut self, sample_pos: u64) {
         self.pending_clock_pos.store(sample_pos, Ordering::Release);
         self.played_samples.store(sample_pos, Ordering::Release);
+        self.reset_at = Some(Instant::now());
+        if self.playing.load(Ordering::Acquire) {
+            self.fallback_clock_start = Some((sample_pos, Instant::now()));
+        } else {
+            self.fallback_clock_start = None;
+        }
         self.seek_gen.fetch_add(1, Ordering::AcqRel);
     }
 

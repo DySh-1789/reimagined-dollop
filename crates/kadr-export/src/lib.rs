@@ -1,8 +1,8 @@
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use kadr_audio::render_timeline_audio_block_streaming;
 use kadr_core::{
-    ActiveVideoSource, ClipId, MediaId, Project, Rational, SequenceSettings, Time, VideoFrame,
-    is_opaque_fullscreen_geometry,
+    ActiveVideoSource, ClipId, MediaId, Project, Rational, SequenceSettings, Time, TransitionKind,
+    VideoFrame, is_opaque_fullscreen_geometry,
 };
 use kadr_media::{
     ExportCodecConfig, MediaError, Mp4Encoder, PtsIndex, StreamingAudioDecoder, VideoDecoder,
@@ -23,6 +23,36 @@ use thiserror::Error;
 const PROGRESS_THROTTLE_MS: u64 = 66;
 
 static EXPORT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// RAII guard ensuring any in-flight GPU readback staging buffers are discarded even on early `?` exits.
+struct YuvReadbackGuard<'a> {
+    gpu: &'a GpuContext,
+    inner: Option<YuvReadback>,
+}
+
+impl<'a> YuvReadbackGuard<'a> {
+    fn new(gpu: &'a GpuContext, inner: Option<YuvReadback>) -> Self {
+        Self { gpu, inner }
+    }
+
+    fn as_mut(&mut self) -> Option<&mut YuvReadback> {
+        self.inner.as_mut()
+    }
+
+    fn is_none(&self) -> bool {
+        self.inner.is_none()
+    }
+}
+
+impl Drop for YuvReadbackGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(rb) = self.inner.as_mut()
+            && rb.pending_len() > 0
+        {
+            rb.discard_pending(self.gpu);
+        }
+    }
+}
 
 struct TempFileGuard {
     path: PathBuf,
@@ -524,7 +554,11 @@ impl ExportMediaPool {
         lifetimes: &ExportLifetimes,
         clip: &kadr_core::Clip,
         src_t: Time,
+        cancel: &AtomicBool,
     ) -> Result<Option<(Arc<VideoFrame>, i32)>, ExportError> {
+        if cancel.load(Ordering::Acquire) {
+            return Err(ExportError::Cancelled);
+        }
         let Some(asset) = project.media.get(clip.source) else {
             return Ok(None);
         };
@@ -551,9 +585,15 @@ impl ExportMediaPool {
                 let key = (clip.source, clip.stream.0);
                 let idx = match self.pts_indexes.entry(key) {
                     std::collections::hash_map::Entry::Occupied(e) => Arc::clone(e.get()),
-                    std::collections::hash_map::Entry::Vacant(pv) => Arc::clone(pv.insert(
-                        Arc::new(PtsIndex::build_or_load(&asset.path, clip.stream.0)?),
-                    )),
+                    std::collections::hash_map::Entry::Vacant(pv) => {
+                        let built =
+                            PtsIndex::build_or_load_cancellable(&asset.path, clip.stream.0, cancel)
+                                .map_err(|e| match e {
+                                    MediaError::Cancelled => ExportError::Cancelled,
+                                    other => ExportError::Media(other),
+                                })?;
+                        Arc::clone(pv.insert(Arc::new(built)))
+                    }
                 };
                 // Export only steps forward sequentially: cap GOP buffer to 2 frames and honor
                 // `settings.hw_decode` (platform HW backend with automatic CPU fallback).
@@ -572,10 +612,12 @@ impl ExportMediaPool {
         match dec.decode_at(src_t) {
             Ok(vf) => Ok(Some((vf, base_rot))),
             Err(MediaError::FrameNotFound) => Ok(None),
+            Err(MediaError::Cancelled) => Err(ExportError::Cancelled),
             Err(e) => Err(ExportError::Media(e)),
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn collect_frame_layers(
         &mut self,
         project: &Project,
@@ -583,18 +625,24 @@ impl ExportMediaPool {
         canvas_settings: &SequenceSettings,
         lifetimes: &ExportLifetimes,
         t: Time,
+        cancel: &AtomicBool,
         owned_layers: &mut Vec<DecodedLayerMeta>,
     ) -> Result<(), ExportError> {
         let active_layers = project.timeline.active_video_layers_at(t);
         // Top-to-bottom occlusion culling: skip decoding and compositing lower tracks hidden
-        // behind an opaque fullscreen upper clip, then reverse back to bottom-to-top order.
+        // behind an opaque fullscreen upper clip or dissolve, then reverse back to bottom-to-top.
         owned_layers.clear();
         for layer in active_layers.into_iter().rev() {
             match layer.source {
                 ActiveVideoSource::Single { clip, source_time } => {
-                    if let Some((frame, base_rot)) =
-                        self.fetch_video_frame(project, settings, lifetimes, clip, source_time)?
-                    {
+                    if let Some((frame, base_rot)) = self.fetch_video_frame(
+                        project,
+                        settings,
+                        lifetimes,
+                        clip,
+                        source_time,
+                        cancel,
+                    )? {
                         owned_layers.push(DecodedLayerMeta::Single {
                             frame,
                             transform: clip.transform,
@@ -623,6 +671,7 @@ impl ExportMediaPool {
                         lifetimes,
                         left_clip,
                         left_source_time,
+                        cancel,
                     )?;
                     let right = self.fetch_video_frame(
                         project,
@@ -630,6 +679,7 @@ impl ExportMediaPool {
                         lifetimes,
                         right_clip,
                         right_source_time,
+                        cancel,
                     )?;
                     match (left, right) {
                         (Some((lf, lr)), Some((rf, rr))) => {
@@ -647,6 +697,16 @@ impl ExportMediaPool {
                                 progress,
                                 kind,
                             });
+                            if kind == TransitionKind::CrossDissolve
+                                && let (Some(la), Some(ra)) = (
+                                    project.media.get(left_clip.source),
+                                    project.media.get(right_clip.source),
+                                )
+                                && is_opaque_fullscreen_geometry(left_clip, la, canvas_settings)
+                                && is_opaque_fullscreen_geometry(right_clip, ra, canvas_settings)
+                            {
+                                break;
+                            }
                         }
                         (Some((lf, lr)), None) => {
                             owned_layers.push(DecodedLayerMeta::Single {
@@ -656,6 +716,11 @@ impl ExportMediaPool {
                                 opacity: left_clip.opacity,
                                 color_adjust: left_clip.color_adjust(),
                             });
+                            if let Some(la) = project.media.get(left_clip.source)
+                                && is_opaque_fullscreen_geometry(left_clip, la, canvas_settings)
+                            {
+                                break;
+                            }
                         }
                         (None, Some((rf, rr))) => {
                             owned_layers.push(DecodedLayerMeta::Single {
@@ -665,6 +730,11 @@ impl ExportMediaPool {
                                 opacity: right_clip.opacity,
                                 color_adjust: right_clip.color_adjust(),
                             });
+                            if let Some(ra) = project.media.get(right_clip.source)
+                                && is_opaque_fullscreen_geometry(right_clip, ra, canvas_settings)
+                            {
+                                break;
+                            }
                         }
                         (None, None) => {}
                     }
@@ -945,11 +1015,14 @@ fn export_project_sync_inner(
     };
     let mut compositor =
         Compositor::new_with_precision(gpu.clone(), settings.width, settings.height, precision);
-    let mut yuv_rb = if settings.force_cpu_yuv_readback {
-        None
-    } else {
-        YuvReadback::try_new(&gpu.device)
-    };
+    let mut yuv_rb = YuvReadbackGuard::new(
+        &gpu,
+        if settings.force_cpu_yuv_readback {
+            None
+        } else {
+            YuvReadback::try_new(&gpu.device)
+        },
+    );
     let mut rgba_rb = RgbaReadback::new();
     let mut rgba_buf: Vec<u8> = Vec::new();
     if yuv_rb.is_none() && !settings.force_cpu_yuv_readback {
@@ -1008,9 +1081,6 @@ fn export_project_sync_inner(
 
     for frame_idx in 0..total_frames {
         if cancel.load(Ordering::Acquire) {
-            if let Some(rb) = yuv_rb.as_mut() {
-                rb.discard_pending(&gpu);
-            }
             drop(encoder);
             return Err(ExportError::Cancelled);
         }
@@ -1029,6 +1099,7 @@ fn export_project_sync_inner(
             &export_canvas_settings,
             &lifetimes,
             t,
+            cancel,
             &mut owned_layers,
         )?;
         let render_layers = build_render_layers(&owned_layers);
@@ -1055,7 +1126,6 @@ fn export_project_sync_inner(
     if let Some(rb) = yuv_rb.as_mut() {
         while rb.pending_len() > 0 {
             if cancel.load(Ordering::Acquire) {
-                rb.discard_pending(&gpu);
                 drop(encoder);
                 return Err(ExportError::Cancelled);
             }

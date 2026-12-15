@@ -192,9 +192,13 @@ impl Clip {
         (0.0, 1.0, 1.0)
     }
 
-    /// Updates or inserts the primary `ColorAdjust` effect.
+    /// Updates or inserts the primary `ColorAdjust` effect without clobbering unrelated effects.
     pub fn set_color_adjust(&mut self, brightness: f32, contrast: f32, saturation: f32) {
-        if let Some(eff) = self.effects.first_mut() {
+        if let Some(eff) = self
+            .effects
+            .iter_mut()
+            .find(|e| matches!(e.kind, EffectKind::ColorAdjust { .. }))
+        {
             eff.enabled = true;
             eff.kind = EffectKind::ColorAdjust {
                 brightness,

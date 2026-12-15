@@ -51,6 +51,8 @@ impl WaveformPeaks {
                 let mut lo = f32::MAX;
                 let mut hi = f32::MIN;
                 for &(mn, mx) in chunk {
+                    let mn = if mn.is_finite() { mn } else { 0.0 };
+                    let mx = if mx.is_finite() { mx } else { 0.0 };
                     lo = lo.min(mn);
                     hi = hi.max(mx);
                 }
@@ -71,7 +73,9 @@ impl WaveformPeaks {
             let mut first = true;
             let (frames, _) = chunk.as_chunks::<2>();
             for frame in frames {
-                let mono = 0.5 * (frame[0] + frame[1]);
+                let l = if frame[0].is_finite() { frame[0] } else { 0.0 };
+                let r = if frame[1].is_finite() { frame[1] } else { 0.0 };
+                let mono = 0.5 * (l + r);
                 if first {
                     min_v = mono;
                     max_v = mono;
@@ -103,6 +107,8 @@ impl WaveformPeaks {
             return;
         }
         if self.peaks.is_empty()
+            || !start_sec.is_finite()
+            || !end_sec.is_finite()
             || end_sec <= start_sec
             || sample_rate == 0
             || self.samples_per_peak == 0

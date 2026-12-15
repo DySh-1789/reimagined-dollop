@@ -583,3 +583,105 @@ fn audit_clear_proxy_paths_and_offline_original_proxy_playback() {
     assert_eq!(engine.active_worker_count(), 0);
     assert_eq!(engine.frame_cache().lock().total_bytes(), 0);
 }
+
+#[test]
+fn v023_release_caches_audio_epoch_sync_clip_props_proxy_and_shuttle() {
+    let red = probe(&fixture("clip_red_30fps.mp4")).unwrap();
+    let blue_path = fixture("clip_blue_30fps.mp4");
+    let red_id = red.id;
+    let red_dur = red.duration;
+
+    let mut proj = Project::new("v023_pb");
+    let v1 = proj.timeline.video_tracks[0].id;
+    let v2 = proj.timeline.video_tracks[1].id;
+    let a1 = proj.timeline.audio_tracks[0].id;
+    proj.media.insert(red);
+
+    // Offline V1 asset backed by a local proxy, occluded initially by opaque V2 clip.
+    let offline_id = MediaId::new();
+    proj.media.insert(MediaAsset {
+        id: offline_id,
+        name: "offline_v1.mp4".into(),
+        path: PathBuf::from("/nonexistent/v023/offline_v1.mp4"),
+        duration: Time::from_secs_f64(2.0),
+        is_image: false,
+        video: Some(VideoStreamInfo {
+            stream_index: StreamIndex(0),
+            width: 320,
+            height: 180,
+            fps: Rational::fps(30, 1),
+            is_vfr: false,
+            color: ColorInfo::default(),
+            rotation_deg: 0,
+        }),
+        audio: None,
+    });
+
+    let mut hist = History::new();
+    let v1_clip = Clip::new(
+        offline_id,
+        StreamIndex(0),
+        Time::ZERO,
+        Time::ZERO,
+        Time::from_secs_f64(2.0),
+    );
+    let v2_clip = Clip::new(red_id, StreamIndex(0), Time::ZERO, Time::ZERO, red_dur);
+    let a1_clip = Clip::new(red_id, StreamIndex(1), Time::ZERO, Time::ZERO, red_dur);
+    hist.execute(
+        &mut proj,
+        Box::new(AddClips::new(vec![
+            (v1, v1_clip),
+            (v2, v2_clip),
+            (a1, a1_clip),
+        ])),
+    )
+    .unwrap();
+
+    let mut engine = PlaybackEngine::new(
+        proj.clone(),
+        Box::new(NullSink::new(48_000)),
+        Arc::new(|| {}),
+    );
+    engine.set_proxy_path(offline_id, Some(blue_path));
+    engine.set_use_proxies(true);
+
+    // 1. Reduce V2 opacity via sync_clip_props -> exposes offline V1 clip that has a ready proxy.
+    proj.timeline.video_tracks[1].clips[0].opacity = 0.5;
+    engine.sync_clip_props(&proj);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut saw_two_layers = false;
+    while std::time::Instant::now() < deadline {
+        let (_, snap) = engine.tick_and_snapshot();
+        if snap.layers.len() == 2 {
+            saw_two_layers = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        saw_two_layers,
+        "sync_clip_props must schedule decoding for an offline lower layer with an active proxy"
+    );
+
+    // 2. Play to populate audio cache, then release_caches_for_export -> audio cache must stay empty.
+    engine.seek(Time::ZERO);
+    engine.play();
+    thread::sleep(Duration::from_millis(120));
+    engine.release_caches_for_export();
+    thread::sleep(Duration::from_millis(120));
+    assert_eq!(
+        engine.audio_cache_bytes(),
+        0,
+        "audio workers must not repopulate audio_chunks after release_caches_for_export"
+    );
+
+    // 3. Fast shuttle (2x) must NOT prefetch audio chunks.
+    engine.shuttle(2.0);
+    thread::sleep(Duration::from_millis(120));
+    engine.pause();
+    assert_eq!(
+        engine.audio_cache_bytes(),
+        0,
+        "non-1x shuttle should skip audio chunk prefetching"
+    );
+}

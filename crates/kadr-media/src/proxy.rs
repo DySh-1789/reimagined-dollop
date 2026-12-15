@@ -28,6 +28,13 @@ impl ProxyResolution {
 
     pub const fn cache_filename(self) -> &'static str {
         match self {
+            Self::P720 => "proxy_v2_720p.mp4",
+            Self::P1080 => "proxy_v2_1080p.mp4",
+        }
+    }
+
+    const fn legacy_cache_filename(self) -> &'static str {
+        match self {
             Self::P720 => "proxy_720p.mp4",
             Self::P1080 => "proxy_1080p.mp4",
         }
@@ -100,11 +107,14 @@ pub fn find_proxy_for_resolution(source_path: &Path, res: ProxyResolution) -> Op
     }
 }
 
-/// Removes cached proxy files (720p and 1080p) for `source_path` from the disk cache.
+/// Removes cached proxy files (720p and 1080p, both v2 and legacy v1) for `source_path` from disk.
 pub fn delete_proxies_for(source_path: &Path) {
     for res in [ProxyResolution::P720, ProxyResolution::P1080] {
         if let Some(p) = proxy_cache_path(source_path, res) {
             let _ = std::fs::remove_file(p);
+        }
+        if let Some(legacy) = cache_file_for(source_path, res.legacy_cache_filename()) {
+            let _ = std::fs::remove_file(legacy);
         }
     }
 }
@@ -182,6 +192,7 @@ where
 
 /// Generates an editing proxy MP4, prioritizing hardware H.264 encoders (`h264_nvenc`,
 /// `h264_qsv`, `h264_mf`, `h264_videotoolbox`) ahead of `libx264` when `hw_encode` is enabled.
+/// When `hw_encode` is `false`, strictly uses software encoders (`libx264`, `libopenh264`).
 pub fn generate_proxy_with_hw<F>(
     asset: &MediaAsset,
     res: ProxyResolution,
@@ -323,6 +334,18 @@ fn copy_display_matrix_side_data(
     }
 }
 
+fn open_proxy_cpu_decoder(params: codec::Parameters) -> Result<codec::decoder::Video, MediaError> {
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(1, 4))
+        .unwrap_or(2);
+    let mut dec_ctx = codec::context::Context::from_parameters(params)?;
+    dec_ctx.set_threading(codec::threading::Config {
+        kind: codec::threading::Type::Frame,
+        count: threads,
+    });
+    Ok(dec_ctx.decoder().video()?)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn transcode_proxy_video<F>(
     src_path: &Path,
@@ -349,15 +372,25 @@ where
     let in_tb = stream.time_base();
     let in_params = stream.parameters();
     let in_rotate_meta = stream.metadata().get("rotate").map(str::to_string);
-    let mut dec_ctx = codec::context::Context::from_parameters(in_params.clone())?;
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get().clamp(1, 4))
-        .unwrap_or(2);
-    dec_ctx.set_threading(codec::threading::Config {
-        kind: codec::threading::Type::Frame,
-        count: threads,
-    });
-    let mut decoder = dec_ctx.decoder().video()?;
+
+    // Use shared HW decoding when HW acceleration is enabled, with transparent CPU fallback.
+    let (mut decoder, mut hw_dec_state) = if hw_encode {
+        let mut hw_ctx = codec::context::Context::from_parameters(in_params.clone())?;
+        if let Some(hw) = crate::hw_decode::try_attach_hw_device(&mut hw_ctx, in_params.id()) {
+            hw_ctx.set_threading(codec::threading::Config {
+                kind: codec::threading::Type::Frame,
+                count: 1,
+            });
+            match hw_ctx.decoder().video() {
+                Ok(dec) => (dec, Some(hw)),
+                Err(_) => (open_proxy_cpu_decoder(in_params.clone())?, None),
+            }
+        } else {
+            (open_proxy_cpu_decoder(in_params.clone())?, None)
+        }
+    } else {
+        (open_proxy_cpu_decoder(in_params.clone())?, None)
+    };
     let in_sar = decoder.aspect_ratio();
     let default_src_cs = decoder.color_space();
     let default_src_range = decoder.color_range();
@@ -393,70 +426,77 @@ where
             "libopenh264".into(),
         ]
     } else {
-        vec![
-            "libx264".into(),
-            "h264_nvenc".into(),
-            "h264_qsv".into(),
-            "h264_mf".into(),
-            "h264_videotoolbox".into(),
-            "libopenh264".into(),
-        ]
+        // Respect hw_encode == false strictly: software encoders only.
+        vec!["libx264".into(), "libopenh264".into()]
     };
     let candidates = available_h264_encoders(&pref);
     let mut opened = None;
     let mut last_err = None;
 
-    for name in candidates {
+    'cand: for name in candidates {
         let Some(c) = encoder::find_by_name(&name) else {
             continue;
         };
-        let pix_fmt = if matches!(
+        let is_hw = matches!(
             name.as_str(),
             "h264_nvenc" | "h264_qsv" | "h264_mf" | "h264_videotoolbox"
-        ) {
-            format::Pixel::NV12
+        );
+        let fmt_attempts: &[format::Pixel] = if is_hw {
+            &[format::Pixel::NV12, format::Pixel::YUV420P]
         } else {
-            format::Pixel::YUV420P
+            &[format::Pixel::YUV420P]
         };
-        let ctx = codec::context::Context::new_with_codec(c);
-        let Ok(mut enc) = ctx.encoder().video() else {
-            continue;
-        };
-        enc.set_width(dst_w);
-        enc.set_height(dst_h);
-        enc.set_format(pix_fmt);
-        enc.set_frame_rate(Some(fps_rat));
-        enc.set_time_base(enc_tb);
-        if in_sar.numerator() > 0 && in_sar.denominator() > 0 {
-            enc.set_aspect_ratio(in_sar);
-        }
-        // Short GOP (12 frames, no B-frames) = fast backward & forward scrubbing.
-        enc.set_gop(12);
-        enc.set_max_b_frames(0);
-        enc.set_colorspace(color::Space::BT709);
-        enc.set_color_range(color::Range::MPEG);
-        if name != "libx264" {
-            let bitrate = match res {
-                ProxyResolution::P720 => 4_000_000,
-                ProxyResolution::P1080 => 7_000_000,
+        for &pix_fmt in fmt_attempts {
+            let ctx = codec::context::Context::new_with_codec(c);
+            let Ok(mut enc) = ctx.encoder().video() else {
+                continue;
             };
-            enc.set_bit_rate(bitrate);
-        }
-        if global_header {
-            enc.set_flags(codec::Flags::GLOBAL_HEADER);
-        }
-        let mut opts = Dictionary::new();
-        if name == "libx264" {
-            opts.set("preset", "ultrafast");
-            opts.set("tune", "fastdecode");
-            opts.set("crf", "23");
-        }
-        match enc.open_with(opts) {
-            Ok(v_enc) => {
-                opened = Some((c, v_enc, pix_fmt));
-                break;
+            enc.set_width(dst_w);
+            enc.set_height(dst_h);
+            enc.set_format(pix_fmt);
+            enc.set_frame_rate(Some(fps_rat));
+            enc.set_time_base(enc_tb);
+            if in_sar.numerator() > 0 && in_sar.denominator() > 0 {
+                enc.set_aspect_ratio(in_sar);
             }
-            Err(e) => last_err = Some(e),
+            // Short GOP (12 frames, no B-frames) = fast backward & forward scrubbing.
+            enc.set_gop(12);
+            enc.set_max_b_frames(0);
+            enc.set_colorspace(color::Space::BT709);
+            enc.set_color_range(color::Range::MPEG);
+            if name != "libx264" {
+                let bitrate = match res {
+                    ProxyResolution::P720 => 4_000_000,
+                    ProxyResolution::P1080 => 7_000_000,
+                };
+                enc.set_bit_rate(bitrate);
+            }
+            if global_header {
+                enc.set_flags(codec::Flags::GLOBAL_HEADER);
+            }
+            let mut opts = Dictionary::new();
+            match name.as_str() {
+                "libx264" => {
+                    opts.set("preset", "ultrafast");
+                    opts.set("tune", "fastdecode");
+                    opts.set("crf", "23");
+                }
+                "h264_nvenc" => {
+                    opts.set("preset", "p1");
+                    opts.set("tune", "ull");
+                }
+                "h264_qsv" => {
+                    opts.set("preset", "veryfast");
+                }
+                _ => {}
+            }
+            match enc.open_with(opts) {
+                Ok(v_enc) => {
+                    opened = Some((c, v_enc, pix_fmt));
+                    break 'cand;
+                }
+                Err(e) => last_err = Some(e),
+            }
         }
     }
 
@@ -500,6 +540,7 @@ where
         software::scaling::Context,
     )> = None;
     let mut ff_frame = frame::Video::empty();
+    let mut sw_transfer_frame = frame::Video::empty();
     let mut scaled_frame = frame::Video::empty();
     let mut pkt = Packet::empty();
     let mut out_pkt = Packet::empty();
@@ -556,14 +597,15 @@ where
                     .map(|st| st.min(frame_time))
                     .unwrap_or(frame_time)
             });
-            let rel_time = kadr_core::Time((frame_time.0 - origin.0).max(0));
+            let rel_time = kadr_core::Time(frame_time.0.saturating_sub(origin.0).max(0));
             let rescaled = crate::ts::time_to_ff_ts(rel_time, enc_tb);
             match last_enc_pts {
-                Some(prev) if rescaled <= prev => prev + frame_step_enc,
+                // Advance by +1 tick (11 us at 90 kHz) instead of a full frame step to prevent VFR drift.
+                Some(prev) if rescaled <= prev => prev.saturating_add(1),
                 _ => rescaled.max(0),
             }
         } else {
-            last_enc_pts.map_or(0, |prev| prev + frame_step_enc)
+            last_enc_pts.map_or(0, |prev| prev.saturating_add(frame_step_enc))
         };
         last_enc_pts = Some(enc_pts);
 
@@ -632,6 +674,7 @@ where
         Ok(())
     };
 
+    let mut hw_transfer_err = false;
     while crate::read_packet(&mut ictx, &mut pkt).is_ok() {
         if cancel.load(Ordering::Acquire) {
             return Err(MediaError::Cancelled);
@@ -646,8 +689,25 @@ where
             if cancel.load(Ordering::Acquire) {
                 return Err(MediaError::Cancelled);
             }
+            let frame_to_encode = if let Some(hw) = &hw_dec_state {
+                match crate::hw_decode::transfer_if_hw_frame(
+                    &ff_frame,
+                    &mut sw_transfer_frame,
+                    hw.hw_pix_fmt,
+                ) {
+                    Ok(true) => &sw_transfer_frame,
+                    Ok(false) => &ff_frame,
+                    Err(_) => {
+                        crate::hw_decode::invalidate_shared_hw_device(hw.backend);
+                        hw_transfer_err = true;
+                        break;
+                    }
+                }
+            } else {
+                &ff_frame
+            };
             process_decoded(
-                &ff_frame,
+                frame_to_encode,
                 &mut scaler,
                 &mut scaled_frame,
                 &mut v_encoder,
@@ -655,6 +715,26 @@ where
                 &mut out_pkt,
             )?;
         }
+        if hw_transfer_err {
+            break;
+        }
+    }
+
+    if hw_transfer_err && hw_dec_state.take().is_some() {
+        // Retry cleanly in pure CPU mode from the start if HW surface transfer failed mid-stream.
+        return transcode_proxy_video(
+            src_path,
+            stream_index,
+            src_w,
+            src_h,
+            fps,
+            total_secs,
+            out_path,
+            res,
+            false,
+            cancel,
+            on_progress,
+        );
     }
 
     let _ = decoder.send_eof();
@@ -662,14 +742,34 @@ where
         if cancel.load(Ordering::Acquire) {
             return Err(MediaError::Cancelled);
         }
+        let frame_to_encode = if let Some(hw) = &hw_dec_state {
+            match crate::hw_decode::transfer_if_hw_frame(
+                &ff_frame,
+                &mut sw_transfer_frame,
+                hw.hw_pix_fmt,
+            ) {
+                Ok(true) => &sw_transfer_frame,
+                Ok(false) => &ff_frame,
+                Err(_) => break,
+            }
+        } else {
+            &ff_frame
+        };
         process_decoded(
-            &ff_frame,
+            frame_to_encode,
             &mut scaler,
             &mut scaled_frame,
             &mut v_encoder,
             &mut octx,
             &mut out_pkt,
         )?;
+    }
+
+    if cancel.load(Ordering::Acquire) {
+        return Err(MediaError::Cancelled);
+    }
+    if frames_done == 0 {
+        return Err(MediaError::FrameNotFound);
     }
 
     v_encoder.send_eof()?;

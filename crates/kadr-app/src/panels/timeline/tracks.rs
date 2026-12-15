@@ -1,5 +1,6 @@
+use super::TimelineCtx;
 use super::context_menu::{show_clip_context_menu, show_track_header_context_menu};
-use super::drag::{handle_clip_body_drag, handle_rolling_drag, handle_trim_drag};
+use super::drag::{DragClipInfo, handle_clip_body_drag, handle_rolling_drag, handle_trim_drag};
 use super::state::{
     ActiveTimelineDrag, DIVIDER_H, HEADER_W, HSCROLL_H, HSCROLL_ROW_H, HScrollDrag, TRACK_GAP,
     TRACK_H, TRIM_HANDLE_PX, TimelineViewState, TrackSlot, compute_hscroll_metrics,
@@ -10,12 +11,7 @@ use crate::panels::{AppAction, EditTool};
 use egui::{
     Color32, CornerRadius, CursorIcon, FontId, PointerButton, Pos2, Rect, Sense, Stroke, Vec2,
 };
-use kadr_audio::WaveformCache;
-use kadr_core::{
-    Clip, ClipId, MediaId, Project, SetTrackFlags, Time, Track, TrackId, TrackKind, TransitionId,
-    TrimEdge,
-};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use kadr_core::{Clip, ClipId, Project, SetTrackFlags, Time, Track, TrackId, TrackKind, TrimEdge};
 
 /// Renders the scrollable V/A track rows with headers and returns the collected `TrackSlot`s
 /// alongside the scroll area's inner clipping rectangle.
@@ -199,23 +195,24 @@ fn compute_clip_display_geometry(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn paint_clip_visuals(
     painter: &egui::Painter,
-    clip: &Clip,
-    trk_kind: TrackKind,
-    clip_rect: Rect,
-    clip_visible: Rect,
-    canvas_left: f32,
-    canvas_right: f32,
-    is_selected: bool,
-    is_missing: bool,
-    project: &Project,
-    thumbnails: &HashMap<MediaId, egui::TextureHandle>,
-    waveforms: &WaveformCache,
-    lang: Language,
+    target: &ClipRenderTarget<'_>,
+    ctx: &TimelineCtx<'_>,
     state: &mut TimelineViewState,
 ) {
+    let clip = &target.trk.clips[target.clip_idx];
+    let trk_kind = target.trk.kind;
+    let clip_rect = target.rect;
+    let clip_visible = target.visible;
+    let canvas_left = ctx.canvas_left;
+    let canvas_right = ctx.canvas_right;
+    let is_selected = ctx.selected_clips.contains(&clip.id);
+    let is_missing = ctx.missing_media.contains(&clip.source);
+    let project = ctx.project;
+    let thumbnails = ctx.thumbnails;
+    let waveforms = ctx.waveforms;
+    let lang = ctx.lang;
     let fill = if is_missing {
         Color32::from_rgb(122, 34, 38)
     } else if trk_kind == TrackKind::Video {
@@ -425,29 +422,30 @@ fn paint_clip_visuals(
     );
 }
 
-#[allow(clippy::too_many_arguments)]
+struct ClipRenderTarget<'a> {
+    trk: &'a Track,
+    clip_idx: usize,
+    slot: &'a TrackSlot,
+    rect: Rect,
+    visible: Rect,
+}
+
 fn interact_clip(
     ui: &mut egui::Ui,
-    trk: &Track,
-    clip_idx: usize,
-    slot: &TrackSlot,
-    clip_rect: Rect,
-    visible_canvas_rect: Rect,
-    x0: f32,
-    canvas_left: f32,
-    is_selected: bool,
-    is_dragged_clip: bool,
-    playhead: Time,
-    project: &Project,
+    target: &ClipRenderTarget<'_>,
     track_slots: &[TrackSlot],
-    selected_clips: &BTreeSet<ClipId>,
-    edit_tool: EditTool,
-    lang: Language,
+    ctx: &TimelineCtx<'_>,
     state: &mut TimelineViewState,
     actions: &mut Vec<AppAction>,
-    any_clip_interacted: &mut bool,
-) {
+) -> bool {
+    let trk = target.trk;
+    let clip_idx = target.clip_idx;
+    let slot = target.slot;
+    let clip_rect = target.rect;
     let clip = &trk.clips[clip_idx];
+    let is_dragged_clip = state.dragged_clip_id() == Some(clip.id);
+    let mut interacted = false;
+
     let left_edge_r = Rect::from_min_max(
         clip_rect.min,
         Pos2::new(
@@ -478,7 +476,7 @@ fn interact_clip(
         None
     };
 
-    let left_edge_vis = left_edge_r.intersect(visible_canvas_rect);
+    let left_edge_vis = left_edge_r.intersect(ctx.visible_canvas_rect);
     if left_edge_vis.is_positive() || is_dragged_clip {
         let l_resp = ui.interact(
             if left_edge_vis.is_positive() {
@@ -490,7 +488,7 @@ fn interact_clip(
             Sense::drag(),
         );
         if l_resp.dragged() || l_resp.hovered() {
-            *any_clip_interacted = true;
+            interacted = true;
         }
         if (l_resp.hovered() || l_resp.dragged_by(PointerButton::Primary))
             && state.pan_drag.is_none()
@@ -498,39 +496,16 @@ fn interact_clip(
         {
             ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
         }
-        if edit_tool == EditTool::Rolling
-            && let Some((lid, rid, junc)) = left_touching
+        if ctx.edit_tool == EditTool::Rolling
+            && let Some(junction) = left_touching
         {
-            handle_rolling_drag(
-                ui,
-                &l_resp,
-                slot.id,
-                lid,
-                rid,
-                junc,
-                canvas_left,
-                playhead,
-                project,
-                state,
-                actions,
-            );
+            handle_rolling_drag(ui, &l_resp, slot.id, junction, ctx, state, actions);
         } else {
-            handle_trim_drag(
-                ui,
-                &l_resp,
-                clip,
-                TrimEdge::Left,
-                edit_tool == EditTool::Ripple,
-                canvas_left,
-                playhead,
-                project,
-                state,
-                actions,
-            );
+            handle_trim_drag(ui, &l_resp, clip, TrimEdge::Left, ctx, state, actions);
         }
     }
 
-    let right_edge_vis = right_edge_r.intersect(visible_canvas_rect);
+    let right_edge_vis = right_edge_r.intersect(ctx.visible_canvas_rect);
     if right_edge_vis.is_positive() || is_dragged_clip {
         let r_resp = ui.interact(
             if right_edge_vis.is_positive() {
@@ -542,7 +517,7 @@ fn interact_clip(
             Sense::drag(),
         );
         if r_resp.dragged() || r_resp.hovered() {
-            *any_clip_interacted = true;
+            interacted = true;
         }
         if (r_resp.hovered() || r_resp.dragged_by(PointerButton::Primary))
             && state.pan_drag.is_none()
@@ -550,35 +525,12 @@ fn interact_clip(
         {
             ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
         }
-        if edit_tool == EditTool::Rolling
-            && let Some((lid, rid, junc)) = right_touching
+        if ctx.edit_tool == EditTool::Rolling
+            && let Some(junction) = right_touching
         {
-            handle_rolling_drag(
-                ui,
-                &r_resp,
-                slot.id,
-                lid,
-                rid,
-                junc,
-                canvas_left,
-                playhead,
-                project,
-                state,
-                actions,
-            );
+            handle_rolling_drag(ui, &r_resp, slot.id, junction, ctx, state, actions);
         } else {
-            handle_trim_drag(
-                ui,
-                &r_resp,
-                clip,
-                TrimEdge::Right,
-                edit_tool == EditTool::Ripple,
-                canvas_left,
-                playhead,
-                project,
-                state,
-                actions,
-            );
+            handle_trim_drag(ui, &r_resp, clip, TrimEdge::Right, ctx, state, actions);
         }
     }
 
@@ -589,7 +541,7 @@ fn interact_clip(
             clip_rect.bottom(),
         ),
     );
-    let body_vis = body_r.intersect(visible_canvas_rect);
+    let body_vis = body_r.intersect(ctx.visible_canvas_rect);
     if body_vis.is_positive() || is_dragged_clip {
         let b_resp = ui.interact(
             if body_vis.is_positive() {
@@ -601,7 +553,7 @@ fn interact_clip(
             Sense::click_and_drag(),
         );
         if b_resp.hovered() || b_resp.dragged() || b_resp.clicked() {
-            *any_clip_interacted = true;
+            interacted = true;
         }
 
         // Multi-select click handling (Shift+Click adds, Ctrl+Click toggles, plain click selects)
@@ -616,59 +568,28 @@ fn interact_clip(
             }
         }
 
-        show_clip_context_menu(
-            &b_resp,
-            clip,
-            trk.kind,
-            is_selected,
-            selected_clips,
-            playhead,
-            lang,
-            actions,
-        );
+        show_clip_context_menu(&b_resp, clip, trk.kind, ctx, actions);
 
-        handle_clip_body_drag(
-            ui,
-            &b_resp,
+        let info = DragClipInfo {
             clip,
-            slot.id,
-            trk.kind,
-            x0,
-            canvas_left,
-            playhead,
-            project,
-            track_slots,
-            selected_clips,
-            edit_tool,
-            state,
-            actions,
-        );
+            slot,
+            x0: clip_rect.left(),
+        };
+        handle_clip_body_drag(ui, &b_resp, &info, track_slots, ctx, state, actions);
     }
+    interacted
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn paint_and_interact_tracks(
     ui: &mut egui::Ui,
     painter: &egui::Painter,
     track_slots: &[TrackSlot],
-    visible_canvas_rect: Rect,
-    canvas_left: f32,
-    canvas_right: f32,
-    enabled: bool,
-    playhead: Time,
-    project: &Project,
-    thumbnails: &HashMap<MediaId, egui::TextureHandle>,
-    waveforms: &WaveformCache,
-    missing_media: &HashSet<MediaId>,
-    selected_clips: &BTreeSet<ClipId>,
-    selected_transition: Option<(TrackId, TransitionId)>,
-    edit_tool: EditTool,
-    lang: Language,
+    ctx: &TimelineCtx<'_>,
     state: &mut TimelineViewState,
     actions: &mut Vec<AppAction>,
 ) -> (Vec<(ClipId, Rect)>, bool) {
     let vis_t0 = Time::from_secs_f64(state.scroll_secs as f64);
-    let vis_t1 = Time::from_secs_f64(state.x_to_secs(canvas_right, canvas_left));
+    let vis_t1 = Time::from_secs_f64(state.x_to_secs(ctx.canvas_right, ctx.canvas_left));
     let mut rendered_clip_rects: Vec<(ClipId, Rect)> = Vec::new();
     let mut any_clip_interacted = false;
 
@@ -683,7 +604,7 @@ pub(super) fn paint_and_interact_tracks(
         painter.rect_filled(slot.rect, 3.0, lane_bg);
         let _ = (&slot.name, slot.solo);
 
-        let Some(trk) = project.timeline.find_track(slot.id) else {
+        let Some(trk) = ctx.project.timeline.find_track(slot.id) else {
             continue;
         };
 
@@ -707,8 +628,8 @@ pub(super) fn paint_and_interact_tracks(
                 .map(|s| s.rect)
                 .unwrap_or(slot.rect);
 
-            let x0 = state.time_to_x(disp_start, canvas_left);
-            let x1 = state.time_to_x(disp_start + disp_dur, canvas_left);
+            let x0 = state.time_to_x(disp_start, ctx.canvas_left);
+            let x1 = state.time_to_x(disp_start + disp_dur, ctx.canvas_left);
             let clip_rect = Rect::from_min_max(
                 Pos2::new(x0, target_rect.top() + 3.0),
                 Pos2::new(x1.max(x0 + 6.0), target_rect.bottom() - 3.0),
@@ -718,52 +639,22 @@ pub(super) fn paint_and_interact_tracks(
             }
 
             let is_dragged_clip = dragged_clip_id == Some(clip.id);
-            let clip_visible = clip_rect.intersect(visible_canvas_rect);
+            let clip_visible = clip_rect.intersect(ctx.visible_canvas_rect);
             if !clip_visible.is_positive() && !is_dragged_clip {
                 continue;
             }
 
-            let is_selected = selected_clips.contains(&clip.id);
-            let is_missing = missing_media.contains(&clip.source);
-            paint_clip_visuals(
-                painter,
-                clip,
-                trk.kind,
-                clip_rect,
-                clip_visible,
-                canvas_left,
-                canvas_right,
-                is_selected,
-                is_missing,
-                project,
-                thumbnails,
-                waveforms,
-                lang,
-                state,
-            );
+            let target = ClipRenderTarget {
+                trk,
+                clip_idx,
+                slot,
+                rect: clip_rect,
+                visible: clip_visible,
+            };
+            paint_clip_visuals(painter, &target, ctx, state);
 
-            if enabled && clip_rect.width() >= 6.0 && !trk.locked {
-                interact_clip(
-                    ui,
-                    trk,
-                    clip_idx,
-                    slot,
-                    clip_rect,
-                    visible_canvas_rect,
-                    x0,
-                    canvas_left,
-                    is_selected,
-                    is_dragged_clip,
-                    playhead,
-                    project,
-                    track_slots,
-                    selected_clips,
-                    edit_tool,
-                    lang,
-                    state,
-                    actions,
-                    &mut any_clip_interacted,
-                );
+            if ctx.enabled && clip_rect.width() >= 6.0 && !trk.locked {
+                any_clip_interacted |= interact_clip(ui, &target, track_slots, ctx, state, actions);
             }
         }
 
@@ -771,17 +662,17 @@ pub(super) fn paint_and_interact_tracks(
         for tr in &trk.transitions {
             if let Some(left) = trk.find_clip(tr.left) {
                 let (t0, t1) = tr.span_at_junction(left.timeline_end());
-                let x0 = state.time_to_x(t0, canvas_left);
-                let x1 = state.time_to_x(t1, canvas_left);
+                let x0 = state.time_to_x(t0, ctx.canvas_left);
+                let x1 = state.time_to_x(t1, ctx.canvas_left);
                 let tr_rect = Rect::from_min_max(
                     Pos2::new(x0, slot.rect.top() + 6.0),
                     Pos2::new(x1.max(x0 + 12.0), slot.rect.bottom() - 6.0),
                 );
-                let tr_vis = tr_rect.intersect(visible_canvas_rect);
+                let tr_vis = tr_rect.intersect(ctx.visible_canvas_rect);
                 if !tr_vis.is_positive() {
                     continue;
                 }
-                let sel = selected_transition == Some((slot.id, tr.id));
+                let sel = ctx.selected_transition == Some((slot.id, tr.id));
                 let bg = if sel {
                     Color32::from_rgba_unmultiplied(251, 191, 36, 175)
                 } else {
@@ -801,7 +692,7 @@ pub(super) fn paint_and_interact_tracks(
                     FontId::proportional(13.0),
                     Color32::WHITE,
                 );
-                if enabled {
+                if ctx.enabled {
                     let tr_resp = ui.interact(
                         tr_vis,
                         ui.make_persistent_id(("tr_sel", tr.id)),
@@ -819,17 +710,17 @@ pub(super) fn paint_and_interact_tracks(
     (rendered_clip_rects, any_clip_interacted)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn paint_canvas_overlays(
     painter: &egui::Painter,
-    project: &Project,
-    playhead: Time,
+    ctx: &TimelineCtx<'_>,
     active_snap_secs: Option<f64>,
-    canvas_left: f32,
-    canvas_right: f32,
     tracks_clip_rect: Rect,
     state: &TimelineViewState,
 ) {
+    let project = ctx.project;
+    let playhead = ctx.playhead;
+    let canvas_left = ctx.canvas_left;
+    let canvas_right = ctx.canvas_right;
     // Vertical lines for timeline markers across tracks
     for m in &project.timeline.markers {
         if m.clip_id.is_none() {
@@ -872,18 +763,18 @@ pub(super) fn paint_canvas_overlays(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn show_horizontal_scrollbar(
     ui: &mut egui::Ui,
-    full_rect: Rect,
+    ctx: &TimelineCtx<'_>,
     tracks_clip_rect: Rect,
-    canvas_left: f32,
-    canvas_right: f32,
-    canvas_w: f32,
-    enabled: bool,
-    project: &Project,
     state: &mut TimelineViewState,
 ) {
+    let full_rect = ctx.full_rect;
+    let canvas_left = ctx.canvas_left;
+    let canvas_right = ctx.canvas_right;
+    let canvas_w = ctx.canvas_w;
+    let enabled = ctx.enabled;
+    let project = ctx.project;
     let track_bottom = full_rect.bottom() - 1.0;
     let track_top = (track_bottom - HSCROLL_H).max(tracks_clip_rect.bottom() + 2.0);
     let track_rect = Rect::from_min_max(

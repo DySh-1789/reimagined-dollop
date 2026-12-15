@@ -47,6 +47,7 @@ pub struct FrameUploader {
     frame_seq: u64,
     upload_count: u64,
     cache_hit_count: u64,
+    eviction_gen: u64,
 }
 
 impl FrameUploader {
@@ -96,6 +97,7 @@ impl FrameUploader {
             frame_seq: 0,
             upload_count: 0,
             cache_hit_count: 0,
+            eviction_gen: 0,
         }
     }
 
@@ -109,6 +111,10 @@ impl FrameUploader {
 
     pub fn cache_hit_count(&self) -> u64 {
         self.cache_hit_count
+    }
+
+    pub fn eviction_gen(&self) -> u64 {
+        self.eviction_gen
     }
 
     pub fn has_cached_frame(&self, frame_id: u64) -> bool {
@@ -152,6 +158,7 @@ impl FrameUploader {
         });
 
         // Evict stale cached frames (> STALE_BUCKET_FRAMES old).
+        let cached_before = self.cached_frames.len();
         self.cached_frames.retain(|_, entry| {
             let keep = cur.saturating_sub(entry.last_used_frame) <= STALE_BUCKET_FRAMES;
             if !keep {
@@ -159,6 +166,9 @@ impl FrameUploader {
             }
             keep
         });
+        if self.cached_frames.len() != cached_before {
+            self.eviction_gen = self.eviction_gen.wrapping_add(1);
+        }
 
         // Incremental LRU eviction when over effective budget, protecting prev_frame working set.
         while self.pooled_bytes > effective_budget {
@@ -196,6 +206,7 @@ impl FrameUploader {
             if let Some(fid) = oldest_cached {
                 if let Some(removed) = self.cached_frames.remove(&fid) {
                     self.pooled_bytes = self.pooled_bytes.saturating_sub(removed.bytes);
+                    self.eviction_gen = self.eviction_gen.wrapping_add(1);
                 }
                 continue;
             }
@@ -231,10 +242,18 @@ impl FrameUploader {
                 && entry.width == w
                 && entry.height == h
                 && entry.format == frame.format
+                && !entry.planes.is_empty()
             {
                 entry.last_used_frame = self.frame_seq;
+                for (_, pt) in &mut entry.planes {
+                    pt.last_used_frame = self.frame_seq;
+                }
                 self.cache_hit_count = self.cache_hit_count.saturating_add(1);
-                let p0 = entry.planes[0].1.view.clone();
+                let p0 = entry
+                    .planes
+                    .first()
+                    .map(|(_, pt)| pt.view.clone())
+                    .unwrap_or_else(|| self.dummy_view.clone());
                 let p1 = entry
                     .planes
                     .get(1)
@@ -257,6 +276,7 @@ impl FrameUploader {
                 };
             }
             if let Some(old) = self.cached_frames.remove(&frame.frame_id) {
+                self.eviction_gen = self.eviction_gen.wrapping_add(1);
                 for (k, pt) in old.planes {
                     self.free_pool.entry(k).or_default().push(pt);
                 }
@@ -264,14 +284,12 @@ impl FrameUploader {
         }
 
         let mut uploaded_planes: Vec<(PlaneKey, PooledTex)> = Vec::with_capacity(3);
+        let dummy = self.dummy_view.clone();
+        let dummy_triple = || (dummy.clone(), dummy.clone(), dummy.clone());
         let (p0, p1, p2) = match frame.format {
             PixelFormat::Yuv420p => {
                 if frame.planes.len() < 3 {
-                    (
-                        self.dummy_view.clone(),
-                        self.dummy_view.clone(),
-                        self.dummy_view.clone(),
-                    )
+                    dummy_triple()
                 } else {
                     let cw = w.div_ceil(2);
                     let ch = h.div_ceil(2);
@@ -308,22 +326,28 @@ impl FrameUploader {
                         frame.planes[2].stride,
                         1,
                     );
-                    let v0 = t0.1.view.clone();
-                    let v1 = t1.1.view.clone();
-                    let v2 = t2.1.view.clone();
-                    uploaded_planes.push(t0);
-                    uploaded_planes.push(t1);
-                    uploaded_planes.push(t2);
-                    (v0, v1, v2)
+                    match (t0, t1, t2) {
+                        (Some(t0), Some(t1), Some(t2)) => {
+                            let v0 = t0.1.view.clone();
+                            let v1 = t1.1.view.clone();
+                            let v2 = t2.1.view.clone();
+                            uploaded_planes.push(t0);
+                            uploaded_planes.push(t1);
+                            uploaded_planes.push(t2);
+                            (v0, v1, v2)
+                        }
+                        (t0, t1, t2) => {
+                            for (k, pt) in [t0, t1, t2].into_iter().flatten() {
+                                self.free_pool.entry(k).or_default().push(pt);
+                            }
+                            dummy_triple()
+                        }
+                    }
                 }
             }
             PixelFormat::Nv12 => {
                 if frame.planes.len() < 2 {
-                    (
-                        self.dummy_view.clone(),
-                        self.dummy_view.clone(),
-                        self.dummy_view.clone(),
-                    )
+                    dummy_triple()
                 } else {
                     let cw = w.div_ceil(2);
                     let ch = h.div_ceil(2);
@@ -349,35 +373,42 @@ impl FrameUploader {
                         frame.planes[1].stride,
                         2,
                     );
-                    let v0 = t0.1.view.clone();
-                    let v1 = t1.1.view.clone();
-                    uploaded_planes.push(t0);
-                    uploaded_planes.push(t1);
-                    (v0, v1, self.dummy_view.clone())
+                    match (t0, t1) {
+                        (Some(t0), Some(t1)) => {
+                            let v0 = t0.1.view.clone();
+                            let v1 = t1.1.view.clone();
+                            uploaded_planes.push(t0);
+                            uploaded_planes.push(t1);
+                            (v0, v1, dummy.clone())
+                        }
+                        (t0, t1) => {
+                            for (k, pt) in [t0, t1].into_iter().flatten() {
+                                self.free_pool.entry(k).or_default().push(pt);
+                            }
+                            dummy_triple()
+                        }
+                    }
                 }
             }
             PixelFormat::Rgba8 => {
                 if frame.planes.is_empty() {
-                    (
-                        self.dummy_view.clone(),
-                        self.dummy_view.clone(),
-                        self.dummy_view.clone(),
-                    )
-                } else {
-                    let t0 = self.acquire_and_write_plane(
-                        device,
-                        queue,
-                        "rgba8",
-                        w,
-                        h,
-                        wgpu::TextureFormat::Rgba8Unorm,
-                        &frame.planes[0].data,
-                        frame.planes[0].stride,
-                        4,
-                    );
+                    dummy_triple()
+                } else if let Some(t0) = self.acquire_and_write_plane(
+                    device,
+                    queue,
+                    "rgba8",
+                    w,
+                    h,
+                    wgpu::TextureFormat::Rgba8Unorm,
+                    &frame.planes[0].data,
+                    frame.planes[0].stride,
+                    4,
+                ) {
                     let v0 = t0.1.view.clone();
                     uploaded_planes.push(t0);
-                    (v0, self.dummy_view.clone(), self.dummy_view.clone())
+                    (v0, dummy.clone(), dummy.clone())
+                } else {
+                    dummy_triple()
                 }
             }
         };
@@ -385,7 +416,7 @@ impl FrameUploader {
         self.upload_count = self.upload_count.saturating_add(1);
         let entry_bytes: usize = uploaded_planes.iter().map(|(_, pt)| pt.bytes).sum();
 
-        if frame.frame_id != 0 {
+        if frame.frame_id != 0 && !uploaded_planes.is_empty() {
             self.cached_frames.insert(
                 frame.frame_id,
                 CachedFrame {
@@ -428,6 +459,7 @@ impl FrameUploader {
             .min_by_key(|(_, c)| c.last_used_frame)
             .map(|(id, _)| *id)?;
         let removed = self.cached_frames.remove(&candidate_id)?;
+        self.eviction_gen = self.eviction_gen.wrapping_add(1);
         let mut found = None;
         for (k, pt) in removed.planes {
             if found.is_none() && k == wanted_key {
@@ -451,7 +483,16 @@ impl FrameUploader {
         data: &[u8],
         stride: u32,
         bpp: u32,
-    ) -> (PlaneKey, PooledTex) {
+    ) -> Option<(PlaneKey, PooledTex)> {
+        let min_row = width.checked_mul(bpp)?;
+        let bpr = stride.max(min_row);
+        let needed_bytes = (bpr as usize)
+            .checked_mul(height.saturating_sub(1) as usize)?
+            .checked_add(min_row as usize)?;
+        if data.len() < needed_bytes {
+            return None;
+        }
+
         let key = (width, height, format);
         let bytes_per_tex = (width as usize)
             .saturating_mul(height as usize)
@@ -491,8 +532,6 @@ impl FrameUploader {
         };
         pt.last_used_frame = self.frame_seq;
 
-        let min_row = width * bpp;
-        let bpr = stride.max(min_row);
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &pt.tex,
@@ -512,6 +551,6 @@ impl FrameUploader {
                 depth_or_array_layers: 1,
             },
         );
-        (key, pt)
+        Some((key, pt))
     }
 }

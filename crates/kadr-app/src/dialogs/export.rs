@@ -4,12 +4,21 @@ use kadr_export::{
 };
 use kadr_media::available_h264_encoders;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+
+fn cached_h264_encoders(preference: &[String]) -> Vec<String> {
+    static CACHED: OnceLock<Vec<String>> = OnceLock::new();
+    CACHED
+        .get_or_init(|| available_h264_encoders(preference))
+        .clone()
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExportDialogEvent {
     None,
-    Started,
+    /// Emitted when the user clicks "Start Export"; the caller must release playback caches and
+    /// stop background media/proxy workers before invoking [`ExportDialogState::start_export`].
+    RequestStart,
     Finished(Option<String>),
 }
 
@@ -31,7 +40,7 @@ impl ExportDialogState {
         let mut settings = ExportSettings::from_project(project, default_out);
         settings.compact_vram = compact_vram;
         settings.hw_decode = hw_decode;
-        let encoders = available_h264_encoders(&settings.encoder_preference);
+        let encoders = cached_h264_encoders(&settings.encoder_preference);
         let selected_encoder = encoders
             .first()
             .cloned()
@@ -53,6 +62,31 @@ impl ExportDialogState {
             .is_some_and(|h| !h.is_finished())
     }
 
+    /// Spawns the background export thread after the caller has flushed playback caches and
+    /// stopped competing media/proxy workers.
+    pub fn start_export(&mut self, project: &Project, ctx: egui::Context) {
+        if self.is_running() {
+            return;
+        }
+        let mut cfg = self.settings.clone();
+        let mut pref = vec![self.selected_encoder.clone()];
+        for e in &self.settings.encoder_preference {
+            if e != &self.selected_encoder {
+                pref.push(e.clone());
+            }
+        }
+        cfg.encoder_preference = pref;
+        self.active_encoder_name = None;
+        self.last_progress = None;
+        let on_progress: Arc<dyn Fn() + Send + Sync> = Arc::new(move || ctx.request_repaint());
+        self.active_export = Some(spawn_export_with_repaint(
+            project.clone(),
+            cfg,
+            Some(on_progress),
+        ));
+        self.was_running = true;
+    }
+
     pub fn cancel_and_join(&mut self) {
         if let Some(handle) = self.active_export.take() {
             handle.request_cancel();
@@ -64,7 +98,6 @@ impl ExportDialogState {
 
 pub fn show(
     ctx: &egui::Context,
-    project: &Project,
     state: &mut Option<ExportDialogState>,
     lang: crate::i18n::Language,
 ) -> ExportDialogEvent {
@@ -321,26 +354,7 @@ pub fn show(
                         .button(lang.t("Start Export", "Начать экспорт"))
                         .clicked()
                     {
-                        let mut cfg = dlg.settings.clone();
-                        let mut pref = vec![dlg.selected_encoder.clone()];
-                        for e in &dlg.settings.encoder_preference {
-                            if e != &dlg.selected_encoder {
-                                pref.push(e.clone());
-                            }
-                        }
-                        cfg.encoder_preference = pref;
-                        dlg.active_encoder_name = None;
-                        dlg.last_progress = None;
-                        let repaint_ctx = ctx.clone();
-                        let on_progress: Arc<dyn Fn() + Send + Sync> =
-                            Arc::new(move || repaint_ctx.request_repaint());
-                        dlg.active_export = Some(spawn_export_with_repaint(
-                            project.clone(),
-                            cfg,
-                            Some(on_progress),
-                        ));
-                        dlg.was_running = true;
-                        event = ExportDialogEvent::Started;
+                        event = ExportDialogEvent::RequestStart;
                     }
                     if ui.button(lang.t("Close", "Закрыть")).clicked() {
                         close_requested = true;

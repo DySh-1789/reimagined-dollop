@@ -50,6 +50,11 @@ fn soft_limit(x: f32) -> f32 {
     }
 }
 
+#[inline(always)]
+fn sanitize_sample(s: f32) -> f32 {
+    if s.is_finite() { s } else { 0.0 }
+}
+
 /// Real-time safe stereo mixer with zero heap allocations.
 /// `out` must have even length (interleaved `[L, R, ...]`).
 pub fn mix_stereo_block(inputs: &[MixInput<'_>], out: &mut [f32]) {
@@ -71,16 +76,20 @@ pub fn mix_stereo_block(inputs: &[MixInput<'_>], out: &mut [f32]) {
         }
         let (pan_l, pan_r) = pan_gains(input.pan);
         let input_frames = (input.samples.len() / 2).min(frames);
-        let fade_delta = input.fade_end_gain - input.fade_start_gain;
+        let fade_start = sanitize_sample(input.fade_start_gain);
+        let fade_end = sanitize_sample(input.fade_end_gain);
+        let fade_delta = fade_end - fade_start;
 
         for i in 0..input_frames {
             let t = i as f32 * inv_frames;
-            let fade = input.fade_start_gain + fade_delta * t;
+            let fade = fade_start + fade_delta * t;
             let g_l = base_gain * fade * pan_l;
             let g_r = base_gain * fade * pan_r;
             let idx = i * 2;
-            out[idx] += input.samples[idx] * g_l;
-            out[idx + 1] += input.samples[idx + 1] * g_r;
+            let sl = sanitize_sample(input.samples[idx]);
+            let sr = sanitize_sample(input.samples[idx + 1]);
+            out[idx] += sl * g_l;
+            out[idx + 1] += sr * g_r;
         }
     }
 
@@ -98,7 +107,7 @@ pub trait PcmSample: Copy {
 impl PcmSample for f32 {
     #[inline(always)]
     fn to_f32(self) -> f32 {
-        self
+        if self.is_finite() { self } else { 0.0 }
     }
 }
 
@@ -106,6 +115,76 @@ impl PcmSample for i16 {
     #[inline(always)]
     fn to_f32(self) -> f32 {
         self as f32 * (1.0 / 32768.0)
+    }
+}
+
+/// Reads a stereo sample at fractional frame `src_f`, applying a box-filter anti-aliasing average
+/// across `[src_f, src_f + src_step)` when downsampling (`src_step > 1.05`) and linear
+/// interpolation otherwise. All source samples are sanitized against `NaN`/`Inf`.
+#[inline]
+fn sample_resampled_stereo<S: PcmSample>(
+    pcm: &[S],
+    pcm_frames: usize,
+    src_f: f64,
+    src_step: f64,
+) -> (f32, f32) {
+    if pcm_frames == 0 || src_f < 0.0 {
+        return (0.0, 0.0);
+    }
+    if src_step <= 1.05 {
+        let s0 = src_f.floor() as usize;
+        if s0 >= pcm_frames {
+            return (0.0, 0.0);
+        }
+        let s1 = (s0 + 1).min(pcm_frames - 1);
+        let frac = (src_f - s0 as f64) as f32;
+        let l = pcm[s0 * 2].to_f32() * (1.0 - frac) + pcm[s1 * 2].to_f32() * frac;
+        let r = pcm[s0 * 2 + 1].to_f32() * (1.0 - frac) + pcm[s1 * 2 + 1].to_f32() * frac;
+        return (l, r);
+    }
+
+    let a = src_f;
+    let b = (src_f + src_step).min(pcm_frames as f64);
+    let span = b - a;
+    if span <= 1e-6 {
+        let s0 = (a.floor() as usize).min(pcm_frames - 1);
+        return (pcm[s0 * 2].to_f32(), pcm[s0 * 2 + 1].to_f32());
+    }
+
+    if span <= 32.0 {
+        let k_start = (a.floor() as usize).min(pcm_frames - 1);
+        let k_end = (b.ceil() as usize).min(pcm_frames);
+        let mut sum_l = 0.0_f64;
+        let mut sum_r = 0.0_f64;
+        let mut sum_w = 0.0_f64;
+        for k in k_start..k_end {
+            let lo = (k as f64).max(a);
+            let hi = ((k + 1) as f64).min(b);
+            let w = (hi - lo).max(0.0);
+            if w > 0.0 {
+                sum_l += pcm[k * 2].to_f32() as f64 * w;
+                sum_r += pcm[k * 2 + 1].to_f32() as f64 * w;
+                sum_w += w;
+            }
+        }
+        if sum_w > 0.0 {
+            ((sum_l / sum_w) as f32, (sum_r / sum_w) as f32)
+        } else {
+            (0.0, 0.0)
+        }
+    } else {
+        // Cap per-sample work to 32 uniformly spaced taps for extreme fast-forward ratios.
+        const TAPS: usize = 32;
+        let step = span / TAPS as f64;
+        let mut sum_l = 0.0_f64;
+        let mut sum_r = 0.0_f64;
+        for t in 0..TAPS {
+            let idx = ((a + (t as f64 + 0.5) * step).floor() as usize).min(pcm_frames - 1);
+            sum_l += pcm[idx * 2].to_f32() as f64;
+            sum_r += pcm[idx * 2 + 1].to_f32() as f64;
+        }
+        let inv = 1.0 / TAPS as f64;
+        ((sum_l * inv) as f32, (sum_r * inv) as f32)
     }
 }
 
@@ -433,19 +512,11 @@ pub fn render_timeline_audio_block<'a, S, F>(
             for i in i_lo..i_hi {
                 let sample_pos = (start_frame + i as u64) as f64;
                 let src_f = src_base + sample_pos * src_step;
-                if src_f < 0.0 {
+                if src_f < 0.0 || src_f >= pcm_frames as f64 {
                     continue;
                 }
-                let s0 = src_f.floor() as usize;
-                if s0 >= pcm_frames {
-                    continue;
-                }
-                let s1 = (s0 + 1).min(pcm_frames - 1);
-                let frac = (src_f - s0 as f64) as f32;
                 let xfade = eval_fade_gain(sample_pos, left_fade, right_fade);
-
-                let l = pcm[s0 * 2].to_f32() * (1.0 - frac) + pcm[s1 * 2].to_f32() * frac;
-                let r = pcm[s0 * 2 + 1].to_f32() * (1.0 - frac) + pcm[s1 * 2 + 1].to_f32() * frac;
+                let (l, r) = sample_resampled_stereo(pcm, pcm_frames, src_f, src_step);
 
                 let out_i = i * 2;
                 out_interleaved[out_i] += l * gain_l * xfade;
@@ -565,12 +636,12 @@ pub fn render_timeline_audio_block_streaming<F>(
 
             let src_f_lo = src_base + (start_frame + i_lo as u64) as f64 * src_step;
             let src_f_hi = src_base + (start_frame + (i_hi - 1) as u64) as f64 * src_step;
-            if src_f_hi < 0.0 {
+            if src_f_hi + src_step < 0.0 {
                 continue;
             }
             let s_min = src_f_lo.max(0.0).floor() as u64;
-            let s_max = src_f_hi.max(0.0).floor() as u64 + 1;
-            let win_frames = (s_max - s_min + 1) as usize;
+            let s_max = (src_f_hi + src_step.max(1.0)).max(0.0).ceil() as u64;
+            let win_frames = (s_max.saturating_sub(s_min) + 1) as usize;
             let needed_samples = win_frames * 2;
             if clip_scratch.len() < needed_samples {
                 clip_scratch.resize(needed_samples, 0.0);
@@ -642,23 +713,12 @@ pub fn render_timeline_audio_block_streaming<F>(
             for i in i_lo..i_hi {
                 let sample_pos = (start_frame + i as u64) as f64;
                 let src_f = src_base + sample_pos * src_step;
-                if src_f < 0.0 {
+                let rel_f = src_f - s_min as f64;
+                if rel_f < 0.0 || rel_f >= win_frames as f64 {
                     continue;
                 }
-                let s0_abs = src_f.floor() as u64;
-                if s0_abs < s_min {
-                    continue;
-                }
-                let s0 = (s0_abs - s_min) as usize;
-                if s0 >= win_frames {
-                    continue;
-                }
-                let s1 = (s0 + 1).min(win_frames - 1);
-                let frac = (src_f - s0_abs as f64) as f32;
                 let xfade = eval_fade_gain(sample_pos, left_fade, right_fade);
-
-                let l = win_buf[s0 * 2] * (1.0 - frac) + win_buf[s1 * 2] * frac;
-                let r = win_buf[s0 * 2 + 1] * (1.0 - frac) + win_buf[s1 * 2 + 1] * frac;
+                let (l, r) = sample_resampled_stereo(win_buf, win_frames, rel_f, src_step);
 
                 let out_i = i * 2;
                 out_interleaved[out_i] += l * gain_l * xfade;

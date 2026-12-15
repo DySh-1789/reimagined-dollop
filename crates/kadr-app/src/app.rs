@@ -67,6 +67,7 @@ pub struct KadrApp {
     compact_vram_pref: bool,
     compact_vram: bool,
     hw_decode_enabled: bool,
+    hw_proxy_encode: bool,
     use_proxies: bool,
     show_gizmos: bool,
     show_safe_margins: bool,
@@ -132,6 +133,11 @@ impl KadrApp {
         let hw_decode_enabled = cc
             .storage
             .and_then(|s| s.get_string("kadr_hw_decode"))
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(true);
+        let hw_proxy_encode = cc
+            .storage
+            .and_then(|s| s.get_string("kadr_hw_proxy_encode"))
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(true);
         let use_proxies = cc
@@ -277,6 +283,7 @@ impl KadrApp {
             compact_vram_pref,
             compact_vram,
             hw_decode_enabled,
+            hw_proxy_encode,
             use_proxies,
             show_gizmos,
             show_safe_margins,
@@ -446,7 +453,7 @@ impl KadrApp {
 
     fn execute_command(&mut self, cmd: Box<dyn Command>) {
         let label = cmd.label().to_string();
-        let props_only = label == "Edit Clip Properties";
+        let props_only = cmd.is_clip_props_only();
         match self.history.execute(&mut self.project, cmd) {
             Ok(()) => {
                 if props_only {
@@ -500,7 +507,7 @@ impl KadrApp {
             },
         );
         self.media_workers
-            .enqueue_proxy(ctx.clone(), asset, res, self.hw_decode_enabled);
+            .enqueue_proxy(ctx.clone(), asset, res, self.hw_proxy_encode);
         self.set_status(format!(
             "{} ({}) — {name}...",
             self.lang.t("Generating proxy", "Создание прокси"),
@@ -510,9 +517,14 @@ impl KadrApp {
 
     fn delete_proxy_for(&mut self, media_id: MediaId) {
         if let Some(path) = self.project.media.get(media_id).map(|a| a.path.clone()) {
+            // Cancel any in-flight or queued proxy transcode for this asset FIRST so the worker
+            // cannot recreate or re-enable the proxy after deletion.
+            self.media_workers.cancel_proxy_for(media_id);
             self.proxy_statuses.remove(&media_id);
             self.playback.set_proxy_path(media_id, None);
-            delete_proxies_for(&path);
+            let _ = std::thread::Builder::new()
+                .name("kadr-proxy-del".into())
+                .spawn(move || delete_proxies_for(&path));
             self.set_status(self.lang.t("Proxy deleted", "Прокси удалён"));
         }
     }
@@ -1033,6 +1045,21 @@ impl KadrApp {
         ));
     }
 
+    fn set_hw_proxy_encode(&mut self, enabled: bool) {
+        self.hw_proxy_encode = enabled;
+        self.set_status(if enabled {
+            self.lang.t(
+                "Hardware proxy encoding ON",
+                "Аппаратное кодирование прокси ВКЛ",
+            )
+        } else {
+            self.lang.t(
+                "Hardware proxy encoding OFF (CPU)",
+                "Аппаратное кодирование прокси ВЫКЛ (CPU)",
+            )
+        });
+    }
+
     fn set_use_proxies(&mut self, enabled: bool) {
         self.use_proxies = enabled;
         self.playback.set_use_proxies(enabled);
@@ -1180,6 +1207,9 @@ impl KadrApp {
             }
             PaletteCommand::ToggleUseProxies => self.set_use_proxies(!self.use_proxies),
             PaletteCommand::ToggleHwDecode => self.set_hw_decode(!self.hw_decode_enabled),
+            PaletteCommand::ToggleHwProxyEncode => {
+                self.set_hw_proxy_encode(!self.hw_proxy_encode);
+            }
             PaletteCommand::ToggleSafeMargins => self.show_safe_margins = !self.show_safe_margins,
             PaletteCommand::TogglePreviewGizmos => self.show_gizmos = !self.show_gizmos,
             PaletteCommand::ResetAudioClipLed => self.playback.audio_meter().reset_clip(),
@@ -2005,17 +2035,22 @@ impl KadrApp {
     }
 
     fn show_modals(&mut self, ctx: &egui::Context, ui_locked: bool) {
-        // Export modal (flush playback caches & stop background proxy/media workers while exporting)
-        match export::show(ctx, &self.project, &mut self.export_dialog, self.lang) {
-            ExportDialogEvent::Started => {
+        // Export modal: release playback caches & wait for background proxy/media workers BEFORE
+        // spawning the export thread so export never hits double RAM/VRAM peaks on 4-8 GB systems.
+        match export::show(ctx, &mut self.export_dialog, self.lang) {
+            ExportDialogEvent::RequestStart => {
                 self.playback.release_caches_for_export();
-                self.media_workers.cancel_for_export();
+                self.media_workers
+                    .cancel_for_export_and_wait(Duration::from_millis(500));
                 self.proxy_statuses
                     .retain(|_, st| !matches!(st, ProxyStatus::Generating { .. }));
                 self.marker_edit = None;
                 self.command_palette.open = false;
                 self.timeline_state.clear_interaction();
                 self.gizmo_state.clear();
+                if let Some(dlg) = &mut self.export_dialog {
+                    dlg.start_export(&self.project, ctx.clone());
+                }
             }
             ExportDialogEvent::Finished(enc_name) => {
                 self.playback.sync_project(&self.project);
@@ -2316,6 +2351,10 @@ impl eframe::App for KadrApp {
         storage.set_string(
             "kadr_hw_decode",
             if self.hw_decode_enabled { "1" } else { "0" }.to_string(),
+        );
+        storage.set_string(
+            "kadr_hw_proxy_encode",
+            if self.hw_proxy_encode { "1" } else { "0" }.to_string(),
         );
         storage.set_string(
             "kadr_use_proxies",

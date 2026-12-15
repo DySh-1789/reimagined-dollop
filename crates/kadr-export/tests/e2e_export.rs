@@ -385,33 +385,49 @@ fn v022_export_mid_render_cancellation_cleans_temp_file() {
     let mut settings = ExportSettings::from_project(&proj, out_mp4.clone());
     settings.video_preset = "medium".into();
 
-    let mut handle = kadr_export::spawn_export(proj, settings);
-    // Wait until at least frame 1 has been encoded, then cancel mid-render.
+    // Synchronize on the `on_progress` callback after frame 1 so cancellation is 100% deterministic
+    // regardless of CPU speed (no timing race where the export could finish before cancel arrives).
+    let cb_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (resume_tx, resume_rx) = std::sync::mpsc::channel::<()>();
+    let resume_rx = std::sync::Arc::new(std::sync::Mutex::new(resume_rx));
+    let cb_count_bg = std::sync::Arc::clone(&cb_count);
+    let resume_rx_bg = std::sync::Arc::clone(&resume_rx);
+    let mut handle = kadr_export::spawn_export_with_repaint(
+        proj,
+        settings,
+        Some(std::sync::Arc::new(move || {
+            // Call 0 is initial frame 0 progress; call 1 is emitted right after frame 1 completes.
+            if cb_count_bg.fetch_add(1, std::sync::atomic::Ordering::AcqRel) == 1 {
+                let _ = resume_rx_bg.lock().unwrap().recv();
+            }
+        })),
+    );
     let mut saw_frame = false;
     while let Ok(p) = handle.progress_rx.recv() {
         if p.current_frame >= 1 && !p.done {
             saw_frame = true;
             handle.request_cancel();
+            let _ = resume_tx.send(());
             break;
         }
         if p.done {
+            let _ = resume_tx.send(());
             break;
         }
     }
-    if !saw_frame {
-        handle.request_cancel();
-    }
+    assert!(
+        saw_frame,
+        "expected deterministic mid-render progress callback at frame >= 1"
+    );
     let res = handle.join_ref();
-    if saw_frame {
-        assert!(
-            matches!(res, Err(kadr_export::ExportError::Cancelled)),
-            "expected Cancelled after mid-render cancel, got {res:?}"
-        );
-        assert!(
-            !out_mp4.exists(),
-            "final MP4 must not exist after mid-render cancellation"
-        );
-    }
+    assert!(
+        matches!(res, Err(kadr_export::ExportError::Cancelled)),
+        "expected Cancelled after mid-render cancel, got {res:?}"
+    );
+    assert!(
+        !out_mp4.exists(),
+        "final MP4 must not exist after mid-render cancellation"
+    );
     // Verify TempFileGuard cleaned up every `.part.mp4` file in the target directory.
     let leftover_parts: Vec<_> = std::fs::read_dir(&dir)
         .unwrap()
@@ -493,6 +509,176 @@ fn v022_export_rgba_readback_cpu_yuv_fallback_and_hw_decode() {
     assert!(
         r_avg > 110.0 && b_avg > 110.0 && g_avg < 35.0,
         "RGBA fallback dissolve midpoint expected blended red+blue, got R={r_avg:.1}, G={g_avg:.1}, B={b_avg:.1}"
+    );
+    drop(dec);
+    let _ = std::fs::remove_file(&out_mp4);
+}
+
+#[test]
+fn v023_export_fractional_fps_occlusion_image_and_linear_cpu_readback() {
+    let red = probe(&fixture("clip_red_30fps.mp4")).unwrap();
+    let blue = probe(&fixture("clip_blue_30fps.mp4")).unwrap();
+    let photo = probe(&fixture("photo.png")).unwrap();
+    let music = probe(&fixture("music_44k.wav")).unwrap();
+    assert!(photo.is_image, "photo.png must be probed as still image");
+
+    let red_id = red.id;
+    let blue_id = blue.id;
+    let photo_id = photo.id;
+    let music_id = music.id;
+
+    let mut proj = Project::new("v023_fractional_occlusion");
+    proj.settings.width = 320;
+    proj.settings.height = 180;
+    // Fractional NTSC 29.97 fps (30000/1001)
+    proj.settings.fps = Rational::fps(30000, 1001);
+
+    let mut hist = History::new();
+    for asset in [red, blue, photo, music] {
+        hist.execute(&mut proj, Box::new(ImportMedia::new(asset)))
+            .unwrap();
+    }
+
+    let v1 = proj.timeline.video_tracks[0].id;
+    let v2 = proj.timeline.video_tracks[1].id;
+    let a1 = proj.timeline.audio_tracks[0].id;
+
+    // V1: still image across [0.0 .. 2.5s]
+    let img_clip = Clip::new(
+        photo_id,
+        StreamIndex(0),
+        Time::ZERO,
+        Time::ZERO,
+        Time::from_secs_f64(2.5),
+    );
+    // V2: opaque fullscreen red [0.5 .. 1.5s] + blue [1.5 .. 2.5s] with CrossDissolve (occludes V1)
+    let c1 = Clip::new(
+        red_id,
+        StreamIndex(0),
+        Time::from_secs_f64(0.5),
+        Time::from_secs_f64(0.5),
+        Time::from_secs_f64(1.0),
+    );
+    let c1_id = c1.id;
+    let c2 = Clip::new(
+        blue_id,
+        StreamIndex(0),
+        Time::from_secs_f64(1.5),
+        Time::from_secs_f64(0.5),
+        Time::from_secs_f64(1.0),
+    );
+    let c2_id = c2.id;
+    // A1: audio track across full 2.5s timeline
+    let a_clip = Clip::new(
+        music_id,
+        StreamIndex(0),
+        Time::ZERO,
+        Time::ZERO,
+        Time::from_secs_f64(2.5),
+    );
+    hist.execute(
+        &mut proj,
+        Box::new(AddClips::new(vec![
+            (v1, img_clip),
+            (v2, c1),
+            (v2, c2),
+            (a1, a_clip),
+        ])),
+    )
+    .unwrap();
+    hist.execute(
+        &mut proj,
+        Box::new(AddTransition::new(
+            v2,
+            c1_id,
+            c2_id,
+            TransitionKind::CrossDissolve,
+            Time::from_secs_f64(0.5),
+        )),
+    )
+    .unwrap();
+
+    let out_mp4 = std::env::temp_dir().join(format!("kadr_v023_exp_{}.mp4", uuid::Uuid::new_v4()));
+    let mut settings = ExportSettings::from_project(&proj, out_mp4.clone());
+    settings.video_preset = "ultrafast".into();
+    settings.crf = 18;
+    // Exercise Linear16Float precision with force_cpu_yuv_readback (uses lazy Rgba8 preview target).
+    settings.compact_vram = false;
+    settings.force_cpu_yuv_readback = true;
+
+    let cancel = AtomicBool::new(false);
+    export_project_sync(&proj, &settings, &cancel, None).unwrap();
+
+    // Verify exported fractional FPS and A/V duration alignment
+    let probed = probe(&out_mp4).unwrap();
+    let v_info = probed.video.expect("exported video stream");
+    let a_info = probed.audio.expect("exported audio stream");
+    assert_eq!(v_info.width, 320);
+    assert_eq!(v_info.height, 180);
+    assert!(
+        (v_info.fps.as_f64() - (30000.0 / 1001.0)).abs() < 0.2,
+        "expected ~29.97 fps, got {}",
+        v_info.fps.as_f64()
+    );
+    assert_eq!(a_info.sample_rate, 48_000);
+    assert!(
+        (probed.duration.as_secs_f64() - 2.5).abs() < 0.15,
+        "expected ~2.5s duration, got {:.3}s",
+        probed.duration.as_secs_f64()
+    );
+
+    // Verify ffprobe per-stream video vs audio duration drift is tiny (< 100ms)
+    if let Ok(output) = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=codec_type,duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+        ])
+        .arg(&out_mp4)
+        .output()
+        && output.status.success()
+    {
+        let text = String::from_utf8_lossy(&output.stdout);
+        let lines: Vec<&str> = text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        let mut v_dur: Option<f64> = None;
+        let mut a_dur: Option<f64> = None;
+        for pair in lines.as_chunks::<2>().0 {
+            if let Ok(d) = pair[1].parse::<f64>() {
+                match pair[0] {
+                    "video" => v_dur = Some(d),
+                    "audio" => a_dur = Some(d),
+                    _ => {}
+                }
+            }
+        }
+        if let (Some(vd), Some(ad)) = (v_dur, a_dur) {
+            assert!(
+                (vd - ad).abs() < 0.10,
+                "A/V duration drift too large at 29.97fps: video={vd:.4}s audio={ad:.4}s"
+            );
+        }
+    }
+
+    // Verify still image renders at t=0.2s and occluded V2 CrossDissolve blends red+blue at t=1.5s
+    let mut dec = VideoDecoder::open(&out_mp4, 0).unwrap();
+    let img_frame = dec.decode_at(Time::from_secs_f64(0.2)).unwrap();
+    let (ir, ig, ib) = avg_yuv_to_rgb(&img_frame);
+    assert!(
+        ir + ig + ib > 15.0,
+        "expected visible still image pixels at t=0.2s, got RGB=({ir:.1}, {ig:.1}, {ib:.1})"
+    );
+    let mid_frame = dec.decode_at(Time::from_secs_f64(1.5)).unwrap();
+    let (mr, mg, mb) = avg_yuv_to_rgb(&mid_frame);
+    assert!(
+        mr > 105.0 && mb > 105.0 && mg < 40.0,
+        "expected occluded V2 red+blue dissolve at t=1.5s, got RGB=({mr:.1}, {mg:.1}, {mb:.1})"
     );
     drop(dec);
     let _ = std::fs::remove_file(&out_mp4);

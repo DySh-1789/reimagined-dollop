@@ -1231,3 +1231,180 @@ fn audit_ripple_delete_av_sync_move_transition_and_marker_validation() {
     ));
     assert!(bad.validate().is_err());
 }
+
+#[test]
+fn v023_ripple_trim_link_propagation_remove_track_markers_and_clip_props_flag() {
+    let mut proj = Project::new("v023_core");
+    let asset = sample_video_audio_asset("clip", 10.0);
+    let aid = asset.id;
+    let v1 = proj.timeline.video_tracks[0].id;
+    let a1 = proj.timeline.audio_tracks[0].id;
+    let mut hist = History::new();
+    hist.execute(&mut proj, Box::new(ImportMedia::new(asset)))
+        .unwrap();
+
+    // V1: [unlinked v_head 0..2s] [linked v_tail 2..4s]
+    // A1:                         [linked a_tail 2..4s]
+    let link = LinkId::new();
+    let v_head = Clip::new(
+        aid,
+        StreamIndex(0),
+        Time::ZERO,
+        Time::from_secs_f64(1.0),
+        Time::from_secs_f64(2.0),
+    );
+    let v_head_id = v_head.id;
+    let mut v_tail = Clip::new(
+        aid,
+        StreamIndex(0),
+        Time::from_secs_f64(2.0),
+        Time::ZERO,
+        Time::from_secs_f64(2.0),
+    );
+    v_tail.link = Some(link);
+    let v_tail_id = v_tail.id;
+    let mut a_tail = Clip::new(
+        aid,
+        StreamIndex(1),
+        Time::from_secs_f64(2.0),
+        Time::ZERO,
+        Time::from_secs_f64(2.0),
+    );
+    a_tail.link = Some(link);
+    let a_tail_id = a_tail.id;
+
+    hist.execute(
+        &mut proj,
+        Box::new(AddClips::new(vec![
+            (v1, v_head),
+            (v1, v_tail),
+            (a1, a_tail),
+        ])),
+    )
+    .unwrap();
+
+    // 1. Shortening unlinked v_head by -0.5s must pull BOTH v_tail AND linked a_tail to 1.5s.
+    let before_pull = proj.clone();
+    hist.execute(
+        &mut proj,
+        Box::new(RippleTrim::new(
+            v_head_id,
+            TrimEdge::Right,
+            Time::from_secs_f64(-0.5),
+            false,
+        )),
+    )
+    .unwrap();
+    let vt = proj.timeline.find_clip(v_tail_id).unwrap().1.timeline_start;
+    let at = proj.timeline.find_clip(a_tail_id).unwrap().1.timeline_start;
+    assert_eq!(vt, Time::from_secs_f64(1.5));
+    assert_eq!(
+        at,
+        Time::from_secs_f64(1.5),
+        "linked audio clip must stay synced on ripple trim pull-left"
+    );
+    assert!(hist.undo(&mut proj));
+    assert_eq!(proj, before_pull);
+
+    // 2. Lengthening unlinked v_head by +1.0s must push BOTH v_tail AND linked a_tail to 3.0s.
+    hist.execute(
+        &mut proj,
+        Box::new(RippleTrim::new(
+            v_head_id,
+            TrimEdge::Right,
+            Time::from_secs_f64(1.0),
+            false,
+        )),
+    )
+    .unwrap();
+    let vt2 = proj.timeline.find_clip(v_tail_id).unwrap().1.timeline_start;
+    let at2 = proj.timeline.find_clip(a_tail_id).unwrap().1.timeline_start;
+    assert_eq!(vt2, Time::from_secs_f64(3.0));
+    assert_eq!(
+        at2,
+        Time::from_secs_f64(3.0),
+        "linked audio clip must stay synced on ripple trim push-right"
+    );
+
+    // 3. Locking A1 must block linked RippleTrim on V1 instead of silently desyncing A1.
+    hist.execute(
+        &mut proj,
+        Box::new(SetTrackFlags::new(a1, None, Some(true), None)),
+    )
+    .unwrap();
+    let err = hist
+        .execute(
+            &mut proj,
+            Box::new(RippleTrim::new(
+                v_head_id,
+                TrimEdge::Right,
+                Time::from_secs_f64(-0.5),
+                false,
+            )),
+        )
+        .unwrap_err();
+    assert!(matches!(err, EditError::TrackLocked(id) if id == a1));
+    hist.execute(
+        &mut proj,
+        Box::new(SetTrackFlags::new(a1, None, Some(false), None)),
+    )
+    .unwrap();
+
+    // 4. RemoveTrack::revert must preserve exact marker ordering without mixing coordinate spaces.
+    let mut add_v2 = AddTrack::new(TrackKind::Video, "V2");
+    add_v2.apply(&mut proj).unwrap();
+    let v2 = add_v2.created_id.unwrap();
+    let v2_clip = Clip::new(
+        aid,
+        StreamIndex(0),
+        Time::from_secs_f64(5.0),
+        Time::ZERO,
+        Time::from_secs_f64(2.0),
+    );
+    let v2_clip_id = v2_clip.id;
+    hist.execute(&mut proj, Box::new(AddClips::new(vec![(v2, v2_clip)])))
+        .unwrap();
+    hist.execute(
+        &mut proj,
+        Box::new(AddMarker::new(Marker::timeline(
+            Time::from_secs_f64(1.0),
+            "TL1",
+            MarkerColor::Yellow,
+        ))),
+    )
+    .unwrap();
+    // Clip marker has raw source time 0.2s (< 1.0s) but timeline time 5.2s (> 1.0s).
+    hist.execute(
+        &mut proj,
+        Box::new(AddMarker::new(Marker::on_clip(
+            v2_clip_id,
+            Time::from_secs_f64(0.2),
+            "ClipM",
+            MarkerColor::Cyan,
+        ))),
+    )
+    .unwrap();
+    let markers_before = proj.timeline.markers.clone();
+    hist.execute(&mut proj, Box::new(RemoveTrack::new(v2)))
+        .unwrap();
+    assert_eq!(proj.timeline.markers.len(), 1);
+    assert!(hist.undo(&mut proj));
+    assert_eq!(
+        proj.timeline.markers, markers_before,
+        "RemoveTrack::revert must restore exact marker list without mixing raw clip/timeline times"
+    );
+
+    // 5. Command::is_clip_props_only distinguishes SetClipProps without fragile string matching.
+    let props_cmd = SetClipProps::new(
+        v_head_id,
+        ClipPropsSnapshot {
+            transform: Transform::default(),
+            opacity: 0.8,
+            audio: ClipAudio::default(),
+            color_adjust: (0.1, 1.1, 1.0),
+        },
+        None,
+    );
+    assert!(props_cmd.is_clip_props_only());
+    assert!(!RemoveTrack::new(v2).is_clip_props_only());
+}

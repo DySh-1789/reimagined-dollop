@@ -258,4 +258,95 @@ mod tests {
         assert!((m_small.snapshot().peak_l - m_large.snapshot().peak_l).abs() < 1e-4);
         assert!((m_small.snapshot().rms_l - m_large.snapshot().rms_l).abs() < 1e-4);
     }
+
+    #[test]
+    fn v023_nan_isolation_antialiasing_waveform_and_meter_cas() {
+        use kadr_core::{Clip, MediaId, Rational, StreamIndex, Time, Timeline, Track, TrackKind};
+
+        // 1. A NaN/Inf sample in one track must not poison clean audio from another track.
+        let bad = [f32::NAN, f32::INFINITY, 0.2, 0.2];
+        let good = [0.5_f32, -0.5, 0.3, -0.3];
+        let mut out = [0.0_f32; 4];
+        mix_stereo_block(
+            &[
+                MixInput {
+                    samples: &bad,
+                    gain_db: 0.0,
+                    pan: 0.0,
+                    fade_start_gain: 1.0,
+                    fade_end_gain: 1.0,
+                },
+                MixInput {
+                    samples: &good,
+                    gain_db: 0.0,
+                    pan: 0.0,
+                    fade_start_gain: 1.0,
+                    fade_end_gain: 1.0,
+                },
+            ],
+            &mut out,
+        );
+        assert!(out.iter().all(|s| s.is_finite()));
+        assert!((out[0] - 0.5).abs() < 1e-4, "out[0]={}", out[0]);
+        assert!((out[1] - (-0.5)).abs() < 1e-4, "out[1]={}", out[1]);
+
+        // 2. Speed 2x anti-aliasing suppresses Nyquist (+1, -1, +1, -1) oscillation instead of aliasing to +1.
+        let mid = MediaId::new();
+        let mut nyquist = vec![0.0_f32; 2048 * 2];
+        for i in 0..2048 {
+            let v = if i % 2 == 0 { 0.8_f32 } else { -0.8_f32 };
+            nyquist[i * 2] = v;
+            nyquist[i * 2 + 1] = v;
+        }
+        let mut c = Clip::new(
+            mid,
+            StreamIndex(0),
+            Time::ZERO,
+            Time::ZERO,
+            Time::from_secs_f64(0.02),
+        );
+        c.speed = Rational::new(2, 1);
+        let mut a1 = Track::new("A1", TrackKind::Audio);
+        a1.clips.push(c);
+        let tl = Timeline {
+            video_tracks: vec![],
+            audio_tracks: vec![a1],
+            markers: vec![],
+        };
+        let mut out2 = vec![0.0_f32; 256 * 2];
+        render_timeline_audio_block(
+            &tl,
+            48_000,
+            0,
+            256,
+            |id| (id == mid).then_some(nyquist.as_slice()),
+            &mut out2,
+        );
+        let max_abs = out2.iter().map(|v| v.abs()).fold(0.0_f32, f32::max);
+        assert!(
+            max_abs < 0.05,
+            "2x box-filter decimation should cancel Nyquist oscillation, got max_abs={max_abs}"
+        );
+
+        // 3. WaveformPeaks handles NaN samples and NaN query bounds without poisoning.
+        let wf_pcm = [f32::NAN, 0.5, -0.4, f32::INFINITY, 0.6, 0.6, -0.2, -0.2];
+        let wf = WaveformPeaks::compute(&wf_pcm, 2);
+        assert!(
+            wf.peaks
+                .iter()
+                .all(|&(mn, mx)| mn.is_finite() && mx.is_finite())
+        );
+        let nan_q = wf.query_range(f64::NAN, 1.0, 48_000, 4);
+        assert_eq!(nan_q, vec![(0.0, 0.0); 4]);
+
+        // 4. AudioMeterState packed CAS reset_clip cleanly clears clip + hold under concurrency.
+        let meter = std::sync::Arc::new(AudioMeterState::new());
+        meter.record_block_dt(1.0, 1.0, 0.8, 0.8, 0.01);
+        assert!(meter.snapshot().clipped_l && meter.snapshot().clipped_r);
+        meter.reset_clip();
+        let snap = meter.snapshot();
+        assert!(!snap.clipped_l && !snap.clipped_r);
+        assert_eq!(snap.hold_l, 0.0);
+        assert_eq!(snap.hold_r, 0.0);
+    }
 }

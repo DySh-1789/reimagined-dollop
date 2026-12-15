@@ -100,6 +100,9 @@ pub struct YuvReadback {
     uniform_buf: wgpu::Buffer,
     gpu_buf: wgpu::Buffer,
     gpu_buf_size: u64,
+    gpu_buf_gen: u64,
+    cached_bg: Option<(wgpu::TextureView, u64, wgpu::BindGroup)>,
+    bg_creates: u64,
     staging: StagingPool,
     pending: VecDeque<PendingReadback>,
 }
@@ -196,9 +199,16 @@ impl YuvReadback {
             uniform_buf,
             gpu_buf,
             gpu_buf_size: 256,
+            gpu_buf_gen: 1,
+            cached_bg: None,
+            bg_creates: 0,
             staging: StagingPool::new(device, 3),
             pending: VecDeque::with_capacity(3),
         }
+    }
+
+    pub fn bind_group_creates(&self) -> u64 {
+        self.bg_creates
     }
 
     pub fn capacity(&self) -> usize {
@@ -238,6 +248,8 @@ impl YuvReadback {
         if self.gpu_buf_size < total_size {
             self.gpu_buf = alloc_gpu_storage(&ctx.device, total_size);
             self.gpu_buf_size = total_size;
+            self.gpu_buf_gen = self.gpu_buf_gen.wrapping_add(1);
+            self.cached_bg = None;
         }
 
         let uniform = RgbToYuvUniform {
@@ -253,34 +265,42 @@ impl YuvReadback {
         ctx.queue
             .write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniform));
 
-        let bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("rgb_to_yuv_bg"),
-            layout: &self.bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.uniform_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(src_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: self.gpu_buf.as_entire_binding(),
-                },
-            ],
-        });
+        let cache_valid = self
+            .cached_bg
+            .as_ref()
+            .is_some_and(|(v, g, _)| v == src_view && *g == self.gpu_buf_gen);
+        if !cache_valid {
+            let bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("rgb_to_yuv_bg"),
+                layout: &self.bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.uniform_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(src_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: self.gpu_buf.as_entire_binding(),
+                    },
+                ],
+            });
+            self.bg_creates = self.bg_creates.saturating_add(1);
+            self.cached_bg = Some((src_view.clone(), self.gpu_buf_gen, bg));
+        }
 
         let slot_idx = self.staging.acquire_slot_idx(&ctx.device, total_size);
         let slot = &self.staging.slots[slot_idx];
 
-        {
+        if let Some((_, _, bg)) = &self.cached_bg {
             let mut cpass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("rgb_to_yuv_pass"),
                 timestamp_writes: None,
             });
-            cpass.set_bind_group(0, &bg, &[]);
+            cpass.set_bind_group(0, bg, &[]);
             cpass.set_pipeline(&self.pipeline);
             let tiles_x = width.div_ceil(8);
             let tiles_y = height.div_ceil(2);

@@ -1,6 +1,7 @@
 use crate::frame_cache::FrameCache;
 use crate::hw_decode::{
-    HwDecodeBackend, HwDecodeState, transfer_if_hw_frame, try_attach_hw_device,
+    HwDecodeBackend, HwDecodeState, invalidate_shared_hw_device, transfer_if_hw_frame,
+    try_attach_hw_device,
 };
 use crate::probe::MediaError;
 use crate::pts_index::PtsIndex;
@@ -25,6 +26,7 @@ pub struct VideoDecoder {
     time_base: ffmpeg_next::Rational,
     decoder: codec::decoder::Video,
     hw_state: Option<HwDecodeState>,
+    hw_silent_cpu_fallback: bool,
     hw_transfer_failed: bool,
     sw_transfer_frame: frame::Video,
     pts_index: Arc<PtsIndex>,
@@ -188,6 +190,7 @@ impl VideoDecoder {
             time_base,
             decoder,
             hw_state,
+            hw_silent_cpu_fallback: false,
             hw_transfer_failed: false,
             sw_transfer_frame: frame::Video::empty(),
             pts_index,
@@ -208,7 +211,10 @@ impl VideoDecoder {
     /// Reopens the underlying FFmpeg decoder in pure CPU mode after a runtime HW surface transfer
     /// error so playback recovers transparently instead of failing with `FrameNotFound`.
     fn fallback_to_cpu(&mut self) -> Result<(), MediaError> {
-        let prev_label = self.active_backend().label();
+        let prev_backend = self.active_backend();
+        if let Some(hw) = &self.hw_state {
+            invalidate_shared_hw_device(hw.backend);
+        }
         let params = self
             .ictx
             .stream(self.stream_index)
@@ -217,19 +223,24 @@ impl VideoDecoder {
         let cpu_dec = Self::open_cpu_decoder(params)?;
         self.decoder = cpu_dec;
         self.hw_state = None;
+        self.hw_silent_cpu_fallback = false;
         self.hw_transfer_failed = false;
         self.gop_buffer.clear();
         self.gop_bytes = 0;
         self.gop_range = None;
         self.last_decoded_pts = None;
         tracing::warn!(
-            "runtime HW decode transfer failed ({prev_label}) for {}; switched to CPU fallback",
+            "runtime HW decode transfer failed ({}) for {}; switched to CPU fallback",
+            prev_backend.label(),
             self.path.display()
         );
         Ok(())
     }
 
     pub fn active_backend(&self) -> HwDecodeBackend {
+        if self.hw_silent_cpu_fallback {
+            return HwDecodeBackend::Cpu;
+        }
         self.hw_state
             .as_ref()
             .map(|h| h.backend)
@@ -285,7 +296,11 @@ impl VideoDecoder {
 
         let seeking = !can_step_forward;
         if seeking {
-            let seek_us = (kf_target + self.pts_index.pts_offset).to_micros().max(0);
+            // Preserve negative container/edit-list PTS and add +2 us epsilon so fractional FPS
+            // truncation (e.g. 29.97/30/60) never falls 1 us before a keyframe under BACKWARD seek.
+            let seek_us = Time(kf_target.0.saturating_add(self.pts_index.pts_offset.0))
+                .to_micros()
+                .saturating_add(2);
             let _ = self.ictx.seek(seek_us, ..seek_us);
             self.decoder.flush();
             self.gop_buffer.clear();
@@ -366,7 +381,10 @@ impl VideoDecoder {
         while self.decoder.receive_frame(ff_frame).is_ok() {
             let raw_pts = ff_frame.timestamp().or_else(|| ff_frame.pts()).unwrap_or(0);
             let pts = Time(
-                (ff_ts_to_time(raw_pts, self.time_base).0 - self.pts_index.pts_offset.0).max(0),
+                ff_ts_to_time(raw_pts, self.time_base)
+                    .0
+                    .saturating_sub(self.pts_index.pts_offset.0)
+                    .max(0),
             );
             self.last_decoded_pts = Some(pts);
 
@@ -393,22 +411,30 @@ impl VideoDecoder {
             let convert_res = if let Some(hw) = &self.hw_state {
                 let hw_pix_fmt = hw.hw_pix_fmt;
                 match transfer_if_hw_frame(ff_frame, &mut self.sw_transfer_frame, hw_pix_fmt) {
-                    Ok(true) => convert_ff_frame_fields(
-                        &self.sw_transfer_frame,
-                        pts,
-                        self.scale_div,
-                        self.default_color,
-                        &mut self.scaler,
-                        &mut self.scaled_yuv,
-                    ),
-                    Ok(false) => convert_ff_frame_fields(
-                        ff_frame,
-                        pts,
-                        self.scale_div,
-                        self.default_color,
-                        &mut self.scaler,
-                        &mut self.scaled_yuv,
-                    ),
+                    Ok(true) => {
+                        self.hw_silent_cpu_fallback = false;
+                        convert_ff_frame_fields(
+                            &self.sw_transfer_frame,
+                            pts,
+                            self.scale_div,
+                            self.default_color,
+                            &mut self.scaler,
+                            &mut self.scaled_yuv,
+                        )
+                    }
+                    Ok(false) => {
+                        // hw_get_format fell back to a software pixel format (e.g. 10-bit profile):
+                        // accurately report CPU decoding to the UI.
+                        self.hw_silent_cpu_fallback = true;
+                        convert_ff_frame_fields(
+                            ff_frame,
+                            pts,
+                            self.scale_div,
+                            self.default_color,
+                            &mut self.scaler,
+                            &mut self.scaled_yuv,
+                        )
+                    }
                     Err(rc) => {
                         tracing::debug!("av_hwframe_transfer_data failed (rc={rc})");
                         self.hw_transfer_failed = true;

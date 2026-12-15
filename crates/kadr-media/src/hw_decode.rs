@@ -74,36 +74,72 @@ struct SharedHwDevice(*mut ffi::AVBufferRef);
 // FFmpeg guarantees `av_buffer_ref` / `av_buffer_unref` are thread-safe atomic refcount ops.
 unsafe impl Send for SharedHwDevice {}
 
-static HW_DEVICE_CACHE: OnceLock<Mutex<HashMap<HwDecodeBackend, Option<SharedHwDevice>>>> =
-    OnceLock::new();
+impl Drop for SharedHwDevice {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                ffi::av_buffer_unref(&mut self.0);
+            }
+        }
+    }
+}
+
+static HW_DEVICE_CACHE: OnceLock<Mutex<HashMap<HwDecodeBackend, SharedHwDevice>>> = OnceLock::new();
 
 fn acquire_shared_hw_device(backend: HwDecodeBackend) -> Option<*mut ffi::AVBufferRef> {
     let hw_type = backend.to_ffmpeg_type()?;
     let cache = HW_DEVICE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut map = cache.lock();
 
-    if let Some(entry) = map.get(&backend) {
-        return entry.as_ref().and_then(|dev| {
+    // Fast path: reuse cached device context under short mutex lock.
+    {
+        let map = cache.lock();
+        if let Some(dev) = map.get(&backend) {
             let r = unsafe { ffi::av_buffer_ref(dev.0) };
-            if r.is_null() { None } else { Some(r) }
-        });
+            return if r.is_null() { None } else { Some(r) };
+        }
     }
 
+    // Slow path: initialize the driver device OUTSIDE the global mutex so concurrent decoder
+    // opens are not blocked for 50–300 ms during D3D11/CUDA/VAAPI initialization.
     let mut dev_ctx: *mut ffi::AVBufferRef = ptr::null_mut();
     let rc = unsafe {
         ffi::av_hwdevice_ctx_create(&mut dev_ctx, hw_type, ptr::null(), ptr::null_mut(), 0)
     };
-    if rc >= 0 && !dev_ctx.is_null() {
-        let cloned = unsafe { ffi::av_buffer_ref(dev_ctx) };
-        map.insert(backend, Some(SharedHwDevice(dev_ctx)));
-        if cloned.is_null() { None } else { Some(cloned) }
-    } else {
+    if rc < 0 || dev_ctx.is_null() {
         tracing::debug!(
             "hw decode device init unavailable for {} (rc={rc})",
             backend.label()
         );
-        map.insert(backend, None);
-        None
+        // Do not permanently cache `None`: transient driver resets or sleep/wake should recover.
+        return None;
+    }
+
+    let mut map = cache.lock();
+    if let Some(existing) = map.get(&backend) {
+        // Another thread populated the cache while we were initializing; keep theirs and free ours.
+        let r = unsafe { ffi::av_buffer_ref(existing.0) };
+        unsafe {
+            ffi::av_buffer_unref(&mut dev_ctx);
+        }
+        return if r.is_null() { None } else { Some(r) };
+    }
+
+    let cloned = unsafe { ffi::av_buffer_ref(dev_ctx) };
+    map.insert(backend, SharedHwDevice(dev_ctx));
+    if cloned.is_null() { None } else { Some(cloned) }
+}
+
+/// Evicts a cached `AVHWDeviceContext` after a runtime GPU reset / TDR / transfer failure so
+/// subsequent decoders re-initialize a healthy device instead of reusing a poisoned context.
+pub(crate) fn invalidate_shared_hw_device(backend: HwDecodeBackend) {
+    if let Some(cache) = HW_DEVICE_CACHE.get() {
+        let removed = cache.lock().remove(&backend);
+        if removed.is_some() {
+            tracing::warn!(
+                "invalidated cached HW decode device for {} after runtime failure",
+                backend.label()
+            );
+        }
     }
 }
 

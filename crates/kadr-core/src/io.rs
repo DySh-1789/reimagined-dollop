@@ -136,38 +136,44 @@ pub fn has_newer_autosave(project_path: Option<&Path>) -> Option<PathBuf> {
     }
 }
 
+type MigrationStep = fn(Project) -> Result<Project, IoError>;
+
+/// Ordered schema migrations where index `v` upgrades schema version `v` -> `v + 1`.
+const MIGRATIONS: &[MigrationStep] = &[migrate_v0_to_v1];
+
 pub fn migrate_ron(input: &str) -> Result<Project, IoError> {
-    // Attempt v1 direct parse first; if schema v0 existed without `version`, migrate it.
-    let proj = match ron::from_str::<Project>(input) {
-        Ok(proj) => {
-            if proj.version == 0 {
-                migrate_v0_to_v1(proj)?
-            } else if proj.version > PROJECT_SCHEMA_VERSION {
-                return Err(IoError::UnsupportedVersion(proj.version));
-            } else {
-                proj
-            }
-        }
+    // Attempt direct parse first; if legacy v0 omitted `version`, inject `version: 0` and retry.
+    let parsed = match ron::from_str::<Project>(input) {
+        Ok(proj) => proj,
         Err(err) => {
-            // Try adding `version: 0` if a legacy v0 snippet omitted the version field.
             if let Some(rest) = input.trim_start().strip_prefix('(') {
                 let patched = format!("(\n    version: 0,\n{rest}");
-                if let Ok(proj) = ron::from_str::<Project>(&patched) {
-                    migrate_v0_to_v1(proj)?
-                } else {
-                    return Err(IoError::Deserialize(err));
-                }
+                ron::from_str::<Project>(&patched).map_err(|_| IoError::Deserialize(err))?
             } else {
                 return Err(IoError::Deserialize(err));
             }
         }
     };
+    let proj = apply_migrations(parsed)?;
     proj.validate().map_err(IoError::InvalidProject)?;
     Ok(proj)
 }
 
+fn apply_migrations(mut proj: Project) -> Result<Project, IoError> {
+    if proj.version > PROJECT_SCHEMA_VERSION {
+        return Err(IoError::UnsupportedVersion(proj.version));
+    }
+    while proj.version < PROJECT_SCHEMA_VERSION {
+        let step = MIGRATIONS
+            .get(proj.version as usize)
+            .ok_or(IoError::UnsupportedVersion(proj.version))?;
+        proj = step(proj)?;
+    }
+    Ok(proj)
+}
+
 fn migrate_v0_to_v1(mut proj: Project) -> Result<Project, IoError> {
-    proj.version = PROJECT_SCHEMA_VERSION;
+    proj.version = 1;
     Ok(proj)
 }
 

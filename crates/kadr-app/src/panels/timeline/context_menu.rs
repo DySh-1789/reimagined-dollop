@@ -1,10 +1,9 @@
 use crate::i18n::Language;
 use crate::panels::AppAction;
 use kadr_core::{
-    AddTrack, Clip, ClipId, ClipPropsSnapshot, LinkClips, Project, RemoveTrack, SetClipProps,
+    AddTrack, Clip, ClipPropsSnapshot, LinkClips, Project, RemoveTrack, SetClipProps,
     SetTrackFlags, Time, Track, TrackKind, UnlinkClips,
 };
-use std::collections::BTreeSet;
 
 pub(super) fn show_track_header_context_menu(
     hdr_menu: &egui::Response,
@@ -105,17 +104,17 @@ pub(super) fn show_track_header_context_menu(
     });
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn show_clip_context_menu(
     b_resp: &egui::Response,
     clip: &Clip,
     trk_kind: TrackKind,
-    is_selected: bool,
-    selected_clips: &BTreeSet<ClipId>,
-    playhead: Time,
-    lang: Language,
+    ctx: &super::TimelineCtx<'_>,
     actions: &mut Vec<AppAction>,
 ) {
+    let is_selected = ctx.selected_clips.contains(&clip.id);
+    let selected_clips = ctx.selected_clips;
+    let playhead = ctx.playhead;
+    let lang = ctx.lang;
     b_resp.context_menu(|ui| {
         if !is_selected {
             actions.push(AppAction::SelectClip(Some(clip.id)));

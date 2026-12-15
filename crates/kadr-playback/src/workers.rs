@@ -9,9 +9,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const AUDIO_FEED_BLOCK_FRAMES: usize = 512;
+const FLUSH_GATE_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// Spawns the background reaper thread that drops evicted `VideoDecoderWorker`s off the UI thread.
 pub(crate) fn spawn_reaper_thread() -> (mpsc::Sender<VideoDecoderWorker>, Option<JoinHandle<()>>) {
@@ -30,7 +31,7 @@ pub(crate) fn spawn_reaper_thread() -> (mpsc::Sender<VideoDecoderWorker>, Option
 /// Spawns the dedicated background thread for lazy image decoding and caching.
 pub(crate) fn spawn_image_loader_thread(
     image_cache: Arc<Mutex<ImageCache>>,
-    loading_images: Arc<Mutex<HashSet<MediaId>>>,
+    loading_images: Arc<Mutex<HashMap<MediaId, u64>>>,
     project: Arc<RwLock<Arc<Project>>>,
     cache_epoch: Arc<AtomicU64>,
     repaint: RepaintCallback,
@@ -55,7 +56,7 @@ pub(crate) fn spawn_image_loader_thread(
 fn run_image_loader_loop(
     rx: mpsc::Receiver<ImageLoadReq>,
     image_cache: Arc<Mutex<ImageCache>>,
-    loading_images: Arc<Mutex<HashSet<MediaId>>>,
+    loading_images: Arc<Mutex<HashMap<MediaId, u64>>>,
     project: Arc<RwLock<Arc<Project>>>,
     cache_epoch: Arc<AtomicU64>,
     repaint: RepaintCallback,
@@ -77,7 +78,12 @@ fn run_image_loader_loop(
                 (repaint)();
             }
         }
-        loading_images.lock().remove(&req.media_id);
+        // Only clear the in-flight entry if it still matches this request's epoch so a newer
+        // post-export request cannot be clobbered by a stale worker finishing late.
+        let mut loading = loading_images.lock();
+        if loading.get(&req.media_id).copied() == Some(req.epoch) {
+            loading.remove(&req.media_id);
+        }
     }
 }
 
@@ -153,8 +159,13 @@ fn run_audio_decode_loop(shared: Arc<AudioSharedState>) {
             }
         };
 
-        let epoch = shared.cache_epoch.load(Ordering::Acquire);
         let key = (req.media_id, req.chunk_idx);
+        // Discard stale requests whose epoch predates `release_caches_for_export` BEFORE
+        // opening any decoder or touching `audio_chunks`.
+        if shared.cache_epoch.load(Ordering::Acquire) != req.epoch {
+            shared.audio_dec_queue.state.lock().in_flight.remove(&key);
+            continue;
+        }
         let already_cached = shared.audio_chunks.lock().contains(key);
         if !already_cached && !failed_media.contains(&req.media_id) {
             if !req.path.exists() {
@@ -201,7 +212,7 @@ fn run_audio_decode_loop(shared: Arc<AudioSharedState>) {
                 if let Some((dec, last)) = decoders.get_mut(&req.media_id) {
                     *last = dec_tick;
                     let pcm = dec.decode_chunk_i16(req.chunk_idx, shared.chunk_frames);
-                    let still_valid = shared.cache_epoch.load(Ordering::Acquire) == epoch
+                    let still_valid = shared.cache_epoch.load(Ordering::Acquire) == req.epoch
                         && is_audio_media_used(&shared.project, req.media_id);
                     if still_valid {
                         shared.audio_chunks.lock().insert(key, Arc::new(pcm));
@@ -237,6 +248,7 @@ fn run_audio_feed_loop(shared: Arc<AudioSharedState>, mut prod: rtrb::Producer<f
     let mut missing_keys: Vec<(MediaId, u64)> = Vec::new();
     let mut to_enqueue: Vec<AudioChunkReq> = Vec::new();
     let mut chunk_refs: Vec<(u64, Arc<Vec<i16>>)> = Vec::with_capacity(4);
+    let mut flush_wait: Option<(u64, Instant)> = None;
     let chunk_frames = shared.chunk_frames;
     let ring_cap = prod.buffer().capacity();
     // High-water mark (~80 ms) bounds audio latency while avoiding underruns.
@@ -246,6 +258,7 @@ fn run_audio_feed_loop(shared: Arc<AudioSharedState>, mut prod: rtrb::Producer<f
 
     while !shared.quit.load(Ordering::Acquire) {
         if !shared.playing_unity.load(Ordering::Acquire) {
+            flush_wait = None;
             let mut g = shared.feed_lock.lock();
             while !shared.quit.load(Ordering::Acquire)
                 && !shared.playing_unity.load(Ordering::Acquire)
@@ -254,11 +267,32 @@ fn run_audio_feed_loop(shared: Arc<AudioSharedState>, mut prod: rtrb::Producer<f
             }
             continue;
         }
-        if let Some((seek_gen, ack_gen)) = &shared.flush_gate
-            && seek_gen.load(Ordering::Acquire) != ack_gen.load(Ordering::Acquire)
-        {
-            thread::sleep(Duration::from_millis(2));
-            continue;
+        if let Some((seek_gen, ack_gen)) = &shared.flush_gate {
+            let sg = seek_gen.load(Ordering::Acquire);
+            if sg != ack_gen.load(Ordering::Acquire) {
+                match flush_wait {
+                    Some((wait_sg, since)) if wait_sg == sg => {
+                        if since.elapsed() >= FLUSH_GATE_TIMEOUT {
+                            tracing::warn!(
+                                "audio sink flush_gate timed out after {}ms (device stalled/disconnected); releasing barrier",
+                                FLUSH_GATE_TIMEOUT.as_millis()
+                            );
+                            ack_gen.store(sg, Ordering::Release);
+                            flush_wait = None;
+                        } else {
+                            thread::sleep(Duration::from_millis(2));
+                            continue;
+                        }
+                    }
+                    _ => {
+                        flush_wait = Some((sg, Instant::now()));
+                        thread::sleep(Duration::from_millis(2));
+                        continue;
+                    }
+                }
+            } else {
+                flush_wait = None;
+            }
         }
         let free_slots = prod.slots();
         let buffered = ring_cap.saturating_sub(free_slots);
@@ -267,6 +301,7 @@ fn run_audio_feed_loop(shared: Arc<AudioSharedState>, mut prod: rtrb::Producer<f
             continue;
         }
         let gen_before = shared.reset_generation.load(Ordering::Acquire);
+        let epoch_before = shared.cache_epoch.load(Ordering::Acquire);
         let start_sample = shared.feed_sample.load(Ordering::Acquire);
         missing_keys.clear();
         to_enqueue.clear();
@@ -288,8 +323,10 @@ fn run_audio_feed_loop(shared: Arc<AudioSharedState>, mut prod: rtrb::Producer<f
                         .media
                         .get(media_id)
                         .map(|a| {
-                            ((a.duration.as_secs_f64() * shared.sample_rate as f64).ceil() as u64)
-                                / chunk_frames as u64
+                            let total_samples = (a.duration.as_secs_f64()
+                                * shared.sample_rate as f64)
+                                .ceil() as u64;
+                            total_samples.saturating_sub(1) / chunk_frames as u64
                         })
                         .unwrap_or(last_c);
 
@@ -343,20 +380,23 @@ fn run_audio_feed_loop(shared: Arc<AudioSharedState>, mut prod: rtrb::Producer<f
                         path: asset.path.clone(),
                         stream_index: a.stream_index.0,
                         chunk_idx,
+                        epoch: epoch_before,
                     });
                 }
             }
+        }
+        // Discard block and skip enqueue if seek/shuttle/pause or `release_caches_for_export`
+        // invalidated this iteration.
+        if shared.reset_generation.load(Ordering::Acquire) != gen_before
+            || !shared.playing_unity.load(Ordering::Acquire)
+            || shared.cache_epoch.load(Ordering::Acquire) != epoch_before
+        {
+            continue;
         }
         if !to_enqueue.is_empty() {
             shared
                 .audio_dec_queue
                 .enqueue_many(std::mem::take(&mut to_enqueue));
-        }
-        // Discard block if seek/shuttle bumped reset_generation or flush is pending.
-        if shared.reset_generation.load(Ordering::Acquire) != gen_before
-            || !shared.playing_unity.load(Ordering::Acquire)
-        {
-            continue;
         }
         if let Some((seek_gen, ack_gen)) = &shared.flush_gate
             && seek_gen.load(Ordering::Acquire) != ack_gen.load(Ordering::Acquire)

@@ -155,6 +155,7 @@ fn create_canvas_target(
     width: u32,
     height: u32,
     precision: CompositorPrecision,
+    supports_view_formats: bool,
 ) -> (RenderTarget, Option<wgpu::TextureView>) {
     let fmt = precision.texture_format();
     match precision {
@@ -168,21 +169,26 @@ fn create_canvas_target(
             let usage = wgpu::TextureUsages::RENDER_ATTACHMENT
                 | wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::COPY_SRC;
-            let rt = RenderTarget::new_with_view_formats(
-                device,
-                "kadr_canvas",
-                width,
-                height,
-                fmt,
-                usage,
-                &[wgpu::TextureFormat::Rgba8Unorm],
-            );
-            let unorm_view = rt.texture.create_view(&wgpu::TextureViewDescriptor {
-                label: Some("kadr_canvas_unorm_view"),
-                format: Some(wgpu::TextureFormat::Rgba8Unorm),
-                ..Default::default()
-            });
-            (rt, Some(unorm_view))
+            if supports_view_formats {
+                let rt = RenderTarget::new_with_view_formats(
+                    device,
+                    "kadr_canvas",
+                    width,
+                    height,
+                    fmt,
+                    usage,
+                    &[wgpu::TextureFormat::Rgba8Unorm],
+                );
+                let unorm_view = rt.texture.create_view(&wgpu::TextureViewDescriptor {
+                    label: Some("kadr_canvas_unorm_view"),
+                    format: Some(wgpu::TextureFormat::Rgba8Unorm),
+                    ..Default::default()
+                });
+                (rt, Some(unorm_view))
+            } else {
+                let rt = RenderTarget::new(device, "kadr_canvas", width, height, fmt, usage);
+                (rt, None)
+            }
         }
     }
 }
@@ -213,9 +219,9 @@ pub struct Compositor {
     present_bg: wgpu::BindGroup,
 
     canvas: RenderTarget,
-    /// Direct `Rgba8Unorm` view over `canvas` in `Compact8Unorm` mode (avoids duplicate preview texture and present pass).
+    /// Direct `Rgba8Unorm` view over `canvas` in `Compact8Unorm` mode when `VIEW_FORMATS` is supported.
     canvas_unorm_view: Option<wgpu::TextureView>,
-    /// Lazily allocated only by `render_to_preview` in `Linear16Float` mode (headless export and `Compact8Unorm` allocate 0 preview VRAM).
+    /// Lazily allocated only when a separate `Rgba8Unorm` preview target is required (headless export allocates 0 preview VRAM).
     preview: Option<RenderTarget>,
     /// Single scratch target lazily allocated only when a `RenderLayer::Transition` is active, and freed after idle frames.
     tr_a: Option<RenderTarget>,
@@ -227,6 +233,7 @@ pub struct Compositor {
     /// Cached composite `wgpu::BindGroup`s keyed by `(frame_id, ubuf_slot)`, pruned whenever
     /// `FrameUploader` evicts a frame so we avoid calling `create_bind_group` every frame.
     comp_bg_cache: HashMap<(u64, usize), wgpu::BindGroup>,
+    last_uploader_eviction_gen: u64,
     comp_bg_hits: u64,
     comp_bg_creates: u64,
 }
@@ -342,7 +349,8 @@ impl Compositor {
 
         let w = width.max(1);
         let h = height.max(1);
-        let (canvas, canvas_unorm_view) = create_canvas_target(device, w, h, precision);
+        let (canvas, canvas_unorm_view) =
+            create_canvas_target(device, w, h, precision, ctx.supports_view_formats);
         let present_bg = create_present_bg(device, &present_bgl, &canvas.view, &sampler);
 
         Self {
@@ -370,6 +378,7 @@ impl Compositor {
             comp_ubufs: Vec::new(),
             comp_u_cursor: 0,
             comp_bg_cache: HashMap::new(),
+            last_uploader_eviction_gen: 0,
             comp_bg_hits: 0,
             comp_bg_creates: 0,
         }
@@ -389,6 +398,10 @@ impl Compositor {
 
     pub fn bind_group_creates(&self) -> u64 {
         self.comp_bg_creates
+    }
+
+    pub fn bind_group_cache_len(&self) -> usize {
+        self.comp_bg_cache.len()
     }
 
     pub fn set_precision(&mut self, requested: CompositorPrecision) {
@@ -428,17 +441,21 @@ impl Compositor {
             target_format,
             wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
         );
-        let (canvas, unorm_view) =
-            create_canvas_target(device, self.canvas.width, self.canvas.height, effective);
+        let (canvas, unorm_view) = create_canvas_target(
+            device,
+            self.canvas.width,
+            self.canvas.height,
+            effective,
+            self.ctx.supports_view_formats,
+        );
         self.canvas = canvas;
         self.canvas_unorm_view = unorm_view;
         self.present_bg =
             create_present_bg(device, &self.present_bgl, &self.canvas.view, &self.sampler);
-        if effective == CompositorPrecision::Compact8Unorm {
+        // Keep `preview` lazy: release it in Compact8Unorm when direct unorm view is available,
+        // and defer allocation in Linear16Float until `render_to_preview` / `preview_view`.
+        if self.canvas_unorm_view.is_some() {
             self.preview = None;
-        } else if self.preview.is_none() {
-            let (w, h) = (self.canvas.width, self.canvas.height);
-            self.ensure_preview_target(w, h);
         }
         self.tr_a = None;
         self.tr_a_bg = None;
@@ -456,16 +473,28 @@ impl Compositor {
         self.preview.is_some()
     }
 
-    pub fn preview_view(&self) -> &wgpu::TextureView {
+    /// Returns an `Rgba8Unorm` texture view suitable for display/egui presentation, lazily
+    /// allocating the `Rgba8Unorm` preview target if needed (never returning `Rgba16Float`).
+    pub fn preview_view(&mut self) -> &wgpu::TextureView {
+        if self.canvas_unorm_view.is_none() && self.preview.is_none() {
+            let (w, h) = (self.canvas.width, self.canvas.height);
+            self.ensure_preview_target(w, h);
+        }
         if let Some(v) = &self.canvas_unorm_view {
             return v;
         }
         self.preview.as_ref().map_or(&self.canvas.view, |p| &p.view)
     }
 
-    pub fn preview_texture(&self) -> &wgpu::Texture {
-        if self.precision == CompositorPrecision::Compact8Unorm {
+    /// Returns an `Rgba8Unorm` (or `Rgba8UnormSrgb` in compact mode) texture suitable for readback
+    /// or presentation, lazily allocating the preview target if needed.
+    pub fn preview_texture(&mut self) -> &wgpu::Texture {
+        if self.canvas_unorm_view.is_some() {
             return &self.canvas.texture;
+        }
+        if self.preview.is_none() {
+            let (w, h) = (self.canvas.width, self.canvas.height);
+            self.ensure_preview_target(w, h);
         }
         self.preview
             .as_ref()
@@ -481,7 +510,8 @@ impl Compositor {
         let h = height.max(1);
         let device = &self.ctx.device;
         let canvas_resized = if self.canvas.width != w || self.canvas.height != h {
-            let (canvas, unorm_view) = create_canvas_target(device, w, h, self.precision);
+            let (canvas, unorm_view) =
+                create_canvas_target(device, w, h, self.precision, self.ctx.supports_view_formats);
             self.canvas = canvas;
             self.canvas_unorm_view = unorm_view;
             true
@@ -571,8 +601,7 @@ impl Compositor {
 
     fn begin_frame(&mut self, has_transition: bool) {
         self.uploader.begin_frame();
-        self.comp_bg_cache
-            .retain(|&(fid, _), _| self.uploader.has_cached_frame(fid));
+        self.prune_evicted_bind_groups();
         self.comp_u_cursor = 0;
         if has_transition {
             self.frames_without_transition = 0;
@@ -582,6 +611,15 @@ impl Compositor {
                 self.tr_a = None;
                 self.tr_a_bg = None;
             }
+        }
+    }
+
+    fn prune_evicted_bind_groups(&mut self) {
+        let ev_gen = self.uploader.eviction_gen();
+        if ev_gen != self.last_uploader_eviction_gen {
+            self.last_uploader_eviction_gen = ev_gen;
+            self.comp_bg_cache
+                .retain(|&(fid, _), _| self.uploader.has_cached_frame(fid));
         }
     }
 
@@ -776,7 +814,8 @@ impl Compositor {
         let w = width.max(1);
         let h = height.max(1);
 
-        if self.precision == CompositorPrecision::Compact8Unorm {
+        if self.precision == CompositorPrecision::Compact8Unorm && self.canvas_unorm_view.is_some()
+        {
             let mut enc = self
                 .ctx
                 .device
@@ -875,6 +914,7 @@ impl Compositor {
             "comp_u",
             bytemuck::bytes_of(&u),
         );
+        self.prune_evicted_bind_groups();
         let fid = clip.frame.frame_id;
         if fid != 0 {
             if uploaded.cache_hit
@@ -884,7 +924,6 @@ impl Compositor {
                 return cached_bg.clone();
             }
             if !uploaded.cache_hit {
-                // Fresh upload replaced textures for `fid` (or recycled an evicted frame).
                 self.comp_bg_cache.retain(|&(cached_fid, _), _| {
                     cached_fid != fid && self.uploader.has_cached_frame(cached_fid)
                 });

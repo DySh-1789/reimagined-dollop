@@ -632,13 +632,15 @@ fn frame_id_upload_cache_skips_reupload_and_single_submit_yuv_matches() {
     assert_eq!(comp.bind_group_cache_hits(), 0);
     let (_, gpu_yuv) = yuv_rb.collect_oldest(&ctx).unwrap().unwrap();
 
-    // Second render of the exact same frame_id must hit both texture and BindGroup caches.
+    // Second render of the exact same frame_id must hit both texture and BindGroup caches
+    // (including YuvReadback's cached compute BindGroup).
     comp.render_and_enqueue_yuv(&mut yuv_rb, w, h, &layer, 1)
         .unwrap();
     assert_eq!(comp.uploader().upload_count(), 1);
     assert_eq!(comp.uploader().cache_hit_count(), 1);
     assert_eq!(comp.bind_group_creates(), 1);
     assert_eq!(comp.bind_group_cache_hits(), 1);
+    assert_eq!(yuv_rb.bind_group_creates(), 1);
     let (_, gpu_yuv_2) = yuv_rb.collect_oldest(&ctx).unwrap().unwrap();
     assert_eq!(gpu_yuv.y, gpu_yuv_2.y);
     assert_eq!(gpu_yuv.u, gpu_yuv_2.u);
@@ -675,5 +677,160 @@ fn frame_id_upload_cache_skips_reupload_and_single_submit_yuv_matches() {
     assert!(
         max_y_diff <= 2 && max_u_diff <= 2 && max_v_diff <= 2,
         "gpu vs cpu yuv diff too large: y={max_y_diff}, u={max_u_diff}, v={max_v_diff}"
+    );
+}
+
+#[test]
+fn v023_nv12_malformed_frames_precision_switch_and_bg_eviction() {
+    let Some(ctx) = require_gpu() else {
+        return;
+    };
+
+    // 1. PixelFormat::Nv12 upload & BT.709 color accuracy (pure red: Y=63, U=102, V=240).
+    let (w, h) = (64u32, 64u32);
+    let mut comp = Compositor::new(ctx.clone(), w, h);
+    let nv12_red = VideoFrame {
+        frame_id: 9001,
+        width: w,
+        height: h,
+        pts: Time::ZERO,
+        format: PixelFormat::Nv12,
+        color: ColorInfo {
+            space: ColorSpace::Bt709,
+            range: ColorRange::Limited,
+        },
+        planes: vec![
+            Plane {
+                data: vec![63u8; (w * h) as usize],
+                stride: w,
+            },
+            Plane {
+                data: [102u8, 240u8].repeat(((w / 2) * (h / 2)) as usize),
+                stride: w,
+            },
+        ],
+    };
+    let (tex, _) = comp.render_to_preview(
+        w,
+        h,
+        &[RenderLayer::Single(LayerClipInput {
+            frame: &nv12_red,
+            transform: Transform::default(),
+            base_rotation_deg: 0,
+            opacity: 1.0,
+            color_adjust: (0.0, 1.0, 1.0),
+        })],
+    );
+    let px = readback_rgba8(&ctx, tex, w, h).unwrap();
+    let idx = ((h / 2) * w + (w / 2)) as usize * 4;
+    assert!(px[idx] > 240, "NV12 red R={}", px[idx]);
+    assert!(px[idx + 1] < 18, "NV12 red G={}", px[idx + 1]);
+    assert!(px[idx + 2] < 18, "NV12 red B={}", px[idx + 2]);
+
+    // 2. Malformed frames (empty planes with non-zero frame_id rendered twice + truncated buffer)
+    //    must NEVER panic in FrameUploader or wgpu::Queue::write_texture.
+    let empty_planes_frame = VideoFrame {
+        frame_id: 9002,
+        width: 64,
+        height: 64,
+        pts: Time::ZERO,
+        format: PixelFormat::Yuv420p,
+        color: ColorInfo::default(),
+        planes: vec![],
+    };
+    for _ in 0..2 {
+        let _ = comp.render_to_preview(
+            w,
+            h,
+            &[RenderLayer::Single(LayerClipInput {
+                frame: &empty_planes_frame,
+                transform: Transform::default(),
+                base_rotation_deg: 0,
+                opacity: 1.0,
+                color_adjust: (0.0, 1.0, 1.0),
+            })],
+        );
+    }
+    let truncated_frame = VideoFrame {
+        frame_id: 9003,
+        width: 64,
+        height: 64,
+        pts: Time::ZERO,
+        format: PixelFormat::Rgba8,
+        color: ColorInfo::default(),
+        planes: vec![Plane {
+            data: vec![255u8; 10], // far smaller than 64*64*4
+            stride: 64 * 4,
+        }],
+    };
+    for _ in 0..2 {
+        let _ = comp.render_to_preview(
+            w,
+            h,
+            &[RenderLayer::Single(LayerClipInput {
+                frame: &truncated_frame,
+                transform: Transform::default(),
+                base_rotation_deg: 0,
+                opacity: 1.0,
+                color_adjust: (0.0, 1.0, 1.0),
+            })],
+        );
+    }
+
+    // 3. Precision switch Compact8Unorm -> Linear16Float keeps preview lazy, AND calling
+    //    preview_texture() before render_to_preview() guarantees Rgba8Unorm (not Rgba16Float).
+    if ctx.supports_rgba16float {
+        let mut comp2 =
+            Compositor::new_with_precision(ctx.clone(), 64, 64, CompositorPrecision::Compact8Unorm);
+        assert!(!comp2.has_preview_target());
+        comp2.set_precision(CompositorPrecision::Linear16Float);
+        assert!(
+            !comp2.has_preview_target(),
+            "set_precision(Linear16Float) must keep preview target lazy"
+        );
+        let ptex = comp2.preview_texture();
+        assert_eq!(
+            ptex.format(),
+            kadr_render::wgpu::TextureFormat::Rgba8Unorm,
+            "preview_texture() must return Rgba8Unorm even before first render_to_preview()"
+        );
+        assert!(comp2.has_preview_target());
+        comp2.set_precision(CompositorPrecision::Compact8Unorm);
+        if ctx.supports_view_formats {
+            assert!(!comp2.has_preview_target());
+        }
+    }
+
+    // 4. Stale BindGroup pruning after STALE_BUCKET_FRAMES with anonymous fid == 0 frames.
+    let anon = VideoFrame {
+        frame_id: 0,
+        width: 64,
+        height: 64,
+        pts: Time::ZERO,
+        format: PixelFormat::Rgba8,
+        color: ColorInfo::default(),
+        planes: vec![Plane {
+            data: [10u8, 20, 30, 255].repeat(64 * 64),
+            stride: 64 * 4,
+        }],
+    };
+    assert!(comp.bind_group_cache_len() >= 1);
+    for _ in 0..8 {
+        let _ = comp.render_to_preview(
+            w,
+            h,
+            &[RenderLayer::Single(LayerClipInput {
+                frame: &anon,
+                transform: Transform::default(),
+                base_rotation_deg: 0,
+                opacity: 1.0,
+                color_adjust: (0.0, 1.0, 1.0),
+            })],
+        );
+    }
+    assert_eq!(
+        comp.bind_group_cache_len(),
+        0,
+        "evicted frame BindGroups must be pruned after anonymous fid==0 renders"
     );
 }

@@ -24,6 +24,7 @@ pub struct GpuContext {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     pub supports_rgba16float: bool,
+    pub supports_view_formats: bool,
 }
 
 pub fn adapter_supports_rgba16float(adapter: &wgpu::Adapter) -> bool {
@@ -34,12 +35,20 @@ pub fn adapter_supports_rgba16float(adapter: &wgpu::Adapter) -> bool {
             .contains(wgpu::TextureFormatFeatureFlags::FILTERABLE)
 }
 
+pub fn adapter_supports_view_formats(adapter: &wgpu::Adapter) -> bool {
+    adapter
+        .get_downlevel_capabilities()
+        .flags
+        .contains(wgpu::DownlevelFlags::VIEW_FORMATS)
+}
+
 impl GpuContext {
     pub fn from_shared(device: wgpu::Device, queue: wgpu::Queue) -> Self {
         Self {
             device,
             queue,
             supports_rgba16float: true,
+            supports_view_formats: true,
         }
     }
 
@@ -52,6 +61,7 @@ impl GpuContext {
             device,
             queue,
             supports_rgba16float: adapter_supports_rgba16float(adapter),
+            supports_view_formats: adapter_supports_view_formats(adapter),
         }
     }
 
@@ -76,6 +86,7 @@ impl GpuContext {
             };
 
         let supports_rgba16float = adapter_supports_rgba16float(&adapter);
+        let supports_view_formats = adapter_supports_view_formats(&adapter);
         let adapter_limits = adapter.limits();
         let adaptive_limits = wgpu::Limits::default().or_worse_values_from(&adapter_limits);
         let (device, queue) =
@@ -99,6 +110,7 @@ impl GpuContext {
             device,
             queue,
             supports_rgba16float,
+            supports_view_formats,
         })
     }
 }

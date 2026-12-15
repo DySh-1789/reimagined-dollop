@@ -607,3 +607,170 @@ fn v022_nonzero_start_time_pts_sync_original_proxy_and_audio() {
     delete_proxies_for(&asset.path);
     let _ = std::fs::remove_file(&offset_ts);
 }
+
+#[test]
+fn v023_offset_thumbnails_scrub_strip_pts_v1_reject_and_proxy_cancel() {
+    let dir = std::env::temp_dir().join(format!("kadr_v023_media_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+
+    // 1. Legacy PtsIndex binary v1 must be cleanly rejected by from_binary (requires v2 with pts_offset).
+    let mut v1_blob = Vec::new();
+    v1_blob.extend_from_slice(b"KPTS");
+    v1_blob.extend_from_slice(&1u32.to_le_bytes()); // old version 1
+    v1_blob.extend_from_slice(&0u32.to_le_bytes());
+    v1_blob.extend_from_slice(&0u32.to_le_bytes());
+    v1_blob.extend_from_slice(&0u32.to_le_bytes());
+    assert!(
+        PtsIndex::from_binary(&v1_blob, 0).is_none(),
+        "legacy v1 PtsIndex binary must be rejected"
+    );
+
+    // 2. Color-changing 3s MPEG-TS with 10s start_time offset -> verify thumbnail & distinct scrub strip frames.
+    let offset_ts = dir.join("offset_color.ts");
+    let ts_ok = std::process::Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x180:rate=30:duration=3",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=3",
+            "-c:v",
+            "mpeg2video",
+            "-g",
+            "15",
+            "-c:a",
+            "mp2",
+            "-output_ts_offset",
+            "10.0",
+            "-f",
+            "mpegts",
+        ])
+        .arg(&offset_ts)
+        .output()
+        .is_ok_and(|o| o.status.success());
+
+    if ts_ok {
+        let asset = probe(&offset_ts).expect("probe offset color TS");
+        let thumb = load_or_generate_thumbnail(&asset).expect("thumbnail on offset TS");
+        assert!(thumb.width > 0 && thumb.height > 0);
+
+        let strip = load_or_generate_scrub_strip(&asset).expect("scrub strip on offset TS");
+        assert_eq!(strip.frame_count, SCRUB_STRIP_FRAMES);
+        // Compare first vs last tile of scrub strip — they must NOT be identical first-frame copies.
+        let fw = strip.frame_width as usize;
+        let fh = strip.frame_height as usize;
+        let total_w = strip.total_width() as usize;
+        let mut diff_sum: u64 = 0;
+        for y in 0..fh {
+            let row = y * total_w * 4;
+            let first_off = row;
+            let last_off = row + (strip.frame_count as usize - 1) * fw * 4;
+            for x in 0..(fw * 4) {
+                diff_sum += (strip.rgba8[first_off + x] as i32 - strip.rgba8[last_off + x] as i32)
+                    .unsigned_abs() as u64;
+            }
+        }
+        assert!(
+            diff_sum > 1000,
+            "scrub strip tiles on 10s-offset TS should differ across duration (diff_sum={diff_sum})"
+        );
+
+        // 3. Cancellation of generate_proxy_with_hw(hw_encode = false) must return Cancelled & leave no proxy.
+        delete_proxies_for(&asset.path);
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let res = generate_proxy_with_hw(&asset, ProxyResolution::P720, false, &cancel, |_| {
+            cancel.store(true, std::sync::atomic::Ordering::Release);
+        });
+        assert!(
+            matches!(res, Err(MediaError::Cancelled)),
+            "expected MediaError::Cancelled, got {res:?}"
+        );
+        assert!(
+            find_proxy_for_resolution(&asset.path, ProxyResolution::P720).is_none(),
+            "cancelled proxy must not remain in cache"
+        );
+        delete_proxies_for(&asset.path);
+    }
+
+    // 4. MKV with non-zero packet timestamps (start_time often AV_NOPTS_VALUE) -> video + audio sync.
+    let offset_mkv = dir.join("offset_nopts.mkv");
+    let mkv_ok = std::process::Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x180:rate=30:duration=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=2",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-c:a",
+            "aac",
+            "-output_ts_offset",
+            "10.0",
+        ])
+        .arg(&offset_mkv)
+        .output()
+        .is_ok_and(|o| o.status.success());
+
+    if mkv_ok {
+        let mkv_asset = probe(&offset_mkv).expect("probe offset mkv");
+        let a_idx = mkv_asset.audio.as_ref().expect("audio").stream_index.0;
+        let mut adec = StreamingAudioDecoder::open(&offset_mkv, a_idx, 48_000)
+            .expect("open streaming audio on offset mkv");
+        let mut pcm = vec![0.0_f32; 48_000 / 2 * 2];
+        adec.read_frames(24_000, 24_000, &mut pcm);
+        let peak = pcm.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
+        assert!(
+            peak > 0.01,
+            "expected audible normalized audio at 0.5s on offset MKV, peak={peak}"
+        );
+        drop(adec);
+    }
+
+    // 5. MP4 with B-frames / edit list (potentially negative initial PTS) -> seek & decode cleanly.
+    let elst_mp4 = dir.join("bframes_elst.mp4");
+    let mp4_ok = std::process::Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x180:rate=30:duration=2",
+            "-c:v",
+            "libx264",
+            "-bf",
+            "2",
+            "-preset",
+            "ultrafast",
+            "-movflags",
+            "+faststart",
+        ])
+        .arg(&elst_mp4)
+        .output()
+        .is_ok_and(|o| o.status.success());
+
+    if mp4_ok {
+        let mp4_asset = probe(&elst_mp4).expect("probe elst mp4");
+        let v_idx = mp4_asset.video.as_ref().expect("video").stream_index.0;
+        let mut vdec = VideoDecoder::open(&elst_mp4, v_idx).expect("open elst mp4 decoder");
+        let f0 = vdec.decode_at(Time::ZERO).expect("decode t=0 on elst mp4");
+        assert!(f0.width == 320 && f0.height == 180);
+        let f1 = vdec
+            .decode_at(Time::from_secs_f64(1.0))
+            .expect("decode t=1.0 on elst mp4");
+        assert!((f1.pts.as_secs_f64() - 1.0).abs() <= 0.1);
+        drop(vdec);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -1,37 +1,75 @@
+use super::TimelineCtx;
 use super::state::{ActiveTimelineDrag, TimelineViewState, TrackSlot};
-use crate::i18n::Language;
 use crate::panels::{AppAction, DragAssetPayload, DragTransitionPayload, EditTool};
 use egui::{Color32, CornerRadius, CursorIcon, PointerButton, Pos2, Rect, Stroke, Vec2};
 use kadr_core::{
     AddTransition, Clip, ClipId, ClipMove, MoveClips, Project, RippleTrim, RollingEdit, SlideClip,
-    SlipClip, Time, TrackId, TrackKind, TrimClip, TrimEdge,
+    SlipClip, Time, TrackId, TrimClip, TrimEdge,
 };
-use std::collections::BTreeSet;
 
-#[allow(clippy::too_many_arguments)]
+/// Computes the earliest timeline start across `group_ids` (plus linked siblings when `!unlinked`)
+/// and returns `(min_group_start, excluded_clip_ids)` for snap/zero-clamp calculations.
+fn compute_group_move_bounds(
+    project: &Project,
+    group_ids: &[ClipId],
+    orig_start: Time,
+    unlinked: bool,
+) -> (Time, Vec<ClipId>) {
+    let mut excluded_clips: Vec<ClipId> = Vec::with_capacity(group_ids.len() + 2);
+    let mut min_group_start = orig_start;
+    for &gid in group_ids {
+        if !excluded_clips.contains(&gid) {
+            excluded_clips.push(gid);
+        }
+        if let Some((_, gclip)) = project.timeline.find_clip(gid) {
+            if gclip.timeline_start < min_group_start {
+                min_group_start = gclip.timeline_start;
+            }
+            if !unlinked && let Some(link) = gclip.link {
+                for (_, sib_id) in project.timeline.linked_clip_ids(link) {
+                    if !excluded_clips.contains(&sib_id) {
+                        excluded_clips.push(sib_id);
+                    }
+                    if let Some((_, sclip)) = project.timeline.find_clip(sib_id)
+                        && sclip.timeline_start < min_group_start
+                    {
+                        min_group_start = sclip.timeline_start;
+                    }
+                }
+            }
+        }
+    }
+    (min_group_start, excluded_clips)
+}
+
+pub(super) struct DragClipInfo<'a> {
+    pub(super) clip: &'a Clip,
+    pub(super) slot: &'a TrackSlot,
+    pub(super) x0: f32,
+}
+
 pub(super) fn handle_clip_body_drag(
     ui: &egui::Ui,
     b_resp: &egui::Response,
-    clip: &Clip,
-    slot_id: TrackId,
-    trk_kind: TrackKind,
-    x0: f32,
-    canvas_left: f32,
-    playhead: Time,
-    project: &Project,
+    info: &DragClipInfo<'_>,
     track_slots: &[TrackSlot],
-    selected_clips: &BTreeSet<ClipId>,
-    edit_tool: EditTool,
+    ctx: &TimelineCtx<'_>,
     state: &mut TimelineViewState,
     actions: &mut Vec<AppAction>,
 ) {
+    let clip = info.clip;
+    let slot_id = info.slot.id;
+    let trk_kind = info.slot.kind;
+    let x0 = info.x0;
+    let project = ctx.project;
+
     // Body drag dispatch by EditTool (Select/Move, Slip, Slide)
     if b_resp.drag_started_by(PointerButton::Primary)
         && state.pan_drag.is_none()
         && state.hscroll_drag.is_none()
     {
         let grab_x = b_resp.interact_pointer_pos().map(|p| p.x).unwrap_or(x0);
-        match edit_tool {
+        match ctx.edit_tool {
             EditTool::Slip => {
                 actions.push(AppAction::SelectClip(Some(clip.id)));
                 state.active_drag = Some(ActiveTimelineDrag::Slip {
@@ -51,12 +89,13 @@ pub(super) fn handle_clip_body_drag(
                 });
             }
             EditTool::Select | EditTool::Ripple | EditTool::Rolling => {
-                let group_ids = if selected_clips.contains(&clip.id) && selected_clips.len() > 1 {
-                    selected_clips.iter().copied().collect()
-                } else {
-                    actions.push(AppAction::SelectClip(Some(clip.id)));
-                    vec![clip.id]
-                };
+                let group_ids =
+                    if ctx.selected_clips.contains(&clip.id) && ctx.selected_clips.len() > 1 {
+                        ctx.selected_clips.iter().copied().collect()
+                    } else {
+                        actions.push(AppAction::SelectClip(Some(clip.id)));
+                        vec![clip.id]
+                    };
                 state.active_drag = Some(ActiveTimelineDrag::Move {
                     clip_id: clip.id,
                     group_ids,
@@ -87,42 +126,18 @@ pub(super) fn handle_clip_body_drag(
                 snap_secs,
                 ..
             }) if *clip_id == clip.id => {
-                let raw_x_secs = ((ptr.x - canvas_left) / px_per_sec + scroll_secs).max(0.0) as f64;
+                let raw_x_secs =
+                    ((ptr.x - ctx.canvas_left) / px_per_sec + scroll_secs).max(0.0) as f64;
                 let unlinked = ui.input(|i| i.modifiers.alt);
-                // Compute earliest clip start in the moved group (including linked
-                // siblings when !unlinked) so the whole group stops together at t = 0
-                // without collapsing clips onto each other.
-                let mut excluded_clips: Vec<ClipId> = Vec::with_capacity(group_ids.len() + 2);
-                let mut min_group_start = *orig_start;
-                for &gid in group_ids.iter() {
-                    if !excluded_clips.contains(&gid) {
-                        excluded_clips.push(gid);
-                    }
-                    if let Some((_, gclip)) = project.timeline.find_clip(gid) {
-                        if gclip.timeline_start < min_group_start {
-                            min_group_start = gclip.timeline_start;
-                        }
-                        if !unlinked && let Some(link) = gclip.link {
-                            for (_, sib_id) in project.timeline.linked_clip_ids(link) {
-                                if !excluded_clips.contains(&sib_id) {
-                                    excluded_clips.push(sib_id);
-                                }
-                                if let Some((_, sclip)) = project.timeline.find_clip(sib_id)
-                                    && sclip.timeline_start < min_group_start
-                                {
-                                    min_group_start = sclip.timeline_start;
-                                }
-                            }
-                        }
-                    }
-                }
+                let (min_group_start, excluded_clips) =
+                    compute_group_move_bounds(project, group_ids, *orig_start, unlinked);
                 let min_allowed_start = Time((*orig_start - min_group_start).0.max(0));
                 let min_allowed_s = min_allowed_start.as_secs_f64();
                 let raw_s = (raw_x_secs - *grab_offset_secs as f64).max(min_allowed_s);
                 let (snapped, mut snap_line) = snap_clip_move(
                     raw_s,
                     clip.duration.as_secs_f64(),
-                    playhead.as_secs_f64(),
+                    ctx.playhead.as_secs_f64(),
                     project,
                     &excluded_clips,
                     px_per_sec,
@@ -179,23 +194,8 @@ pub(super) fn handle_clip_body_drag(
                 ..
             }) if clip_id == clip.id => {
                 if preview_track != orig_track || preview_start != orig_start {
-                    let mut min_group_start = orig_start;
-                    for &gid in &group_ids {
-                        if let Some((_, gclip)) = project.timeline.find_clip(gid) {
-                            if gclip.timeline_start < min_group_start {
-                                min_group_start = gclip.timeline_start;
-                            }
-                            if !unlinked && let Some(link) = gclip.link {
-                                for (_, sib_id) in project.timeline.linked_clip_ids(link) {
-                                    if let Some((_, sclip)) = project.timeline.find_clip(sib_id)
-                                        && sclip.timeline_start < min_group_start
-                                    {
-                                        min_group_start = sclip.timeline_start;
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    let (min_group_start, _) =
+                        compute_group_move_bounds(project, &group_ids, orig_start, unlinked);
                     let delta = Time((preview_start - orig_start).0.max(-min_group_start.0));
                     let mut moves = Vec::with_capacity(group_ids.len());
                     if group_ids.len() <= 1 {
@@ -259,22 +259,21 @@ pub(super) fn handle_clip_body_drag(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn handle_marquee_selection(
-    ui: &egui::Ui,
     bg_resp: &egui::Response,
     painter: &egui::Painter,
-    any_clip_interacted: bool,
-    primary_down: bool,
-    ptr_pos: Option<Pos2>,
-    selected_clips: &BTreeSet<ClipId>,
+    pointer_info: (bool, bool, Option<Pos2>),
     rendered_clip_rects: &[(ClipId, Rect)],
+    ctx: &TimelineCtx<'_>,
     state: &mut TimelineViewState,
     actions: &mut Vec<AppAction>,
 ) {
+    let (any_clip_interacted, primary_down, ptr_pos) = pointer_info;
     if !any_clip_interacted && state.pan_drag.is_none() && state.hscroll_drag.is_none() {
         if bg_resp.clicked_by(PointerButton::Primary)
-            && !ui.input(|i| i.modifiers.shift || i.modifiers.ctrl || i.modifiers.command)
+            && !bg_resp
+                .ctx
+                .input(|i| i.modifiers.shift || i.modifiers.ctrl || i.modifiers.command)
         {
             actions.push(AppAction::SelectClip(None));
         }
@@ -282,7 +281,7 @@ pub(super) fn handle_marquee_selection(
             && state.active_drag.is_none()
             && let Some(pos) = bg_resp.interact_pointer_pos()
         {
-            let additive = ui.input(|i| i.modifiers.shift);
+            let additive = bg_resp.ctx.input(|i| i.modifiers.shift);
             state.active_drag = Some(ActiveTimelineDrag::Marquee {
                 start: pos,
                 current: pos,
@@ -316,7 +315,7 @@ pub(super) fn handle_marquee_selection(
             let mrect = Rect::from_two_pos(*start, *current);
             let add_mode = *additive;
             let mut hits: Vec<ClipId> = if add_mode {
-                selected_clips.iter().copied().collect()
+                ctx.selected_clips.iter().copied().collect()
             } else {
                 Vec::new()
             };
@@ -331,19 +330,16 @@ pub(super) fn handle_marquee_selection(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn handle_trim_drag(
     ui: &egui::Ui,
     resp: &egui::Response,
     clip: &Clip,
     edge: TrimEdge,
-    ripple: bool,
-    canvas_left: f32,
-    playhead: Time,
-    project: &Project,
+    ctx: &TimelineCtx<'_>,
     state: &mut TimelineViewState,
     actions: &mut Vec<AppAction>,
 ) {
+    let ripple = ctx.edit_tool == EditTool::Ripple;
     if resp.drag_started_by(PointerButton::Primary)
         && state.pan_drag.is_none()
         && state.hscroll_drag.is_none()
@@ -375,7 +371,7 @@ pub(super) fn handle_trim_drag(
         && *d_edge == edge
         && let Some(ptr) = ui.ctx().pointer_interact_pos()
     {
-        let target_s = ((ptr.x - canvas_left) / px_per_sec + scroll_secs).max(0.0) as f64;
+        let target_s = ((ptr.x - ctx.canvas_left) / px_per_sec + scroll_secs).max(0.0) as f64;
         let exclude_link = if ui.input(|i| i.modifiers.alt) {
             None
         } else {
@@ -383,8 +379,8 @@ pub(super) fn handle_trim_drag(
         };
         let (snapped_s, snap_line) = snap_time(
             target_s,
-            playhead.as_secs_f64(),
-            project,
+            ctx.playhead.as_secs_f64(),
+            ctx.project,
             &[clip.id],
             exclude_link,
             px_per_sec,
@@ -425,20 +421,16 @@ pub(super) fn handle_trim_drag(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn handle_rolling_drag(
     ui: &egui::Ui,
     resp: &egui::Response,
     track_id: TrackId,
-    left_clip_id: ClipId,
-    right_clip_id: ClipId,
-    orig_junction: Time,
-    canvas_left: f32,
-    playhead: Time,
-    project: &Project,
+    junction: (ClipId, ClipId, Time),
+    ctx: &TimelineCtx<'_>,
     state: &mut TimelineViewState,
     actions: &mut Vec<AppAction>,
 ) {
+    let (left_clip_id, right_clip_id, orig_junction) = junction;
     if resp.drag_started_by(PointerButton::Primary)
         && state.pan_drag.is_none()
         && state.hscroll_drag.is_none()
@@ -467,11 +459,11 @@ pub(super) fn handle_rolling_drag(
         && *rid == right_clip_id
         && let Some(ptr) = ui.ctx().pointer_interact_pos()
     {
-        let target_s = ((ptr.x - canvas_left) / px_per_sec + scroll_secs).max(0.0) as f64;
+        let target_s = ((ptr.x - ctx.canvas_left) / px_per_sec + scroll_secs).max(0.0) as f64;
         let (snapped_s, snap_line) = snap_time(
             target_s,
-            playhead.as_secs_f64(),
-            project,
+            ctx.playhead.as_secs_f64(),
+            ctx.project,
             &[left_clip_id, right_clip_id],
             None,
             px_per_sec,
@@ -500,18 +492,18 @@ pub(super) fn handle_rolling_drag(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn handle_external_drops(
     ui: &egui::Ui,
-    project: &Project,
-    track_slots: &[TrackSlot],
     painter: &egui::Painter,
-    canvas_left: f32,
+    track_slots: &[TrackSlot],
+    ctx: &TimelineCtx<'_>,
     state: &TimelineViewState,
-    lang: Language,
     actions: &mut Vec<AppAction>,
     active_snap_secs: &mut Option<f64>,
 ) {
+    let project = ctx.project;
+    let canvas_left = ctx.canvas_left;
+    let lang = ctx.lang;
     if !ui.is_enabled() {
         return;
     }

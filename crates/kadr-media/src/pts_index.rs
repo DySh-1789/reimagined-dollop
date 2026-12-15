@@ -193,7 +193,9 @@ impl PtsIndex {
             if pkt.stream() != stream_index {
                 continue;
             }
-            let raw_pts = pkt.pts().or_else(|| pkt.dts()).unwrap_or(0);
+            let Some(raw_pts) = pkt.pts().or_else(|| pkt.dts()) else {
+                continue;
+            };
             let pts = ff_ts_to_time(raw_pts, tb);
             entries.push(PtsEntry {
                 pts,
@@ -212,7 +214,7 @@ impl PtsIndex {
         };
         if pts_offset != Time::ZERO {
             for e in &mut entries {
-                e.pts = Time((e.pts.0 - pts_offset.0).max(0));
+                e.pts = Time(e.pts.0.saturating_sub(pts_offset.0).max(0));
             }
         }
 
@@ -220,7 +222,7 @@ impl PtsIndex {
             let mut min_delta = i64::MAX;
             let mut max_delta = i64::MIN;
             for w in entries.windows(2) {
-                let d = (w[1].pts.0 - w[0].pts.0).max(0);
+                let d = w[1].pts.0.saturating_sub(w[0].pts.0).max(0);
                 if d > 0 {
                     min_delta = min_delta.min(d);
                     max_delta = max_delta.max(d);

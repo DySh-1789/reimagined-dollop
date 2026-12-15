@@ -95,6 +95,10 @@ impl Mp4Encoder {
         let v_stream_idx = v_ost.index();
         v_ost.set_parameters(&v_opened);
         let v_enc_tb = ffmpeg_next::Rational(cfg.fps.den as i32, cfg.fps.num as i32);
+        v_ost.set_avg_frame_rate(ffmpeg_next::Rational(
+            cfg.fps.num as i32,
+            cfg.fps.den as i32,
+        ));
         v_ost.set_time_base(v_enc_tb);
 
         // 2. Open AAC audio encoder (planar f32 stereo)
@@ -253,6 +257,9 @@ impl Mp4Encoder {
         loop {
             match self.v_encoder.receive_packet(&mut pkt) {
                 Ok(()) => {
+                    if pkt.duration() <= 0 {
+                        pkt.set_duration(1);
+                    }
                     pkt.set_stream(self.v_stream_idx);
                     pkt.rescale_ts(self.v_enc_tb, self.v_ost_tb);
                     pkt.write_interleaved(&mut self.octx)?;

@@ -101,13 +101,18 @@ fn sample_gamma_rgba(uv: vec2<f32>) -> vec4<f32> {
     }
 
     let y_raw = textureSample(tex_p0, samp, uv).r;
+    // MPEG-2 / H.264 4:2:0 chroma is sited horizontally left-aligned with the even luma column.
+    let chroma_uv = vec2<f32>(
+        clamp(uv.x - 0.5 / max(params.source_size.x, 2.0), 0.0, 1.0),
+        uv.y,
+    );
     var cb_raw: f32;
     var cr_raw: f32;
     if params.format_kind == 0u {
-        cb_raw = textureSample(tex_p1, samp, uv).r;
-        cr_raw = textureSample(tex_p2, samp, uv).r;
+        cb_raw = textureSample(tex_p1, samp, chroma_uv).r;
+        cr_raw = textureSample(tex_p2, samp, chroma_uv).r;
     } else {
-        let uv_s = textureSample(tex_p1, samp, uv).rg;
+        let uv_s = textureSample(tex_p1, samp, chroma_uv).rg;
         cb_raw = uv_s.r;
         cr_raw = uv_s.g;
     }

@@ -15,7 +15,7 @@ pub struct Thumbnail {
 }
 
 pub fn load_or_generate_thumbnail(asset: &MediaAsset) -> Result<Thumbnail, MediaError> {
-    if let Some(cache_path) = cache_file_for(&asset.path, "thumb.png")
+    if let Some(cache_path) = cache_file_for(&asset.path, "thumb_v2.png")
         && cache_path.exists()
         && let Ok(img) = image::open(&cache_path)
     {
@@ -39,7 +39,7 @@ pub fn load_or_generate_thumbnail(asset: &MediaAsset) -> Result<Thumbnail, Media
             rgba8: resized.into_raw(),
         }
     } else if let Some(v) = &asset.video {
-        let sample_us = (asset.duration.0 / 4).max(0);
+        let sample_us = (asset.duration.to_micros() / 4).max(0);
         decode_single_video_thumb(&asset.path, v.stream_index.0, sample_us)?
     } else {
         // Audio-only asset: solid dark teal waveform icon placeholder
@@ -55,15 +55,15 @@ pub fn load_or_generate_thumbnail(asset: &MediaAsset) -> Result<Thumbnail, Media
         }
     };
 
-    if let Some(cache_path) = cache_file_for(&asset.path, "thumb.png") {
+    if let Some(cache_path) = cache_file_for(&asset.path, "thumb_v2.png") {
         save_png(&cache_path, &thumb);
     }
     Ok(thumb)
 }
 
-/// Lightweight 1-thread video thumbnailer: seeks once to `sample_us` without scanning the whole
-/// file for a `PtsIndex`, decodes the very first available frame, and downsamples directly to
-/// `<= 160x90` RGBA8.
+/// Lightweight 1-thread video thumbnailer: seeks once to `origin_us + sample_us` without scanning
+/// the whole file for a `PtsIndex`, decodes the very first available frame, and downsamples
+/// directly to `<= 160x90` RGBA8.
 fn decode_single_video_thumb(
     path: &Path,
     stream_index: usize,
@@ -71,6 +71,7 @@ fn decode_single_video_thumb(
 ) -> Result<Thumbnail, MediaError> {
     crate::init();
     let mut ictx = format::input(path)?;
+    let origin_us = crate::ts::resolve_container_origin(path, &ictx, stream_index).to_micros();
     let stream = ictx
         .stream(stream_index)
         .ok_or(MediaError::InvalidStream(stream_index))?;
@@ -108,9 +109,10 @@ fn decode_single_video_thumb(
         decoder.receive_frame(&mut ff_frame).is_ok()
     };
 
+    let target_us = origin_us.saturating_add(sample_us);
     let got_frame = if sample_us > 0 {
-        try_decode_first(&mut ictx, &mut decoder, Some(sample_us))
-            || try_decode_first(&mut ictx, &mut decoder, Some(0))
+        try_decode_first(&mut ictx, &mut decoder, Some(target_us))
+            || try_decode_first(&mut ictx, &mut decoder, Some(origin_us))
     } else {
         try_decode_first(&mut ictx, &mut decoder, None)
     };
@@ -218,7 +220,7 @@ pub fn load_or_generate_scrub_strip_cancellable(
         return Err(MediaError::NoVideoStream);
     }
 
-    if let Some(cache_path) = cache_file_for(&asset.path, "scrub_strip_v1.png")
+    if let Some(cache_path) = cache_file_for(&asset.path, "scrub_strip_v2.png")
         && cache_path.exists()
         && let Ok(img) = image::open(&cache_path)
     {
@@ -240,7 +242,7 @@ pub fn load_or_generate_scrub_strip_cancellable(
         asset.duration.to_micros().max(1),
         cancel,
     )?;
-    if let Some(cache_path) = cache_file_for(&asset.path, "scrub_strip_v1.png") {
+    if let Some(cache_path) = cache_file_for(&asset.path, "scrub_strip_v2.png") {
         let thumb_view = Thumbnail {
             width: strip.total_width(),
             height: strip.frame_height,
@@ -259,6 +261,7 @@ fn decode_video_scrub_strip(
 ) -> Result<ScrubStrip, MediaError> {
     crate::init();
     let mut ictx = format::input(path)?;
+    let origin_us = crate::ts::resolve_container_origin(path, &ictx, stream_index).to_micros();
     let stream = ictx
         .stream(stream_index)
         .ok_or(MediaError::InvalidStream(stream_index))?;
@@ -284,7 +287,8 @@ fn decode_video_scrub_strip(
             return Err(MediaError::Cancelled);
         }
         let frac = (idx as f64 + 0.5) / SCRUB_STRIP_FRAMES as f64;
-        let sample_us = ((duration_us as f64) * frac).round().max(0.0) as i64;
+        let rel_us = ((duration_us as f64) * frac).round().max(0.0) as i64;
+        let sample_us = origin_us.saturating_add(rel_us);
         let _ = ictx.seek(sample_us, ..sample_us);
         decoder.flush();
 
@@ -305,7 +309,7 @@ fn decode_video_scrub_strip(
             }
         }
         if !decoded {
-            let _ = ictx.seek(0, ..0);
+            let _ = ictx.seek(origin_us, ..origin_us);
             decoder.flush();
             while crate::read_packet(&mut ictx, &mut pkt).is_ok() {
                 if cancel.load(std::sync::atomic::Ordering::Acquire) {

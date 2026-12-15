@@ -15,6 +15,25 @@ use kadr_playback::PlaybackEngine;
 use state::{HEADER_W, HSCROLL_ROW_H, RULER_H, update_pointer_and_pan_state};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+/// Shared read-only per-frame context passed across timeline submodules to avoid parameter drilling.
+pub(super) struct TimelineCtx<'a> {
+    pub(super) project: &'a Project,
+    pub(super) thumbnails: &'a HashMap<MediaId, egui::TextureHandle>,
+    pub(super) waveforms: &'a WaveformCache,
+    pub(super) missing_media: &'a HashSet<MediaId>,
+    pub(super) selected_clips: &'a BTreeSet<ClipId>,
+    pub(super) selected_transition: Option<(TrackId, TransitionId)>,
+    pub(super) edit_tool: EditTool,
+    pub(super) lang: Language,
+    pub(super) full_rect: Rect,
+    pub(super) visible_canvas_rect: Rect,
+    pub(super) canvas_left: f32,
+    pub(super) canvas_right: f32,
+    pub(super) canvas_w: f32,
+    pub(super) enabled: bool,
+    pub(super) playhead: Time,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn show(
     ui: &mut egui::Ui,
@@ -53,21 +72,27 @@ pub fn show(
     }
 
     let pointer = update_pointer_and_pan_state(ui, project, canvas_rect, enabled, state);
-
-    // 1. Top row: Track toolbar + Edit mode selector + Ruler
-    ruler::show_top_toolbar_and_ruler(
-        ui,
-        full_rect,
-        canvas_left,
-        canvas_w,
-        enabled,
+    let mut tctx = TimelineCtx {
         project,
-        playback,
+        thumbnails,
+        waveforms,
+        missing_media,
+        selected_clips,
+        selected_transition,
         edit_tool,
         lang,
-        state,
-        actions,
-    );
+        full_rect,
+        visible_canvas_rect: canvas_rect,
+        canvas_left,
+        canvas_right,
+        canvas_w,
+        enabled,
+        playhead: playback.playhead(),
+    };
+
+    // 1. Top row: Track toolbar + Edit mode selector + Ruler
+    ruler::show_top_toolbar_and_ruler(ui, &tctx, playback, state, actions);
+    tctx.playhead = playback.playhead();
     ui.separator();
 
     // 2. Scrollable tracks area (reserve exact space at the bottom for the horizontal scrollbar)
@@ -77,31 +102,13 @@ pub fn show(
         Pos2::new(canvas_left, tracks_clip_rect.top()),
         Pos2::new(canvas_right, tracks_clip_rect.bottom()),
     );
+    tctx.visible_canvas_rect = visible_canvas_rect;
     let painter = ui.painter().with_clip_rect(visible_canvas_rect);
 
     // 3. Paint track backgrounds, clips, waveforms, thumbnails, clip markers, and transitions
     let mut active_snap_secs = state.active_snap_secs();
-    let playhead = playback.playhead();
-    let (rendered_clip_rects, any_clip_interacted) = tracks::paint_and_interact_tracks(
-        ui,
-        &painter,
-        &track_slots,
-        visible_canvas_rect,
-        canvas_left,
-        canvas_right,
-        enabled,
-        playhead,
-        project,
-        thumbnails,
-        waveforms,
-        missing_media,
-        selected_clips,
-        selected_transition,
-        edit_tool,
-        lang,
-        state,
-        actions,
-    );
+    let (rendered_clip_rects, any_clip_interacted) =
+        tracks::paint_and_interact_tracks(ui, &painter, &track_slots, &tctx, state, actions);
 
     // 3b. Empty-canvas interactions: Marquee box multi-selection, RMB menu & external drops
     if enabled {
@@ -111,14 +118,11 @@ pub fn show(
             Sense::click_and_drag(),
         );
         drag::handle_marquee_selection(
-            ui,
             &bg_resp,
             &painter,
-            any_clip_interacted,
-            pointer.primary_down,
-            pointer.ptr_pos,
-            selected_clips,
+            (any_clip_interacted, pointer.primary_down, pointer.ptr_pos),
             &rendered_clip_rects,
+            &tctx,
             state,
             actions,
         );
@@ -129,46 +133,25 @@ pub fn show(
             state.context_menu_time =
                 Some(Time::from_secs_f64(state.x_to_secs(pos.x, canvas_left)));
         }
-        let rmb_time = state.context_menu_time.unwrap_or(playhead);
+        let rmb_time = state.context_menu_time.unwrap_or(tctx.playhead);
         context_menu::show_empty_canvas_context_menu(&bg_resp, rmb_time, lang, actions);
 
         drag::handle_external_drops(
             ui,
-            project,
-            &track_slots,
             &painter,
-            canvas_left,
+            &track_slots,
+            &tctx,
             state,
-            lang,
             actions,
             &mut active_snap_secs,
         );
     }
 
     // 4. Timeline markers, snap guide line, and playhead overlay
-    tracks::paint_canvas_overlays(
-        &painter,
-        project,
-        playhead,
-        active_snap_secs,
-        canvas_left,
-        canvas_right,
-        tracks_clip_rect,
-        state,
-    );
+    tracks::paint_canvas_overlays(&painter, &tctx, active_snap_secs, tracks_clip_rect, state);
 
     // 5. Interactive horizontal scrollbar
-    tracks::show_horizontal_scrollbar(
-        ui,
-        full_rect,
-        tracks_clip_rect,
-        canvas_left,
-        canvas_right,
-        canvas_w,
-        enabled,
-        project,
-        state,
-    );
+    tracks::show_horizontal_scrollbar(ui, &tctx, tracks_clip_rect, state);
 
     state.scroll_secs = state.scroll_secs.max(0.0);
     if state.pan_drag.is_some() {

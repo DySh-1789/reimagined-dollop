@@ -1,3 +1,4 @@
+use super::TimelineCtx;
 use super::state::{HEADER_W, RULER_H, TimelineViewState, WheelAction, apply_timeline_wheel};
 use crate::i18n::Language;
 use crate::panels::{AppAction, EditTool};
@@ -5,20 +6,20 @@ use egui::{Color32, FontId, PointerButton, Pos2, Rect, Sense, Stroke, Vec2};
 use kadr_core::{AddTrack, MarkerColor, Project, RemoveMarker, Time, TrackKind, UpdateMarker};
 use kadr_playback::PlaybackEngine;
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn show_top_toolbar_and_ruler(
     ui: &mut egui::Ui,
-    full_rect: Rect,
-    canvas_left: f32,
-    canvas_w: f32,
-    enabled: bool,
-    project: &Project,
+    ctx: &TimelineCtx<'_>,
     playback: &mut PlaybackEngine,
-    edit_tool: EditTool,
-    lang: Language,
     state: &mut TimelineViewState,
     actions: &mut Vec<AppAction>,
 ) {
+    let project = ctx.project;
+    let lang = ctx.lang;
+    let edit_tool = ctx.edit_tool;
+    let enabled = ctx.enabled;
+    let canvas_left = ctx.canvas_left;
+    let canvas_w = ctx.canvas_w;
+    let full_rect = ctx.full_rect;
     ui.horizontal(|ui| {
         ui.allocate_ui(Vec2::new(HEADER_W - 6.0, RULER_H), |ui| {
             ui.horizontal(|ui| {
