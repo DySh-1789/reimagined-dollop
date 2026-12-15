@@ -1,18 +1,23 @@
+mod caption;
 mod clip;
+mod keyframe;
 mod marker;
 mod ripple;
 mod track;
 mod transition;
 
+pub use caption::{AddCaption, RemoveCaption, ReplaceCaptions, UpdateCaption};
 pub use clip::{
     AddClips, ClipMove, ClipPropsSnapshot, ImportMedia, LinkClips, MoveClips, RelocateMedia,
     RemoveClips, SetClipProps, SplitAt, TrimClip, TrimEdge, UnlinkClips,
 };
+pub use keyframe::{ClearKeyframes, RemoveKeyframe, SetClipEffects, SetKeyframe};
 pub use marker::{AddMarker, RemoveMarker, UpdateMarker};
 pub use ripple::{RippleDelete, RippleTrim, RollingEdit, SlideClip, SlipClip};
 pub use track::{AddTrack, RemoveTrack, SetTrackFlags};
 pub use transition::{AddTransition, RemoveTransition, SetTransitionDuration};
 
+use crate::captions::CaptionId;
 use crate::clip::ClipId;
 use crate::marker::{Marker, MarkerId};
 use crate::media::MediaId;
@@ -36,6 +41,8 @@ pub enum EditError {
     TransitionNotFound(TransitionId),
     #[error("marker {0:?} not found")]
     MarkerNotFound(MarkerId),
+    #[error("caption {0:?} not found")]
+    CaptionNotFound(CaptionId),
     #[error("media asset {0:?} not found")]
     MediaNotFound(MediaId),
     #[error("cannot remove the last track of this kind")]

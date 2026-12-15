@@ -242,6 +242,7 @@ impl Command for RippleTrim {
                             let speed = c.speed;
                             c.source_in += self.delta.scale(speed);
                             c.duration -= self.delta;
+                            c.keyframes.shift_on_left_trim(self.delta);
                         }
                     }
                     cumulative += shift_per_target;
@@ -533,6 +534,7 @@ impl Command for RollingEdit {
                     trk.clips[li + 1].timeline_start += self.delta;
                     trk.clips[li + 1].source_in += self.delta.scale(r_speed);
                     trk.clips[li + 1].duration -= self.delta;
+                    trk.clips[li + 1].keyframes.shift_on_left_trim(self.delta);
                 }
                 prune_invalid_transitions_on_track(trk, &project.media);
             }
@@ -708,6 +710,7 @@ impl Command for SlideClip {
                     trk.clips[idx + 1].timeline_start += self.delta;
                     trk.clips[idx + 1].source_in += self.delta.scale(r_speed);
                     trk.clips[idx + 1].duration -= self.delta;
+                    trk.clips[idx + 1].keyframes.shift_on_left_trim(self.delta);
                 }
             }
             prune_invalid_transitions_on_track(trk, &project.media);

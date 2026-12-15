@@ -12,9 +12,11 @@ struct LayerParams {
     format_kind: u32, // 0 = Yuv420p, 1 = Nv12, 2 = Rgba8
     color_space: u32, // 0 = Bt601, 1 = Bt709
     color_range: u32, // 0 = Limited, 1 = Full
-    _pad0: u32,
-    _pad1: u32,
-    _pad2: u32,
+    vignette: f32,
+    temperature: f32,
+    tint: f32,
+    chroma_key_rgb_sim: vec4<f32>,   // .xyz = key RGB, .w = similarity
+    chroma_key_smooth_en: vec4<f32>, // .x = smoothness, .y = enabled (0/1), .zw = 0
 }
 
 @group(0) @binding(0) var<uniform> params: LayerParams;
@@ -95,6 +97,12 @@ fn srgb_to_linear_ch(c: f32) -> f32 {
     return pow((x + 0.055) / 1.055, 2.4);
 }
 
+fn rgb_to_cbcr(c: vec3<f32>) -> vec2<f32> {
+    let cb = -0.1146 * c.r - 0.3854 * c.g + 0.5000 * c.b;
+    let cr =  0.5000 * c.r - 0.4542 * c.g - 0.0458 * c.b;
+    return vec2<f32>(cb, cr);
+}
+
 fn sample_gamma_rgba(uv: vec2<f32>) -> vec4<f32> {
     if params.format_kind == 2u {
         return textureSample(tex_p0, samp, uv);
@@ -156,18 +164,66 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let gamma_rgba = sample_gamma_rgba(in.uv);
     var g = gamma_rgba.rgb;
 
-    if params.brightness != 0.0 || params.contrast != 1.0 || params.saturation != 1.0 {
+    if abs(params.brightness) > 0.0001 || abs(params.contrast - 1.0) > 0.0001 || abs(params.saturation - 1.0) > 0.0001 {
         g = clamp(g + vec3<f32>(params.brightness), vec3<f32>(0.0), vec3<f32>(1.0));
         g = clamp((g - vec3<f32>(0.5)) * params.contrast + vec3<f32>(0.5), vec3<f32>(0.0), vec3<f32>(1.0));
         let lum = dot(g, vec3<f32>(0.2126, 0.7152, 0.0722));
         g = clamp(mix(vec3<f32>(lum), g, params.saturation), vec3<f32>(0.0), vec3<f32>(1.0));
     }
 
-    let rgb = vec3<f32>(
+    // White balance (temperature & tint)
+    if abs(params.temperature) > 0.0001 || abs(params.tint) > 0.0001 {
+        g = clamp(
+            vec3<f32>(
+                g.r + params.temperature * 0.15,
+                g.g + params.tint * 0.12,
+                g.b - params.temperature * 0.15,
+            ),
+            vec3<f32>(0.0),
+            vec3<f32>(1.0),
+        );
+    }
+
+    var alpha = clamp(gamma_rgba.a * params.opacity, 0.0, 1.0);
+
+    // Chroma key in CbCr space with soft despill
+    if params.chroma_key_smooth_en.y > 0.5 {
+        let key_rgb = clamp(params.chroma_key_rgb_sim.xyz, vec3<f32>(0.0), vec3<f32>(1.0));
+        let sim = clamp(params.chroma_key_rgb_sim.w, 0.0, 1.0);
+        let smooth_w = max(params.chroma_key_smooth_en.x, 0.001);
+        let dist = distance(rgb_to_cbcr(g), rgb_to_cbcr(key_rgb));
+        let mask = smoothstep(sim, sim + smooth_w, dist);
+        alpha = alpha * mask;
+
+        let spill_weight = 1.0 - smoothstep(sim, sim + smooth_w * 2.0, dist);
+        let key_chroma = max(key_rgb.r, max(key_rgb.g, key_rgb.b)) - min(key_rgb.r, min(key_rgb.g, key_rgb.b));
+        if spill_weight > 0.0001 && key_chroma > 0.05 {
+            if key_rgb.g >= key_rgb.r && key_rgb.g >= key_rgb.b {
+                let limit = max(g.r, g.b);
+                g.g = mix(g.g, min(g.g, limit), spill_weight * 0.8);
+            } else if key_rgb.b >= key_rgb.r && key_rgb.b >= key_rgb.g {
+                let limit = max(g.r, g.g);
+                g.b = mix(g.b, min(g.b, limit), spill_weight * 0.8);
+            } else {
+                let limit = max(g.g, g.b);
+                g.r = mix(g.r, min(g.r, limit), spill_weight * 0.8);
+            }
+            g = clamp(g, vec3<f32>(0.0), vec3<f32>(1.0));
+        }
+    }
+
+    var rgb = vec3<f32>(
         srgb_to_linear_ch(g.r),
         srgb_to_linear_ch(g.g),
         srgb_to_linear_ch(g.b),
     );
-    let alpha = clamp(gamma_rgba.a * params.opacity, 0.0, 1.0);
+
+    // Vignette in linear light
+    if params.vignette > 0.0001 {
+        let d = length((in.uv - vec2<f32>(0.5, 0.5)) * vec2<f32>(1.41421356, 1.41421356));
+        let vig = 1.0 - clamp(params.vignette, 0.0, 1.0) * smoothstep(0.35, 1.05, d);
+        rgb = rgb * clamp(vig, 0.0, 1.0);
+    }
+
     return vec4<f32>(rgb * alpha, alpha);
 }

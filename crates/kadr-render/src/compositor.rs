@@ -3,7 +3,9 @@ use crate::effects::LayerUniform;
 use crate::readback::YuvReadback;
 use crate::upload::{FrameUploader, UploadedFrame};
 use crate::wgpu;
-use kadr_core::{ColorRange, ColorSpace, PixelFormat, Transform, TransitionKind, VideoFrame};
+use kadr_core::{
+    ClipEffectsParams, ColorRange, ColorSpace, PixelFormat, Transform, TransitionKind, VideoFrame,
+};
 use std::collections::HashMap;
 
 const TRANSITION_IDLE_FRAMES_RELEASE: u32 = 120;
@@ -28,6 +30,7 @@ pub struct LayerClipInput<'a> {
     pub base_rotation_deg: i32,
     pub opacity: f32,
     pub color_adjust: (f32, f32, f32),
+    pub effects: ClipEffectsParams,
 }
 
 #[derive(Clone, Debug)]
@@ -882,10 +885,12 @@ impl Compositor {
             offset: [clip.transform.x, clip.transform.y],
             scale: [clip.transform.scale_x, clip.transform.scale_y],
             rotation_rad: clip.transform.rotation_deg.to_radians(),
-            opacity: (clip.opacity.clamp(0.0, 1.0) * opacity_mul).clamp(0.0, 1.0),
-            brightness,
-            contrast,
-            saturation,
+            opacity: (finite_clamp(clip.opacity, 0.0, 1.0, 1.0)
+                * finite_clamp(opacity_mul, 0.0, 1.0, 1.0))
+            .clamp(0.0, 1.0),
+            brightness: finite_clamp(brightness, -1.0, 1.0, 0.0),
+            contrast: finite_clamp(contrast, 0.0, 3.0, 1.0),
+            saturation: finite_clamp(saturation, 0.0, 3.0, 1.0),
             base_rotation_rad: (clip.base_rotation_deg as f32).to_radians(),
             format_kind: match uploaded.format {
                 PixelFormat::Yuv420p => 0,
@@ -900,9 +905,25 @@ impl Compositor {
                 ColorRange::Limited => 0,
                 ColorRange::Full => 1,
             },
-            _pad0: 0,
-            _pad1: 0,
-            _pad2: 0,
+            vignette: finite_clamp(clip.effects.vignette, 0.0, 1.0, 0.0),
+            temperature: finite_clamp(clip.effects.temperature, -1.0, 1.0, 0.0),
+            tint: finite_clamp(clip.effects.tint, -1.0, 1.0, 0.0),
+            chroma_key_rgb_sim: [
+                finite_clamp(clip.effects.chroma_key_rgb[0], 0.0, 1.0, 0.0),
+                finite_clamp(clip.effects.chroma_key_rgb[1], 0.0, 1.0, 1.0),
+                finite_clamp(clip.effects.chroma_key_rgb[2], 0.0, 1.0, 0.0),
+                finite_clamp(clip.effects.chroma_key_similarity, 0.0, 1.0, 0.25),
+            ],
+            chroma_key_smooth_en: [
+                finite_clamp(clip.effects.chroma_key_smoothness, 0.0, 1.0, 0.10),
+                if clip.effects.chroma_key_enabled {
+                    1.0
+                } else {
+                    0.0
+                },
+                0.0,
+                0.0,
+            ],
         };
         let ubuf_slot = self.comp_u_cursor;
         let ubuf = acquire_uniform_buf(
@@ -962,6 +983,15 @@ impl Compositor {
             self.comp_bg_cache.insert((fid, ubuf_slot), bg.clone());
         }
         bg
+    }
+}
+
+#[inline]
+fn finite_clamp(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(lo, hi)
+    } else {
+        fallback
     }
 }
 

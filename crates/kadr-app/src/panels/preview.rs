@@ -230,6 +230,7 @@ pub fn show(
     show_gizmos: &mut bool,
     show_safe_margins: &mut bool,
     gizmo_state: &mut PreviewGizmoState,
+    active_caption: Option<&str>,
     lang: Language,
     actions: &mut Vec<AppAction>,
 ) -> (u32, u32) {
@@ -276,6 +277,10 @@ pub fn show(
 
     if video_rect.is_positive() {
         let overlay_painter = ui.painter().with_clip_rect(video_rect.expand(36.0));
+        if let Some(caption_text) = active_caption {
+            let caption_painter = ui.painter().with_clip_rect(video_rect);
+            draw_caption_overlay(&caption_painter, video_rect, caption_text);
+        }
         if *show_safe_margins {
             draw_safe_margins(&overlay_painter, video_rect);
         }
@@ -397,6 +402,40 @@ pub fn show(
     });
 
     target_dims
+}
+
+fn draw_caption_overlay(painter: &egui::Painter, video_rect: Rect, text: &str) {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || !video_rect.is_positive() {
+        return;
+    }
+    let pad = Vec2::new(12.0, 6.0);
+    let font_size = (video_rect.height() * 0.048).clamp(13.0, 26.0);
+    let max_inner_w = (video_rect.width() - pad.x * 2.0).max(1.0);
+    let wrap_width = (video_rect.width() * 0.85).clamp(1.0, max_inner_w);
+    let galley = painter.layout(
+        trimmed.to_string(),
+        FontId::proportional(font_size),
+        Color32::WHITE,
+        wrap_width,
+    );
+    let box_size = galley.size() + pad * 2.0;
+    let bottom_margin = (video_rect.height() * 0.06).clamp(10.0, 32.0);
+    let center_x = video_rect.center().x;
+    let box_bottom = (video_rect.bottom() - bottom_margin).min(video_rect.bottom());
+    let half_w = (box_size.x * 0.5).min(video_rect.width() * 0.5);
+    let bg_top = (box_bottom - box_size.y).max(video_rect.top() + 4.0);
+    let bg_bottom = box_bottom.max(bg_top);
+    let bg_rect = Rect::from_min_max(
+        Pos2::new(center_x - half_w, bg_top),
+        Pos2::new(center_x + half_w, bg_bottom),
+    );
+    painter.rect_filled(
+        bg_rect,
+        CornerRadius::same(6),
+        Color32::from_rgba_unmultiplied(10, 12, 16, 195),
+    );
+    painter.galley(bg_rect.min + pad, galley, Color32::WHITE);
 }
 
 fn draw_safe_margins(painter: &egui::Painter, rect: Rect) {

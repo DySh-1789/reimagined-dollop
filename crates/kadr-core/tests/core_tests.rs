@@ -1408,3 +1408,520 @@ fn v023_ripple_trim_link_propagation_remove_track_markers_and_clip_props_flag() 
     assert!(props_cmd.is_clip_props_only());
     assert!(!RemoveTrack::new(v2).is_clip_props_only());
 }
+
+#[test]
+fn v033_keyframe_interpolation_easing_and_split() {
+    let mut track = KeyframeTrack::default();
+    assert!(track.is_empty());
+    assert!((track.sample(Time::ZERO, 42.0) - 42.0).abs() < 1e-6);
+
+    let t0 = Time::from_secs_f64(0.0);
+    let t1 = Time::from_secs_f64(1.0);
+    let t2 = Time::from_secs_f64(2.0);
+    let t3 = Time::from_secs_f64(3.0);
+    let t4 = Time::from_secs_f64(4.0);
+    let t5 = Time::from_secs_f64(5.0);
+
+    // Insert out of order to verify sorted storage and <= 1 tick replacement.
+    track.set(t2, 20.0, Easing::EaseOut);
+    track.set(t0, 0.0, Easing::Linear);
+    track.set(t1, 10.0, Easing::EaseIn);
+    track.set(t1 + Time::from_ticks(1), 10.0, Easing::EaseIn);
+    assert_eq!(track.keys.len(), 3);
+    track.set(t3, 30.0, Easing::EaseInOut);
+    track.set(t4, 40.0, Easing::Hold);
+    track.set(t5, 50.0, Easing::Linear);
+
+    // Clamping outside keyframe bounds
+    assert!((track.sample(Time::from_secs_f64(-1.0), 99.0) - 0.0).abs() < 1e-6);
+    assert!((track.sample(Time::from_secs_f64(10.0), 99.0) - 50.0).abs() < 1e-6);
+
+    // Linear: midpoint between 0 and 10 = 5.0
+    assert!((track.sample(Time::from_secs_f64(0.5), 0.0) - 5.0).abs() < 1e-5);
+    // EaseIn (t^2): at t=0.5 -> u=0.25 -> 10 + 10*0.25 = 12.5
+    assert!((track.sample(Time::from_secs_f64(1.5), 0.0) - 12.5).abs() < 1e-5);
+    // EaseOut (1-(1-t)^2): at t=0.5 -> u=0.75 -> 20 + 10*0.75 = 27.5
+    assert!((track.sample(Time::from_secs_f64(2.5), 0.0) - 27.5).abs() < 1e-5);
+    // EaseInOut (t^2*(3-2t)): at t=0.25 -> u=0.15625 -> 30 + 10*0.15625 = 31.5625
+    assert!((track.sample(Time::from_secs_f64(3.25), 0.0) - 31.5625).abs() < 1e-5);
+    // Hold: stays at 40.0 until t5
+    assert!((track.sample(Time::from_secs_f64(4.9), 0.0) - 40.0).abs() < 1e-5);
+
+    // Navigation helpers
+    assert_eq!(track.nearest_prev(t0), None);
+    assert_eq!(track.nearest_prev(t2), Some(t1 + Time::from_ticks(1)));
+    assert_eq!(track.nearest_next(t2), Some(t3));
+    assert_eq!(track.nearest_next(t5), None);
+
+    // ClipKeyframes all_times and split_at
+    let mut kf = ClipKeyframes::default();
+    kf.track_mut(KeyframeParam::PosX)
+        .set(t1, 0.2, Easing::Linear);
+    kf.track_mut(KeyframeParam::Opacity)
+        .set(t1, 0.5, Easing::Linear);
+    kf.track_mut(KeyframeParam::Opacity)
+        .set(t3, 1.0, Easing::Linear);
+    assert_eq!(kf.all_times(), vec![t1, t3]);
+
+    let (left, right) = kf.split_at(t2);
+    assert_eq!(left.pos_x.keys.len(), 1);
+    assert_eq!(left.opacity.keys.len(), 1);
+    assert!(right.pos_x.is_empty());
+    assert_eq!(right.opacity.keys.len(), 1);
+    assert_eq!(right.opacity.keys[0].time, t3 - t2);
+}
+
+#[test]
+fn v033_keyframe_commands_and_split_at_undo_redo() {
+    let mut proj = Project::new("kf_cmd");
+    let mut hist = History::new();
+    let asset = sample_video_audio_asset("kf", 10.0);
+    hist.execute(&mut proj, Box::new(ImportMedia::new(asset.clone())))
+        .unwrap();
+    let (vid, _, _) = setup_linked_pair(&mut proj, &mut hist, &asset, 0.0, 0.0, 4.0);
+
+    let t0 = Time::from_secs_f64(0.0);
+    let t1 = Time::from_secs_f64(1.0);
+    let t3 = Time::from_secs_f64(3.0);
+
+    // SetKeyframe undo/redo
+    let before = proj.clone();
+    hist.execute(
+        &mut proj,
+        Box::new(SetKeyframe::new(
+            vid,
+            KeyframeParam::Opacity,
+            t0,
+            0.0,
+            Easing::Linear,
+        )),
+    )
+    .unwrap();
+    hist.execute(
+        &mut proj,
+        Box::new(SetKeyframe::new(
+            vid,
+            KeyframeParam::Opacity,
+            t1,
+            1.0,
+            Easing::Linear,
+        )),
+    )
+    .unwrap();
+    hist.execute(
+        &mut proj,
+        Box::new(SetKeyframe::new(
+            vid,
+            KeyframeParam::VolumeDb,
+            t3,
+            -6.0,
+            Easing::Hold,
+        )),
+    )
+    .unwrap();
+
+    let clip = proj.timeline.find_clip(vid).unwrap().1;
+    assert!((clip.eval_opacity(Time::from_secs_f64(0.5)) - 0.5).abs() < 1e-5);
+    assert!((clip.eval_gain_db(t3) - (-6.0)).abs() < 1e-5);
+
+    // RemoveKeyframe undo/redo
+    let before_rm = proj.clone();
+    hist.execute(
+        &mut proj,
+        Box::new(RemoveKeyframe::new(vid, KeyframeParam::Opacity, t0)),
+    )
+    .unwrap();
+    assert_eq!(
+        proj.timeline
+            .find_clip(vid)
+            .unwrap()
+            .1
+            .keyframes
+            .opacity
+            .keys
+            .len(),
+        1
+    );
+    assert!(hist.undo(&mut proj));
+    assert_eq!(proj, before_rm);
+    assert!(hist.redo(&mut proj).unwrap());
+    assert!(hist.undo(&mut proj));
+
+    // ClearKeyframes undo/redo
+    let before_clear = proj.clone();
+    hist.execute(
+        &mut proj,
+        Box::new(ClearKeyframes::new(vid, KeyframeParam::Opacity)),
+    )
+    .unwrap();
+    assert!(
+        proj.timeline
+            .find_clip(vid)
+            .unwrap()
+            .1
+            .keyframes
+            .opacity
+            .is_empty()
+    );
+    assert!(hist.undo(&mut proj));
+    assert_eq!(proj, before_clear);
+
+    // SplitAt distributes keyframes across left and right halves
+    hist.execute(
+        &mut proj,
+        Box::new(SplitAt::new(vid, Time::from_secs_f64(2.0), true)),
+    )
+    .unwrap();
+    let v1_clips = &proj.timeline.video_tracks[0].clips;
+    assert_eq!(v1_clips.len(), 2);
+    assert_eq!(v1_clips[0].keyframes.opacity.keys.len(), 2);
+    assert!(v1_clips[0].keyframes.volume_db.is_empty());
+    assert!(v1_clips[1].keyframes.opacity.is_empty());
+    assert_eq!(v1_clips[1].keyframes.volume_db.keys.len(), 1);
+    assert_eq!(
+        v1_clips[1].keyframes.volume_db.keys[0].time,
+        Time::from_secs_f64(1.0)
+    );
+    assert!(hist.undo(&mut proj));
+    assert!(hist.undo(&mut proj));
+    assert!(hist.undo(&mut proj));
+    assert!(hist.undo(&mut proj));
+    assert_eq!(proj, before);
+}
+
+#[test]
+fn v033_clip_effects_params_and_command_undo_redo() {
+    let mut proj = Project::new("effects");
+    let mut hist = History::new();
+    let asset = sample_video_audio_asset("fx", 5.0);
+    hist.execute(&mut proj, Box::new(ImportMedia::new(asset.clone())))
+        .unwrap();
+    let (vid, _, _) = setup_linked_pair(&mut proj, &mut hist, &asset, 0.0, 0.0, 3.0);
+
+    // Set ColorAdjust first to ensure SetClipEffects preserves it
+    hist.execute(
+        &mut proj,
+        Box::new(SetClipProps::new(
+            vid,
+            ClipPropsSnapshot {
+                transform: Transform::default(),
+                opacity: 1.0,
+                audio: ClipAudio::default(),
+                color_adjust: (0.15, 1.2, 0.9),
+            },
+            None,
+        )),
+    )
+    .unwrap();
+
+    assert!(
+        proj.timeline
+            .find_clip(vid)
+            .unwrap()
+            .1
+            .effects_params()
+            .is_default()
+    );
+
+    let custom = ClipEffectsParams {
+        vignette: 0.45,
+        temperature: -0.2,
+        tint: 0.1,
+        chroma_key_enabled: true,
+        chroma_key_rgb: [0.0, 0.9, 0.1],
+        chroma_key_similarity: 0.3,
+        chroma_key_smoothness: 0.12,
+    };
+    assert!(!custom.is_default());
+
+    let before = proj.clone();
+    hist.execute(&mut proj, Box::new(SetClipEffects::new(vid, custom)))
+        .unwrap();
+    let after = proj.clone();
+
+    let clip = proj.timeline.find_clip(vid).unwrap().1;
+    assert_eq!(clip.effects_params(), custom);
+    assert_eq!(clip.color_adjust(), (0.15, 1.2, 0.9));
+    assert!(proj.validate().is_ok());
+
+    assert!(hist.undo(&mut proj));
+    assert_eq!(proj, before);
+    assert!(hist.redo(&mut proj).unwrap());
+    assert_eq!(proj, after);
+}
+
+#[test]
+fn v033_captions_srt_vtt_and_commands_undo_redo() {
+    let srt_src = "\u{feff}1\r\n00:00:01,250 --> 00:00:03,500\r\nHello world\r\nSecond line\r\n\r\n2\r\n00:00:04,000 --> 00:00:06,750\r\nCaption two\r\n";
+    let parsed_srt = parse_srt(srt_src);
+    assert_eq!(parsed_srt.len(), 2);
+    assert_eq!(parsed_srt[0].start, Time::from_millis(1_250));
+    assert_eq!(parsed_srt[0].end, Time::from_millis(3_500));
+    assert_eq!(parsed_srt[0].text, "Hello world\nSecond line");
+    assert_eq!(parsed_srt[1].start, Time::from_millis(4_000));
+    assert_eq!(parsed_srt[1].end, Time::from_millis(6_750));
+    assert_eq!(parsed_srt[1].text, "Caption two");
+
+    let srt_out = format_srt(&parsed_srt);
+    let reparsed_srt = parse_srt(&srt_out);
+    assert_eq!(reparsed_srt.len(), 2);
+    assert_eq!(reparsed_srt[0].start, parsed_srt[0].start);
+    assert_eq!(reparsed_srt[0].end, parsed_srt[0].end);
+    assert_eq!(reparsed_srt[0].text, parsed_srt[0].text);
+
+    let vtt_out = format_vtt(&parsed_srt);
+    assert!(vtt_out.starts_with("WEBVTT\n"));
+    let parsed_vtt = parse_vtt(&vtt_out);
+    assert_eq!(parsed_vtt.len(), 2);
+    assert_eq!(parsed_vtt[1].start, Time::from_millis(4_000));
+    assert_eq!(parsed_vtt[1].end, Time::from_millis(6_750));
+    assert_eq!(parsed_vtt[1].text, "Caption two");
+
+    // WebVTT with MM:SS.mmm and cue settings
+    let vtt_short = "WEBVTT\n\nNOTE comment\n\n00:01.500 --> 00:02.750 align:start\nShort cue\n";
+    let parsed_short = parse_vtt(vtt_short);
+    assert_eq!(parsed_short.len(), 1);
+    assert_eq!(parsed_short[0].start, Time::from_millis(1_500));
+    assert_eq!(parsed_short[0].end, Time::from_millis(2_750));
+    assert_eq!(parsed_short[0].text, "Short cue");
+
+    // ReplaceCaptions / AddCaption / UpdateCaption / RemoveCaption undo/redo
+    let mut proj = Project::new("caps");
+    let mut hist = History::new();
+    let before = proj.clone();
+    hist.execute(
+        &mut proj,
+        Box::new(ReplaceCaptions::new(parsed_srt.clone())),
+    )
+    .unwrap();
+    let after_replace = proj.clone();
+
+    assert_eq!(
+        proj.timeline
+            .caption_at(Time::from_millis(2_000))
+            .map(|c| c.text.as_str()),
+        Some("Hello world\nSecond line")
+    );
+    assert!(proj.timeline.caption_at(Time::from_millis(3_600)).is_none());
+
+    assert!(hist.undo(&mut proj));
+    assert_eq!(proj, before);
+    assert!(hist.redo(&mut proj).unwrap());
+    assert_eq!(proj, after_replace);
+
+    let extra = CaptionCue::new(Time::from_millis(7_000), Time::from_millis(8_500), "Extra");
+    let extra_id = extra.id;
+    hist.execute(&mut proj, Box::new(AddCaption::new(extra)))
+        .unwrap();
+    assert_eq!(proj.timeline.captions.len(), 3);
+
+    hist.execute(
+        &mut proj,
+        Box::new(UpdateCaption::new(
+            extra_id,
+            Time::from_millis(7_500),
+            Time::from_millis(9_000),
+            "Updated".into(),
+        )),
+    )
+    .unwrap();
+    assert_eq!(
+        proj.timeline
+            .caption_at(Time::from_millis(8_000))
+            .map(|c| c.text.as_str()),
+        Some("Updated")
+    );
+
+    hist.execute(&mut proj, Box::new(RemoveCaption::new(extra_id)))
+        .unwrap();
+    assert_eq!(proj.timeline.captions.len(), 2);
+    assert!(hist.undo(&mut proj));
+    assert_eq!(proj.timeline.captions.len(), 3);
+    assert!(hist.undo(&mut proj));
+    assert_eq!(
+        proj.timeline
+            .caption_at(Time::from_millis(7_200))
+            .map(|c| c.text.as_str()),
+        Some("Extra")
+    );
+    assert!(hist.undo(&mut proj));
+    assert_eq!(proj, after_replace);
+}
+
+#[test]
+fn v034_keyframe_edge_cases_left_trim_and_captions_binary_search() {
+    // 1. KeyframeTrack NaN/Inf protection, negative timestamp clamping, dt==0, Hold boundary
+    let mut trk = KeyframeTrack::default();
+    let t0 = Time::ZERO;
+    let t1 = Time::from_secs_f64(1.0);
+    let t2 = Time::from_secs_f64(2.0);
+    let t3 = Time::from_secs_f64(3.0);
+
+    // Non-finite values are ignored
+    trk.set(t1, f32::NAN, Easing::Linear);
+    trk.set(t1, f32::INFINITY, Easing::Linear);
+    trk.set(t1, f32::NEG_INFINITY, Easing::Linear);
+    assert!(trk.is_empty());
+    assert_eq!(trk.sample(t0, f32::NAN), 0.0);
+
+    // Negative timestamp clamps to Time::ZERO
+    trk.set(Time::from_secs_f64(-2.0), 10.0, Easing::Hold);
+    assert_eq!(trk.keys.len(), 1);
+    assert_eq!(trk.keys[0].time, Time::ZERO);
+    assert_eq!(trk.nearest_prev(Time::from_secs_f64(-1.0)), None);
+
+    // Hold exact boundary at k2.time (both with and without a 3rd key)
+    trk.set(t2, 20.0, Easing::Hold);
+    trk.set(t3, 30.0, Easing::Linear);
+    assert!((trk.sample(Time::from_secs_f64(1.999), 0.0) - 10.0).abs() < 1e-6);
+    assert!((trk.sample(t2, 0.0) - 20.0).abs() < 1e-6);
+    assert!((trk.sample(Time::from_secs_f64(2.5), 0.0) - 20.0).abs() < 1e-6);
+    assert!((trk.sample(t3, 0.0) - 30.0).abs() < 1e-6);
+
+    // Zero interval dt == 0 between deserialized duplicate timestamps produces no NaN
+    let dup_trk = KeyframeTrack {
+        keys: vec![
+            Keyframe {
+                time: t1,
+                value: 5.0,
+                easing: Easing::Linear,
+            },
+            Keyframe {
+                time: t1,
+                value: 15.0,
+                easing: Easing::Linear,
+            },
+        ],
+    };
+    let s = dup_trk.sample(t1, 0.0);
+    assert!(s.is_finite());
+    assert!((s - 15.0).abs() < 1e-6);
+
+    // split_at with negative time clamps to Time::ZERO
+    let (l_neg, r_neg) = trk.split_at(Time::from_secs_f64(-1.0));
+    assert!(l_neg.is_empty());
+    assert_eq!(r_neg.keys, trk.keys);
+
+    // remove with negative time clamps to Time::ZERO and removes key at Time::ZERO
+    assert!(trk.remove(Time::from_secs_f64(-5.0)));
+    assert_eq!(trk.keys.len(), 2);
+
+    // 2. TrimClip(Left) and RippleTrim(Left) shift keyframes without negative timestamps + exact undo/redo
+    let mut proj = Project::new("v034_trim_kf");
+    let mut hist = History::new();
+    let asset = sample_video_audio_asset("kf_trim", 10.0);
+    hist.execute(&mut proj, Box::new(ImportMedia::new(asset.clone())))
+        .unwrap();
+    let (vid, _, _) = setup_linked_pair(&mut proj, &mut hist, &asset, 0.0, 2.0, 4.0);
+
+    hist.execute(
+        &mut proj,
+        Box::new(SetKeyframe::new(
+            vid,
+            KeyframeParam::Opacity,
+            t0,
+            0.0,
+            Easing::Linear,
+        )),
+    )
+    .unwrap();
+    hist.execute(
+        &mut proj,
+        Box::new(SetKeyframe::new(
+            vid,
+            KeyframeParam::Opacity,
+            t2,
+            1.0,
+            Easing::Linear,
+        )),
+    )
+    .unwrap();
+
+    // Inward TrimClip(Left, +1.0s): boundary at 0s becomes 0.5, key at 2s shifts to 1s
+    let before_trim = proj.clone();
+    hist.execute(
+        &mut proj,
+        Box::new(TrimClip::new(vid, TrimEdge::Left, t1, false)),
+    )
+    .unwrap();
+    let after_trim = proj.clone();
+    {
+        let clip = proj.timeline.find_clip(vid).unwrap().1;
+        assert!(
+            clip.keyframes
+                .opacity
+                .keys
+                .iter()
+                .all(|k| k.time >= Time::ZERO)
+        );
+        assert!((clip.eval_opacity(Time::ZERO) - 0.5).abs() < 1e-5);
+        assert!((clip.eval_opacity(t1) - 1.0).abs() < 1e-5);
+    }
+    assert!(proj.validate().is_ok());
+    assert!(hist.undo(&mut proj));
+    assert_eq!(proj, before_trim);
+    assert!(hist.redo(&mut proj).unwrap());
+    assert_eq!(proj, after_trim);
+
+    // Outward RippleTrim(Left, -0.5s): keyframes shift forward by +0.5s
+    let before_ripple = proj.clone();
+    hist.execute(
+        &mut proj,
+        Box::new(RippleTrim::new(
+            vid,
+            TrimEdge::Left,
+            Time::from_secs_f64(-0.5),
+            false,
+        )),
+    )
+    .unwrap();
+    let after_ripple = proj.clone();
+    {
+        let clip = proj.timeline.find_clip(vid).unwrap().1;
+        assert_eq!(
+            clip.keyframes.opacity.keys[0].time,
+            Time::from_secs_f64(0.5)
+        );
+        assert_eq!(
+            clip.keyframes.opacity.keys[1].time,
+            Time::from_secs_f64(1.5)
+        );
+    }
+    assert!(proj.validate().is_ok());
+    assert!(hist.undo(&mut proj));
+    assert_eq!(proj, before_ripple);
+    assert!(hist.redo(&mut proj).unwrap());
+    assert_eq!(proj, after_ripple);
+
+    // 3. WebVTT NOTE block containing `-->`, bad cues `start >= end`, unsorted order
+    let tricky_vtt = "\u{feff}WEBVTT\r\n\r\nNOTE\r\n00:00.000 --> 00:05.000\r\nCommented out cue\r\n\r\nSTYLE\r\n::cue { color: white; }\r\n\r\n00:04.000 --> 00:06.000\r\nSecond\r\n\r\n00:03.000 --> 00:03.000\r\nZero length\r\n\r\n00:05.000 --> 00:02.000\r\nReversed\r\n\r\n00:01.000 --> 00:05.000\r\nFirst long\r\n\r\n00:02.000 --> 00:03.000\r\nOverlap short\r\n";
+    let cues = parse_vtt(tricky_vtt);
+    assert_eq!(cues.len(), 3);
+    assert_eq!(cues[0].text, "First long");
+    assert_eq!(cues[1].text, "Overlap short");
+    assert_eq!(cues[2].text, "Second");
+
+    // 4. Timeline::caption_at O(log N) lookup including overlapping cues and boundaries
+    hist.execute(&mut proj, Box::new(ReplaceCaptions::new(cues)))
+        .unwrap();
+    assert!(proj.timeline.caption_at(Time::from_millis(999)).is_none());
+    assert_eq!(
+        proj.timeline
+            .caption_at(Time::from_millis(1_000))
+            .map(|c| c.text.as_str()),
+        Some("First long")
+    );
+    assert_eq!(
+        proj.timeline
+            .caption_at(Time::from_millis(3_500))
+            .map(|c| c.text.as_str()),
+        Some("First long")
+    );
+    assert_eq!(
+        proj.timeline
+            .caption_at(Time::from_millis(4_500))
+            .map(|c| c.text.as_str()),
+        Some("Second")
+    );
+    assert!(proj.timeline.caption_at(Time::from_millis(6_000)).is_none());
+}

@@ -312,9 +312,34 @@ pub struct Timeline {
     /// Timeline and clip markers (`M` shortcut). Defaults to empty for v0.1.x project compatibility.
     #[serde(default)]
     pub markers: Vec<crate::marker::Marker>,
+    /// Subtitles / AI-generated captions. Defaults to empty for backward compatibility.
+    #[serde(default)]
+    pub captions: Vec<crate::captions::CaptionCue>,
 }
 
 impl Timeline {
+    /// Returns the caption cue active at timeline timestamp `t` (`start <= t < end`) in `O(log N)`
+    /// time using binary search over captions sorted by `start`, with bounded overlap fallback.
+    #[inline]
+    pub fn caption_at(&self, t: Time) -> Option<&crate::captions::CaptionCue> {
+        if self.captions.is_empty() {
+            return None;
+        }
+        let pos = self.captions.partition_point(|c| c.start <= t);
+        if pos == 0 {
+            return None;
+        }
+        let last = &self.captions[pos - 1];
+        if t >= last.start && t < last.end {
+            return Some(last);
+        }
+        let start_idx = pos.saturating_sub(33);
+        self.captions[start_idx..pos - 1]
+            .iter()
+            .rev()
+            .find(|c| t >= c.start && t < c.end)
+    }
+
     pub fn find_marker(&self, id: crate::marker::MarkerId) -> Option<&crate::marker::Marker> {
         self.markers.iter().find(|m| m.id == id)
     }

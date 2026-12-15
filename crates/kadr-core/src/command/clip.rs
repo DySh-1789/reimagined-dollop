@@ -414,6 +414,7 @@ impl Command for TrimClip {
                             c.timeline_start += self.delta;
                             c.source_in += self.delta.scale(c.speed);
                             c.duration -= self.delta;
+                            c.keyframes.shift_on_left_trim(self.delta);
                         }
                         TrimEdge::Right => {
                             c.duration += self.delta;
@@ -527,9 +528,11 @@ impl Command for SplitAt {
                     let left_dur = self.at - clip.timeline_start;
                     let right_dur = clip.timeline_end() - self.at;
                     let right_source_in = clip.timeline_to_source(self.at);
+                    let (left_kf, right_kf) = clip.keyframes.split_at(left_dur);
 
                     let mut left = clip.clone();
                     left.duration = left_dur;
+                    left.keyframes = left_kf;
                     if multi_split {
                         left.link = left_link;
                     }
@@ -539,6 +542,7 @@ impl Command for SplitAt {
                     right.timeline_start = self.at;
                     right.source_in = right_source_in;
                     right.duration = right_dur;
+                    right.keyframes = right_kf;
                     right.link = if multi_split { right_link } else { None };
 
                     let right_id = right.id;

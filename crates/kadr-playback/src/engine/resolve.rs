@@ -1,8 +1,9 @@
 use super::caches::{AudioChunkReq, ImageLoadReq};
 use super::{
     AUDIO_CHUNK_SECS, PlaybackEngine, PlaybackState, ResolvedClip, ResolvedFrameSet, ResolvedLayer,
+    f32_canonical_bits, hash_clip_visuals,
 };
-use kadr_core::{ActiveVideoSource, MediaId, Project, Time, is_opaque_fullscreen_geometry};
+use kadr_core::{ActiveVideoSource, EffectKind, MediaId, Project, Time, Transform};
 use kadr_media::VideoDecoderWorker;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -24,6 +25,7 @@ impl PlaybackEngine {
         clip: &kadr_core::Clip,
         asset: &kadr_core::MediaAsset,
         settings: &kadr_core::SequenceSettings,
+        timeline_t: Time,
     ) -> bool {
         // Offline / missing media on an upper track cannot occlude lower tracks unless a ready
         // local proxy is active. Be conservative about pre-decode occlusion when a proxy is active
@@ -31,8 +33,34 @@ impl PlaybackEngine {
         if self.use_proxies && self.proxy_paths.contains_key(&asset.id) {
             return false;
         }
-        !self.missing_media.contains(&asset.id)
-            && is_opaque_fullscreen_geometry(clip, asset, settings)
+        if self.missing_media.contains(&asset.id) || asset.is_image {
+            return false;
+        }
+        let Some(v) = &asset.video else {
+            return false;
+        };
+        let local_t = timeline_t - clip.timeline_start;
+        let opacity = clip.eval_opacity(local_t);
+        if !opacity.is_finite() || opacity < 1.0 - 1e-4 {
+            return false;
+        }
+        let chroma_key_enabled = clip
+            .effects
+            .iter()
+            .any(|e| e.enabled && matches!(e.kind, EffectKind::ChromaKey { .. }));
+        if chroma_key_enabled {
+            return false;
+        }
+        let transform = clip.eval_transform(local_t);
+        is_opaque_fullscreen_rect(
+            transform,
+            opacity,
+            false,
+            v.width,
+            v.height,
+            v.rotation_deg,
+            settings,
+        )
     }
 
     pub(super) fn retire_worker(&mut self, id: MediaId, worker: VideoDecoderWorker) {
@@ -168,7 +196,12 @@ impl PlaybackEngine {
                     ActiveVideoSource::Single { clip, .. } => {
                         set.insert(clip.source);
                         if let Some(asset) = proj.media.get(clip.source)
-                            && self.is_opaque_fullscreen_clip(clip, asset, &proj.settings)
+                            && self.is_opaque_fullscreen_clip(
+                                clip,
+                                asset,
+                                &proj.settings,
+                                self.playhead,
+                            )
                         {
                             break;
                         }
@@ -379,7 +412,7 @@ impl PlaybackEngine {
                         .or_default()
                         .push(source_time);
                     if let Some(asset) = proj.media.get(clip.source)
-                        && self.is_opaque_fullscreen_clip(clip, asset, &proj.settings)
+                        && self.is_opaque_fullscreen_clip(clip, asset, &proj.settings, t)
                     {
                         break;
                     }
@@ -425,7 +458,12 @@ impl PlaybackEngine {
                                 .or_default()
                                 .push(source_time);
                             if let Some(asset) = proj.media.get(clip.source)
-                                && self.is_opaque_fullscreen_clip(clip, asset, &proj.settings)
+                                && self.is_opaque_fullscreen_clip(
+                                    clip,
+                                    asset,
+                                    &proj.settings,
+                                    future_t,
+                                )
                             {
                                 break;
                             }
@@ -505,63 +543,91 @@ impl PlaybackEngine {
         let mut layers = Vec::new();
         let mut hash: u64 = (self.playhead.0 as u64) ^ self.project_gen.rotate_left(17);
 
-        let mut resolve_clip = |clip: &kadr_core::Clip, src_t: Time| -> Option<ResolvedClip> {
-            let asset = proj.media.get(clip.source)?;
-            let base_rot = asset.video.as_ref().map(|v| v.rotation_deg).unwrap_or(0);
-            let frame = if asset.is_image {
-                img_cache.get(&clip.source)?
-            } else {
-                let target_pts = self
-                    .workers
-                    .get(&clip.source)
-                    .and_then(|(w, _)| w.pts_index())
-                    .or_else(|| self.pts_indexes.get(&clip.source).cloned())
-                    .and_then(|idx| idx.frame_at(src_t).map(|e| e.pts))
-                    .unwrap_or(src_t);
-                fc.get_at(clip.source, target_pts)
-                    .or_else(|| fc.get_at(clip.source, src_t))?
+        let playhead = self.playhead;
+        type ResolvedLayerEntry = (ResolvedClip, bool, Option<(u32, u32, i32)>);
+        let mut resolve_clip =
+            |clip: &kadr_core::Clip, src_t: Time| -> Option<ResolvedLayerEntry> {
+                let asset = proj.media.get(clip.source)?;
+                let video_dims = asset
+                    .video
+                    .as_ref()
+                    .map(|v| (v.width, v.height, v.rotation_deg));
+                let base_rot = video_dims.map_or(0, |(_, _, rot)| rot);
+                let frame = if asset.is_image {
+                    img_cache.get(&clip.source)?
+                } else {
+                    let target_pts = self
+                        .workers
+                        .get(&clip.source)
+                        .and_then(|(w, _)| w.pts_index())
+                        .or_else(|| self.pts_indexes.get(&clip.source).cloned())
+                        .and_then(|idx| idx.frame_at(src_t).map(|e| e.pts))
+                        .unwrap_or(src_t);
+                    fc.get_at(clip.source, target_pts)
+                        .or_else(|| fc.get_at(clip.source, src_t))?
+                };
+                let local_t = playhead - clip.timeline_start;
+                Some((
+                    ResolvedClip {
+                        frame,
+                        transform: clip.eval_transform(local_t),
+                        base_rotation_deg: base_rot,
+                        opacity: clip.eval_opacity(local_t),
+                        color_adjust: clip.eval_color_adjust(local_t),
+                        effects: clip.effects_params(),
+                    },
+                    asset.is_image,
+                    video_dims,
+                ))
             };
-            Some(ResolvedClip {
-                frame,
-                transform: clip.transform,
-                base_rotation_deg: base_rot,
-                opacity: clip.opacity,
-                color_adjust: clip.color_adjust(),
-            })
-        };
 
         // Iterate top-to-bottom so an already-resolved opaque fullscreen clip culls all lower layers.
         for layer in proj
             .timeline
-            .active_video_layers_at(self.playhead)
+            .active_video_layers_at(playhead)
             .into_iter()
             .rev()
         {
             match layer.source {
                 ActiveVideoSource::Single { clip, source_time } => {
-                    if let Some(rc) = resolve_clip(clip, source_time) {
+                    if let Some((rc, is_image, video_dims)) = resolve_clip(clip, source_time) {
                         hash = hash.wrapping_mul(1315423911) ^ (rc.frame.pts.0 as u64);
                         hash = hash.rotate_left(7) ^ (Arc::as_ptr(&rc.frame) as usize as u64);
+                        hash = hash_clip_visuals(hash, &rc);
                         let frame_w = rc.frame.width;
                         let frame_h = rc.frame.height;
                         let frame_rot = rc.base_rotation_deg;
+                        let rc_transform = rc.transform;
+                        let rc_opacity = rc.opacity;
+                        let rc_chroma_key = rc.effects.chroma_key_enabled;
                         layers.push(ResolvedLayer::Single(rc));
-                        if let Some(asset) = proj.media.get(clip.source) {
-                            let occludes =
-                                if self.use_proxies && self.proxy_paths.contains_key(&asset.id) {
-                                    is_opaque_fullscreen_frame(
-                                        clip,
-                                        frame_w,
-                                        frame_h,
-                                        frame_rot,
-                                        &proj.settings,
-                                    )
-                                } else {
-                                    is_opaque_fullscreen_geometry(clip, asset, &proj.settings)
-                                };
-                            if occludes {
-                                break;
-                            }
+                        let occludes = if is_image {
+                            false
+                        } else if self.use_proxies && self.proxy_paths.contains_key(&clip.source) {
+                            is_opaque_fullscreen_rect(
+                                rc_transform,
+                                rc_opacity,
+                                rc_chroma_key,
+                                frame_w,
+                                frame_h,
+                                frame_rot,
+                                &proj.settings,
+                            )
+                        } else {
+                            video_dims.is_some_and(|(vw, vh, vrot)| {
+                                is_opaque_fullscreen_rect(
+                                    rc_transform,
+                                    rc_opacity,
+                                    rc_chroma_key,
+                                    vw,
+                                    vh,
+                                    vrot,
+                                    &proj.settings,
+                                )
+                            })
+                        };
+                        if occludes {
+                            break;
                         }
                     }
                 }
@@ -577,14 +643,16 @@ impl PlaybackEngine {
                         resolve_clip(left_clip, left_source_time),
                         resolve_clip(right_clip, right_source_time),
                     ) {
-                        (Some(l), Some(r)) => {
+                        (Some((l, _, _)), Some((r, _, _))) => {
                             hash = hash.wrapping_mul(1315423911)
                                 ^ (l.frame.pts.0 as u64)
                                 ^ (r.frame.pts.0 as u64).rotate_left(13)
-                                ^ (progress.to_bits() as u64);
+                                ^ f32_canonical_bits(progress);
                             hash = hash.rotate_left(7)
                                 ^ (Arc::as_ptr(&l.frame) as usize as u64)
                                 ^ (Arc::as_ptr(&r.frame) as usize as u64).rotate_left(3);
+                            hash = hash_clip_visuals(hash, &l);
+                            hash = hash_clip_visuals(hash, &r);
                             layers.push(ResolvedLayer::Transition {
                                 left: l,
                                 right: r,
@@ -592,16 +660,18 @@ impl PlaybackEngine {
                                 kind,
                             });
                         }
-                        (Some(l), None) => {
+                        (Some((l, _, _)), None) => {
                             hash =
                                 hash.wrapping_mul(1315423911) ^ (l.frame.pts.0 as u64) ^ 0x1111_u64;
                             hash = hash.rotate_left(7) ^ (Arc::as_ptr(&l.frame) as usize as u64);
+                            hash = hash_clip_visuals(hash, &l);
                             layers.push(ResolvedLayer::Single(l));
                         }
-                        (None, Some(r)) => {
+                        (None, Some((r, _, _))) => {
                             hash =
                                 hash.wrapping_mul(1315423911) ^ (r.frame.pts.0 as u64) ^ 0x2222_u64;
                             hash = hash.rotate_left(7) ^ (Arc::as_ptr(&r.frame) as usize as u64);
+                            hash = hash_clip_visuals(hash, &r);
                             layers.push(ResolvedLayer::Single(r));
                         }
                         (None, None) => {}
@@ -619,14 +689,21 @@ impl PlaybackEngine {
     }
 }
 
-fn is_opaque_fullscreen_frame(
-    clip: &kadr_core::Clip,
+fn is_opaque_fullscreen_rect(
+    transform: Transform,
+    opacity: f32,
+    chroma_key_enabled: bool,
     frame_w: u32,
     frame_h: u32,
     base_rotation_deg: i32,
     settings: &kadr_core::SequenceSettings,
 ) -> bool {
-    if clip.opacity < 1.0 - 1e-4 || clip.transform.rotation_deg.abs() > 1e-3 {
+    if chroma_key_enabled
+        || !opacity.is_finite()
+        || opacity < 1.0 - 1e-4
+        || !transform.rotation_deg.is_finite()
+        || transform.rotation_deg.abs() > 1e-3
+    {
         return false;
     }
     let sw = frame_w.max(1) as f32;
@@ -639,11 +716,11 @@ fn is_opaque_fullscreen_frame(
     let base_w = sw * cos_b + sh * sin_b;
     let base_h = sw * sin_b + sh * cos_b;
     let fit = (cw / base_w.max(1.0)).min(ch / base_h.max(1.0));
-    let half_w = (base_w * fit * clip.transform.scale_x.abs()) / cw;
-    let half_h = (base_h * fit * clip.transform.scale_y.abs()) / ch;
-    let left = clip.transform.x - half_w;
-    let right = clip.transform.x + half_w;
-    let bottom = clip.transform.y - half_h;
-    let top = clip.transform.y + half_h;
+    let half_w = (base_w * fit * transform.scale_x.abs()) / cw;
+    let half_h = (base_h * fit * transform.scale_y.abs()) / ch;
+    let left = transform.x - half_w;
+    let right = transform.x + half_w;
+    let bottom = transform.y - half_h;
+    let top = transform.y + half_h;
     left <= -1.0 + 1e-3 && right >= 1.0 - 1e-3 && bottom <= -1.0 + 1e-3 && top >= 1.0 - 1e-3
 }

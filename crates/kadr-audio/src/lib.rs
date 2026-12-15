@@ -149,6 +149,7 @@ mod tests {
             video_tracks: vec![],
             audio_tracks: vec![a1],
             markers: vec![],
+            captions: vec![],
         };
 
         let mut out = vec![0.0_f32; 512 * 2];
@@ -312,6 +313,7 @@ mod tests {
             video_tracks: vec![],
             audio_tracks: vec![a1],
             markers: vec![],
+            captions: vec![],
         };
         let mut out2 = vec![0.0_f32; 256 * 2];
         render_timeline_audio_block(
@@ -348,5 +350,140 @@ mod tests {
         assert!(!snap.clipped_l && !snap.clipped_r);
         assert_eq!(snap.hold_l, 0.0);
         assert_eq!(snap.hold_r, 0.0);
+    }
+
+    #[test]
+    fn keyframed_volume_db_modulates_mixed_audio_blocks() {
+        use kadr_core::{Clip, Easing, MediaId, StreamIndex, Time, Timeline, Track, TrackKind};
+
+        let mid = MediaId::new();
+        let pcm = vec![0.5_f32; 48_000 * 2 * 2];
+        let mut c = Clip::new(
+            mid,
+            StreamIndex(0),
+            Time::ZERO,
+            Time::ZERO,
+            Time::from_secs_f64(2.0),
+        );
+        // Ramp from -12 dB at t=0s to 0 dB at t=1s
+        c.keyframes.volume_db.set(Time::ZERO, -12.0, Easing::Linear);
+        c.keyframes
+            .volume_db
+            .set(Time::from_secs_f64(1.0), 0.0, Easing::Linear);
+
+        let mut a1 = Track::new("A1", TrackKind::Audio);
+        a1.clips.push(c);
+        let tl = Timeline {
+            video_tracks: vec![],
+            audio_tracks: vec![a1],
+            markers: vec![],
+            captions: vec![],
+        };
+
+        let mut out_start = vec![0.0_f32; 256 * 2];
+        let mut out_end = vec![0.0_f32; 256 * 2];
+        render_timeline_audio_block(
+            &tl,
+            48_000,
+            0,
+            256,
+            |id| (id == mid).then_some(pcm.as_slice()),
+            &mut out_start,
+        );
+        render_timeline_audio_block(
+            &tl,
+            48_000,
+            48_000,
+            256,
+            |id| (id == mid).then_some(pcm.as_slice()),
+            &mut out_end,
+        );
+        // At t=0s (-12 dB ~= 0.251x): 0.5 * 0.251 ~= 0.126; at t>=1s (0 dB = 1.0x): 0.5
+        assert!(
+            out_start[0] < 0.16 && out_start[0] > 0.10,
+            "out_start={}",
+            out_start[0]
+        );
+        assert!((out_end[0] - 0.5).abs() < 1e-4, "out_end={}", out_end[0]);
+        // Intra-block gain ramps smoothly sample-by-sample (no zipper step)
+        assert!(
+            out_start[255 * 2] > out_start[0],
+            "expected smooth intra-block ramp: start={} end={}",
+            out_start[0],
+            out_start[255 * 2]
+        );
+        for i in 0..255 {
+            let diff = out_start[(i + 1) * 2] - out_start[i * 2];
+            assert!((0.0..1e-4).contains(&diff), "step[{i}]={diff}");
+        }
+
+        // Verify streaming path produces identical ramped block
+        let mut scratch = Vec::new();
+        let mut out_stream = vec![0.0_f32; 256 * 2];
+        render_timeline_audio_block_streaming(
+            &tl,
+            48_000,
+            0,
+            256,
+            &mut scratch,
+            |_cid, id, s0, n, dst| {
+                if id != mid {
+                    return false;
+                }
+                let start = (s0 as usize) * 2;
+                let end = (start + n * 2).min(pcm.len());
+                if start < end {
+                    dst[..end - start].copy_from_slice(&pcm[start..end]);
+                }
+                true
+            },
+            &mut out_stream,
+        );
+        for (i, (&s, &d)) in out_stream.iter().zip(&out_start).enumerate() {
+            assert!(
+                (s - d).abs() < 1e-5,
+                "sample {i}: streaming={s} vs direct={d}"
+            );
+        }
+
+        // Fade-in from -96 dB (0.0 linear) must not be skipped when gain_end > 0.0
+        let mut c_fade = Clip::new(
+            mid,
+            StreamIndex(0),
+            Time::ZERO,
+            Time::ZERO,
+            Time::from_secs_f64(1.0),
+        );
+        c_fade
+            .keyframes
+            .volume_db
+            .set(Time::ZERO, -96.0, Easing::Linear);
+        c_fade
+            .keyframes
+            .volume_db
+            .set(Time::from_secs_f64(0.5), 0.0, Easing::Linear);
+        let mut a_fade = Track::new("A1", TrackKind::Audio);
+        a_fade.clips.push(c_fade);
+        let tl_fade = Timeline {
+            video_tracks: vec![],
+            audio_tracks: vec![a_fade],
+            markers: vec![],
+            captions: vec![],
+        };
+        let mut out_fade = vec![0.0_f32; 256 * 2];
+        render_timeline_audio_block(
+            &tl_fade,
+            48_000,
+            0,
+            256,
+            |id| (id == mid).then_some(pcm.as_slice()),
+            &mut out_fade,
+        );
+        assert_eq!(out_fade[0], 0.0);
+        assert!(
+            out_fade[255 * 2] > 0.0,
+            "fade-in tail={}",
+            out_fade[255 * 2]
+        );
     }
 }

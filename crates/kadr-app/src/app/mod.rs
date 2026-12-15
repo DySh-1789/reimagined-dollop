@@ -10,6 +10,7 @@ use self::state::{
     DialogState, MediaUiCaches, PerformanceSettings, ProjectSession, RecoveryPrompt,
     ScreenshotRunner, ViewportState,
 };
+use crate::dialogs::ai::AiDialogState;
 use crate::dialogs::export::ExportDialogState;
 use crate::i18n::Language;
 use crate::media_workers::MediaWorkerPool;
@@ -253,6 +254,7 @@ impl KadrApp {
                 command_palette: CommandPaletteState::default(),
                 marker_edit: None,
                 export_dialog: None,
+                ai_dialog: AiDialogState::default(),
                 recovery_prompt,
                 close_confirm_open: false,
             },
@@ -517,6 +519,7 @@ impl eframe::App for KadrApp {
         if let Some(dlg) = &mut self.dialogs.export_dialog {
             dlg.cancel_and_join();
         }
+        self.dialogs.ai_dialog.cancel_and_join();
         self.session.join_autosave();
         if !self.session.unsaved_changes && self.dialogs.recovery_prompt.is_none() {
             remove_autosave(self.session.project_path.as_deref());

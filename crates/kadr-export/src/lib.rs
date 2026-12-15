@@ -1,8 +1,8 @@
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use kadr_audio::render_timeline_audio_block_streaming;
 use kadr_core::{
-    ActiveVideoSource, ClipId, MediaId, Project, Rational, SequenceSettings, Time, TransitionKind,
-    VideoFrame, is_opaque_fullscreen_geometry,
+    ActiveVideoSource, ClipEffectsParams, ClipId, MediaId, Project, Rational, SequenceSettings,
+    Time, TransitionKind, VideoFrame, is_opaque_fullscreen_geometry,
 };
 use kadr_media::{
     ExportCodecConfig, MediaError, Mp4Encoder, PtsIndex, StreamingAudioDecoder, VideoDecoder,
@@ -108,6 +108,15 @@ fn rename_with_retry(src: &std::path::Path, dst: &std::path::Path) -> std::io::R
     Err(last_err.unwrap_or_else(|| std::io::Error::other("rename failed")))
 }
 
+fn write_file_atomic(dst: &std::path::Path, content: &[u8]) -> std::io::Result<()> {
+    let tmp = temp_export_path(dst);
+    let mut guard = TempFileGuard::new(tmp.clone());
+    std::fs::write(&tmp, content)?;
+    rename_with_retry(&tmp, dst)?;
+    guard.disarm();
+    Ok(())
+}
+
 #[derive(Debug, Error)]
 pub enum ExportError {
     #[error("media error: {0}")]
@@ -194,6 +203,8 @@ pub struct ExportSettings {
     /// Force the `RgbaReadback` + CPU `rgba8_to_yuv420p_bt709` path instead of GPU `YuvReadback`.
     /// Normally `false` (automatic fallback only when adapter lacks compute storage limits).
     pub force_cpu_yuv_readback: bool,
+    /// When `true` and the timeline has captions, write an adjacent `<output>.srt` sidecar file.
+    pub export_srt_sidecar: bool,
 }
 
 impl ExportSettings {
@@ -218,6 +229,7 @@ impl ExportSettings {
             compact_vram: false,
             hw_decode: true,
             force_cpu_yuv_readback: false,
+            export_srt_sidecar: false,
         }
     }
 
@@ -392,6 +404,40 @@ pub fn export_project_sync(
     export_project_sync_inner(project, settings, cancel, progress_tx, None)
 }
 
+struct EvaluatedClipParams {
+    transform: kadr_core::Transform,
+    opacity: f32,
+    color_adjust: (f32, f32, f32),
+    effects: ClipEffectsParams,
+}
+
+impl EvaluatedClipParams {
+    fn eval(clip: &kadr_core::Clip, t: Time) -> Self {
+        let local_t = t - clip.timeline_start;
+        Self {
+            transform: clip.eval_transform(local_t),
+            opacity: clip.eval_opacity(local_t),
+            color_adjust: clip.eval_color_adjust(local_t),
+            effects: clip.effects_params(),
+        }
+    }
+
+    fn is_opaque_occluder(
+        &self,
+        clip: &kadr_core::Clip,
+        project: &Project,
+        canvas_settings: &SequenceSettings,
+    ) -> bool {
+        !self.effects.chroma_key_enabled
+            && self.opacity >= 1.0 - 1e-4
+            && self.transform == clip.transform
+            && project
+                .media
+                .get(clip.source)
+                .is_some_and(|asset| is_opaque_fullscreen_geometry(clip, asset, canvas_settings))
+    }
+}
+
 enum DecodedLayerMeta {
     Single {
         frame: Arc<VideoFrame>,
@@ -399,6 +445,7 @@ enum DecodedLayerMeta {
         base_rot: i32,
         opacity: f32,
         color_adjust: (f32, f32, f32),
+        effects: ClipEffectsParams,
     },
     Transition {
         left_frame: Arc<VideoFrame>,
@@ -406,11 +453,13 @@ enum DecodedLayerMeta {
         left_rot: i32,
         left_opacity: f32,
         left_color: (f32, f32, f32),
+        left_effects: ClipEffectsParams,
         right_frame: Arc<VideoFrame>,
         right_transform: kadr_core::Transform,
         right_rot: i32,
         right_opacity: f32,
         right_color: (f32, f32, f32),
+        right_effects: ClipEffectsParams,
         progress: f32,
         kind: kadr_core::TransitionKind,
     },
@@ -651,6 +700,10 @@ impl ExportMediaPool {
         for layer in active_layers.into_iter().rev() {
             match layer.source {
                 ActiveVideoSource::Single { clip, source_time } => {
+                    let params = EvaluatedClipParams::eval(clip, t);
+                    if params.opacity <= 0.0 {
+                        continue;
+                    }
                     if let Some((frame, base_rot)) = self.fetch_video_frame(
                         project,
                         settings,
@@ -659,16 +712,16 @@ impl ExportMediaPool {
                         source_time,
                         cancel,
                     )? {
+                        let occludes = params.is_opaque_occluder(clip, project, canvas_settings);
                         owned_layers.push(DecodedLayerMeta::Single {
                             frame,
-                            transform: clip.transform,
+                            transform: params.transform,
                             base_rot,
-                            opacity: clip.opacity,
-                            color_adjust: clip.color_adjust(),
+                            opacity: params.opacity,
+                            color_adjust: params.color_adjust,
+                            effects: params.effects,
                         });
-                        if let Some(asset) = project.media.get(clip.source)
-                            && is_opaque_fullscreen_geometry(clip, asset, canvas_settings)
-                        {
+                        if occludes {
                             break;
                         }
                     }
@@ -699,56 +752,60 @@ impl ExportMediaPool {
                     )?;
                     match (left, right) {
                         (Some((lf, lr)), Some((rf, rr))) => {
+                            let lp = EvaluatedClipParams::eval(left_clip, t);
+                            let rp = EvaluatedClipParams::eval(right_clip, t);
+                            let occludes = kind == TransitionKind::CrossDissolve
+                                && lp.is_opaque_occluder(left_clip, project, canvas_settings)
+                                && rp.is_opaque_occluder(right_clip, project, canvas_settings);
                             owned_layers.push(DecodedLayerMeta::Transition {
                                 left_frame: lf,
-                                left_transform: left_clip.transform,
+                                left_transform: lp.transform,
                                 left_rot: lr,
-                                left_opacity: left_clip.opacity,
-                                left_color: left_clip.color_adjust(),
+                                left_opacity: lp.opacity,
+                                left_color: lp.color_adjust,
+                                left_effects: lp.effects,
                                 right_frame: rf,
-                                right_transform: right_clip.transform,
+                                right_transform: rp.transform,
                                 right_rot: rr,
-                                right_opacity: right_clip.opacity,
-                                right_color: right_clip.color_adjust(),
+                                right_opacity: rp.opacity,
+                                right_color: rp.color_adjust,
+                                right_effects: rp.effects,
                                 progress,
                                 kind,
                             });
-                            if kind == TransitionKind::CrossDissolve
-                                && let (Some(la), Some(ra)) = (
-                                    project.media.get(left_clip.source),
-                                    project.media.get(right_clip.source),
-                                )
-                                && is_opaque_fullscreen_geometry(left_clip, la, canvas_settings)
-                                && is_opaque_fullscreen_geometry(right_clip, ra, canvas_settings)
-                            {
+                            if occludes {
                                 break;
                             }
                         }
                         (Some((lf, lr)), None) => {
+                            let lp = EvaluatedClipParams::eval(left_clip, t);
+                            let occludes =
+                                lp.is_opaque_occluder(left_clip, project, canvas_settings);
                             owned_layers.push(DecodedLayerMeta::Single {
                                 frame: lf,
-                                transform: left_clip.transform,
+                                transform: lp.transform,
                                 base_rot: lr,
-                                opacity: left_clip.opacity,
-                                color_adjust: left_clip.color_adjust(),
+                                opacity: lp.opacity,
+                                color_adjust: lp.color_adjust,
+                                effects: lp.effects,
                             });
-                            if let Some(la) = project.media.get(left_clip.source)
-                                && is_opaque_fullscreen_geometry(left_clip, la, canvas_settings)
-                            {
+                            if occludes {
                                 break;
                             }
                         }
                         (None, Some((rf, rr))) => {
+                            let rp = EvaluatedClipParams::eval(right_clip, t);
+                            let occludes =
+                                rp.is_opaque_occluder(right_clip, project, canvas_settings);
                             owned_layers.push(DecodedLayerMeta::Single {
                                 frame: rf,
-                                transform: right_clip.transform,
+                                transform: rp.transform,
                                 base_rot: rr,
-                                opacity: right_clip.opacity,
-                                color_adjust: right_clip.color_adjust(),
+                                opacity: rp.opacity,
+                                color_adjust: rp.color_adjust,
+                                effects: rp.effects,
                             });
-                            if let Some(ra) = project.media.get(right_clip.source)
-                                && is_opaque_fullscreen_geometry(right_clip, ra, canvas_settings)
-                            {
+                            if occludes {
                                 break;
                             }
                         }
@@ -843,12 +900,14 @@ fn build_render_layers(owned_layers: &[DecodedLayerMeta]) -> Vec<RenderLayer<'_>
                 base_rot,
                 opacity,
                 color_adjust,
+                effects,
             } => RenderLayer::Single(LayerClipInput {
                 frame,
                 transform: *transform,
                 base_rotation_deg: *base_rot,
                 opacity: *opacity,
                 color_adjust: *color_adjust,
+                effects: *effects,
             }),
             DecodedLayerMeta::Transition {
                 left_frame,
@@ -856,11 +915,13 @@ fn build_render_layers(owned_layers: &[DecodedLayerMeta]) -> Vec<RenderLayer<'_>
                 left_rot,
                 left_opacity,
                 left_color,
+                left_effects,
                 right_frame,
                 right_transform,
                 right_rot,
                 right_opacity,
                 right_color,
+                right_effects,
                 progress,
                 kind,
             } => RenderLayer::Transition {
@@ -870,6 +931,7 @@ fn build_render_layers(owned_layers: &[DecodedLayerMeta]) -> Vec<RenderLayer<'_>
                     base_rotation_deg: *left_rot,
                     opacity: *left_opacity,
                     color_adjust: *left_color,
+                    effects: *left_effects,
                 },
                 right: LayerClipInput {
                     frame: right_frame,
@@ -877,6 +939,7 @@ fn build_render_layers(owned_layers: &[DecodedLayerMeta]) -> Vec<RenderLayer<'_>
                     base_rotation_deg: *right_rot,
                     opacity: *right_opacity,
                     color_adjust: *right_color,
+                    effects: *right_effects,
                 },
                 progress: *progress,
                 kind: *kind,
@@ -1175,6 +1238,67 @@ fn export_project_sync_inner(
     encoder.finish()?;
     rename_with_retry(&temp_path, &settings.output_path)?;
     temp_guard.disarm();
+    if settings.export_srt_sidecar && !project.timeline.captions.is_empty() {
+        let srt_path = settings.output_path.with_extension("srt");
+        let srt_text = kadr_core::format_srt(&project.timeline.captions);
+        if let Err(e) = write_file_atomic(&srt_path, srt_text.as_bytes()) {
+            tracing::error!("failed to write SRT sidecar to {}: {e}", srt_path.display());
+            return Err(ExportError::Io(e));
+        }
+    }
     emitter.send_progress(total_frames, 1.0, 0.0, true);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_file_atomic_replaces_cleanly_without_leftover_part_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "kadr_srt_atomic_{}_{}",
+            std::process::id(),
+            EXPORT_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let srt_path = dir.join("clip.srt");
+
+        write_file_atomic(&srt_path, b"1\n00:00:00,000 --> 00:00:01,000\nFirst\n").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&srt_path).unwrap(),
+            "1\n00:00:00,000 --> 00:00:01,000\nFirst\n"
+        );
+
+        write_file_atomic(&srt_path, b"1\n00:00:00,000 --> 00:00:02,000\nSecond\n").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&srt_path).unwrap(),
+            "1\n00:00:00,000 --> 00:00:02,000\nSecond\n"
+        );
+
+        let leftover_parts: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".part."))
+            .collect();
+        assert!(
+            leftover_parts.is_empty(),
+            "leftover temp files: {leftover_parts:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_file_atomic_returns_error_when_parent_missing() {
+        let missing_path = std::env::temp_dir()
+            .join(format!(
+                "kadr_missing_dir_{}_{}",
+                std::process::id(),
+                EXPORT_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+            ))
+            .join("out.srt");
+        let err = write_file_atomic(&missing_path, b"test").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    }
 }

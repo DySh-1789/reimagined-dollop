@@ -48,6 +48,7 @@ impl ExportDialogState {
         let mut settings = ExportSettings::from_project(project, default_out);
         settings.compact_vram = compact_vram;
         settings.hw_decode = hw_decode;
+        settings.export_srt_sidecar = !project.timeline.captions.is_empty();
         let encoders = cached_h264_encoders(&settings.encoder_preference);
         let selected_encoder = encoders
             .first()
@@ -275,6 +276,13 @@ pub fn show(
                                 "Hardware video decoding (D3D11VA / VAAPI / CUDA / VideoToolbox)",
                                 "Аппаратное декодирование (D3D11VA / VAAPI / CUDA / VideoToolbox)",
                             ),
+                        );
+                        ui.end_row();
+
+                        ui.label(lang.t("Subtitles:", "Субтитры:"));
+                        ui.checkbox(
+                            &mut dlg.settings.export_srt_sidecar,
+                            lang.t("Export .srt subtitles", "Экспортировать субтитры (.srt)"),
                         );
                         ui.end_row();
 

@@ -74,6 +74,7 @@ impl Project {
                     Track::new("A2", TrackKind::Audio),
                 ],
                 markers: Vec::new(),
+                captions: Vec::new(),
             },
         }
     }
@@ -108,22 +109,59 @@ impl Project {
                     ));
                 }
                 for eff in &clip.effects {
-                    match &eff.kind {
+                    let ok = match &eff.kind {
                         crate::clip::EffectKind::ColorAdjust {
                             brightness,
                             contrast,
                             saturation,
                         } => {
-                            if !(brightness.is_finite()
-                                && contrast.is_finite()
-                                && saturation.is_finite())
-                            {
-                                return Err(format!(
-                                    "clip {:?} effect contains non-finite float value",
-                                    clip.id
-                                ));
-                            }
+                            brightness.is_finite() && contrast.is_finite() && saturation.is_finite()
                         }
+                        crate::clip::EffectKind::Vignette { strength } => strength.is_finite(),
+                        crate::clip::EffectKind::WhiteBalance { temperature, tint } => {
+                            temperature.is_finite() && tint.is_finite()
+                        }
+                        crate::clip::EffectKind::ChromaKey {
+                            key_rgb,
+                            similarity,
+                            smoothness,
+                        } => {
+                            key_rgb.iter().all(|c| c.is_finite())
+                                && similarity.is_finite()
+                                && smoothness.is_finite()
+                        }
+                    };
+                    if !ok {
+                        return Err(format!(
+                            "clip {:?} effect contains non-finite float value",
+                            clip.id
+                        ));
+                    }
+                }
+                let kf_tracks = [
+                    &clip.keyframes.pos_x,
+                    &clip.keyframes.pos_y,
+                    &clip.keyframes.scale_x,
+                    &clip.keyframes.scale_y,
+                    &clip.keyframes.rotation_deg,
+                    &clip.keyframes.opacity,
+                    &clip.keyframes.brightness,
+                    &clip.keyframes.contrast,
+                    &clip.keyframes.saturation,
+                    &clip.keyframes.volume_db,
+                ];
+                for kf_trk in kf_tracks {
+                    if kf_trk.keys.iter().any(|k| !k.value.is_finite()) {
+                        return Err(format!(
+                            "clip {:?} keyframe contains non-finite float value",
+                            clip.id
+                        ));
+                    }
+                    if kf_trk.keys.iter().any(|k| k.time.0 < 0) {
+                        return Err(format!(
+                            "clip {:?} keyframe contains negative timestamp",
+                            clip.id
+                        ));
                     }
                 }
             }

@@ -377,6 +377,26 @@ fn paint_clip_visuals(
         }
     }
 
+    // Keyframe diamonds along the bottom strip of the clip
+    if !clip.keyframes.is_empty() {
+        let cy = (clip_rect.bottom() - 6.0).max(clip_rect.top() + 14.0);
+        let kf_fill = Color32::from_rgb(250, 204, 21);
+        let kf_stroke = Stroke::new(0.8, Color32::from_rgb(120, 75, 10));
+        for local_t in clip.keyframes.all_times() {
+            let kx = state.time_to_x(clip.timeline_start + local_t, canvas_left);
+            if kx >= vis_left && kx <= vis_right {
+                let r = 3.5;
+                let diamond = vec![
+                    Pos2::new(kx, cy - r),
+                    Pos2::new(kx + r, cy),
+                    Pos2::new(kx, cy + r),
+                    Pos2::new(kx - r, cy),
+                ];
+                clip_painter.add(egui::Shape::convex_polygon(diamond, kf_fill, kf_stroke));
+            }
+        }
+    }
+
     // Slip / Slide live readout badge on dragged clip
     if let Some(ActiveTimelineDrag::Slip {
         clip_id,

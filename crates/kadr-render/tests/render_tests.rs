@@ -1,6 +1,6 @@
 use kadr_core::{
-    ColorInfo, ColorRange, ColorSpace, PixelFormat, Plane, Time, Transform, TransitionKind,
-    VideoFrame,
+    ClipEffectsParams, ColorInfo, ColorRange, ColorSpace, PixelFormat, Plane, Time, Transform,
+    TransitionKind, VideoFrame,
 };
 use kadr_render::*;
 
@@ -103,6 +103,7 @@ fn yuv_to_rgb_bt709_and_bt601_accuracy() {
             base_rotation_deg: 0,
             opacity: 1.0,
             color_adjust: (0.0, 1.0, 1.0),
+            effects: ClipEffectsParams::default(),
         })],
     );
     let px = readback_rgba8(&ctx, comp.preview_texture(), 64, 64).unwrap();
@@ -134,6 +135,7 @@ fn yuv_to_rgb_bt709_and_bt601_accuracy() {
             base_rotation_deg: 0,
             opacity: 1.0,
             color_adjust: (0.0, 1.0, 1.0),
+            effects: ClipEffectsParams::default(),
         })],
     );
     let px = readback_rgba8(&ctx, comp.preview_texture(), 64, 64).unwrap();
@@ -166,6 +168,7 @@ fn yuv_to_rgb_bt709_and_bt601_accuracy() {
             base_rotation_deg: 0,
             opacity: 1.0,
             color_adjust: (0.0, 1.0, 1.0),
+            effects: ClipEffectsParams::default(),
         })],
     );
     let px = readback_rgba8(&ctx, comp.preview_texture(), 64, 64).unwrap();
@@ -218,6 +221,7 @@ fn cross_dissolve_midpoint_blends_linear_light() {
                 base_rotation_deg: 0,
                 opacity: 1.0,
                 color_adjust: (0.0, 1.0, 1.0),
+                effects: ClipEffectsParams::default(),
             },
             right: LayerClipInput {
                 frame: &blue,
@@ -225,6 +229,7 @@ fn cross_dissolve_midpoint_blends_linear_light() {
                 base_rotation_deg: 0,
                 opacity: 1.0,
                 color_adjust: (0.0, 1.0, 1.0),
+                effects: ClipEffectsParams::default(),
             },
             progress: 0.5,
             kind: TransitionKind::CrossDissolve,
@@ -265,6 +270,7 @@ fn odd_width_rgba8_and_yuv_readback_have_zero_stride_skew() {
             base_rotation_deg: 0,
             opacity: 1.0,
             color_adjust: (0.0, 1.0, 1.0),
+            effects: ClipEffectsParams::default(),
         })],
     );
 
@@ -326,6 +332,7 @@ fn user_rotation_keeps_scale_and_base_rotation_uses_visual_axes() {
             base_rotation_deg: 90,
             opacity: 1.0,
             color_adjust: (0.0, 1.0, 1.0),
+            effects: ClipEffectsParams::default(),
         })],
     );
     let px = readback_rgba8(&ctx, comp.preview_texture(), 100, 100).unwrap();
@@ -350,6 +357,7 @@ fn user_rotation_keeps_scale_and_base_rotation_uses_visual_axes() {
             base_rotation_deg: 0,
             opacity: 1.0,
             color_adjust: (0.0, 1.0, 1.0),
+            effects: ClipEffectsParams::default(),
         })],
     );
     let px_rot = readback_rgba8(&ctx, comp.preview_texture(), 100, 100).unwrap();
@@ -385,6 +393,7 @@ fn pipelined_yuv_readback_matches_sync_readback() {
             base_rotation_deg: 0,
             opacity: 1.0,
             color_adjust: (0.0, 1.0, 1.0),
+            effects: ClipEffectsParams::default(),
         })],
     );
     let expected = yuv_sync
@@ -437,6 +446,7 @@ fn lazy_targets_and_reused_yuv_readback_buffers() {
             base_rotation_deg: 0,
             opacity: 1.0,
             color_adjust: (0.0, 1.0, 1.0),
+            effects: ClipEffectsParams::default(),
         })],
     );
     assert!(!comp.has_preview_target());
@@ -453,6 +463,7 @@ fn lazy_targets_and_reused_yuv_readback_buffers() {
                 base_rotation_deg: 0,
                 opacity: 1.0,
                 color_adjust: (0.0, 1.0, 1.0),
+                effects: ClipEffectsParams::default(),
             },
             right: LayerClipInput {
                 frame: &frame,
@@ -460,6 +471,7 @@ fn lazy_targets_and_reused_yuv_readback_buffers() {
                 base_rotation_deg: 0,
                 opacity: 1.0,
                 color_adjust: (0.0, 1.0, 1.0),
+                effects: ClipEffectsParams::default(),
             },
             progress: 0.5,
             kind: TransitionKind::CrossDissolve,
@@ -542,6 +554,7 @@ fn compact_8unorm_compositor_mode_preserves_colors_and_switches_cleanly() {
                 base_rotation_deg: 0,
                 opacity: 1.0,
                 color_adjust: (0.0, 1.0, 1.0),
+                effects: ClipEffectsParams::default(),
             },
             right: LayerClipInput {
                 frame: &blue,
@@ -549,6 +562,7 @@ fn compact_8unorm_compositor_mode_preserves_colors_and_switches_cleanly() {
                 base_rotation_deg: 0,
                 opacity: 1.0,
                 color_adjust: (0.0, 1.0, 1.0),
+                effects: ClipEffectsParams::default(),
             },
             progress: 0.5,
             kind: TransitionKind::CrossDissolve,
@@ -598,6 +612,7 @@ fn compact_8unorm_skips_preview_target_and_cpu_yuv_fallback_works() {
             base_rotation_deg: 0,
             opacity: 1.0,
             color_adjust: (0.0, 1.0, 1.0),
+            effects: ClipEffectsParams::default(),
         })],
     );
     let rgba = readback_rgba8(&ctx, tex, 64, 64).unwrap();
@@ -632,6 +647,7 @@ fn frame_id_upload_cache_skips_reupload_and_single_submit_yuv_matches() {
         base_rotation_deg: 0,
         opacity: 1.0,
         color_adjust: (0.0, 1.0, 1.0),
+        effects: ClipEffectsParams::default(),
     })];
 
     comp.render_and_enqueue_yuv(&mut yuv_rb, w, h, &layer, 0)
@@ -729,6 +745,7 @@ fn v023_nv12_malformed_frames_precision_switch_and_bg_eviction() {
             base_rotation_deg: 0,
             opacity: 1.0,
             color_adjust: (0.0, 1.0, 1.0),
+            effects: ClipEffectsParams::default(),
         })],
     );
     let px = readback_rgba8(&ctx, tex, w, h).unwrap();
@@ -758,6 +775,7 @@ fn v023_nv12_malformed_frames_precision_switch_and_bg_eviction() {
                 base_rotation_deg: 0,
                 opacity: 1.0,
                 color_adjust: (0.0, 1.0, 1.0),
+                effects: ClipEffectsParams::default(),
             })],
         );
     }
@@ -783,6 +801,7 @@ fn v023_nv12_malformed_frames_precision_switch_and_bg_eviction() {
                 base_rotation_deg: 0,
                 opacity: 1.0,
                 color_adjust: (0.0, 1.0, 1.0),
+                effects: ClipEffectsParams::default(),
             })],
         );
     }
@@ -835,6 +854,7 @@ fn v023_nv12_malformed_frames_precision_switch_and_bg_eviction() {
                 base_rotation_deg: 0,
                 opacity: 1.0,
                 color_adjust: (0.0, 1.0, 1.0),
+                effects: ClipEffectsParams::default(),
             })],
         );
     }
@@ -915,6 +935,7 @@ fn yuv420p_chroma_siting_aligns_left_with_even_luma_column() {
             base_rotation_deg: 0,
             opacity: 1.0,
             color_adjust: (0.0, 1.0, 1.0),
+            effects: ClipEffectsParams::default(),
         })],
     );
     let mut px = Vec::new();
@@ -945,5 +966,310 @@ fn yuv420p_chroma_siting_aligns_left_with_even_luma_column() {
     assert!(
         p32[2] >= 245 && p32[0] <= 10,
         "expected pure blue at even boundary column x=32 (no chroma shift), got {p32:?}"
+    );
+}
+
+#[test]
+fn vignette_darkens_corners_more_than_center() {
+    let Some(ctx) = require_gpu() else {
+        return;
+    };
+    let (w, h) = (64u32, 64u32);
+    let mut comp = Compositor::new(ctx.clone(), w, h);
+    let white = VideoFrame {
+        frame_id: kadr_core::next_frame_id(),
+        width: w,
+        height: h,
+        pts: Time::ZERO,
+        format: PixelFormat::Rgba8,
+        color: ColorInfo::default(),
+        planes: vec![Plane {
+            data: [255u8, 255, 255, 255].repeat((w * h) as usize),
+            stride: w * 4,
+        }],
+    };
+    let effects = ClipEffectsParams {
+        vignette: 0.85,
+        ..Default::default()
+    };
+    let (tex, _) = comp.render_to_preview(
+        w,
+        h,
+        &[RenderLayer::Single(LayerClipInput {
+            frame: &white,
+            transform: Transform::default(),
+            base_rotation_deg: 0,
+            opacity: 1.0,
+            color_adjust: (0.0, 1.0, 1.0),
+            effects,
+        })],
+    );
+    let px = readback_rgba8(&ctx, tex, w, h).unwrap();
+    let center_idx = ((h / 2) * w + (w / 2)) as usize * 4;
+    let corner_idx = 0usize; // top-left (0, 0)
+    let center_luma = px[center_idx];
+    let corner_luma = px[corner_idx];
+    assert!(
+        center_luma >= 245,
+        "expected bright center with vignette, got {center_luma}"
+    );
+    assert!(
+        corner_luma + 60 < center_luma,
+        "expected corner ({corner_luma}) significantly darker than center ({center_luma})"
+    );
+}
+
+#[test]
+fn chroma_key_removes_green_background() {
+    let Some(ctx) = require_gpu() else {
+        return;
+    };
+    let (w, h) = (64u32, 64u32);
+    let mut comp = Compositor::new(ctx.clone(), w, h);
+
+    // Bottom layer: solid blue background
+    let blue_bg = VideoFrame {
+        frame_id: kadr_core::next_frame_id(),
+        width: w,
+        height: h,
+        pts: Time::ZERO,
+        format: PixelFormat::Rgba8,
+        color: ColorInfo::default(),
+        planes: vec![Plane {
+            data: [0u8, 0, 255, 255].repeat((w * h) as usize),
+            stride: w * 4,
+        }],
+    };
+
+    // Top layer: green background on left half, red subject on right half
+    let mut fg_data = Vec::with_capacity((w * h * 4) as usize);
+    for _y in 0..h {
+        for x in 0..w {
+            if x < w / 2 {
+                fg_data.extend_from_slice(&[0u8, 255, 0, 255]);
+            } else {
+                fg_data.extend_from_slice(&[255u8, 0, 0, 255]);
+            }
+        }
+    }
+    let green_fg = VideoFrame {
+        frame_id: kadr_core::next_frame_id(),
+        width: w,
+        height: h,
+        pts: Time::ZERO,
+        format: PixelFormat::Rgba8,
+        color: ColorInfo::default(),
+        planes: vec![Plane {
+            data: fg_data,
+            stride: w * 4,
+        }],
+    };
+
+    let key_effects = ClipEffectsParams {
+        chroma_key_enabled: true,
+        chroma_key_rgb: [0.0, 1.0, 0.0],
+        chroma_key_similarity: 0.3,
+        chroma_key_smoothness: 0.08,
+        ..Default::default()
+    };
+
+    let (tex, _) = comp.render_to_preview(
+        w,
+        h,
+        &[
+            RenderLayer::Single(LayerClipInput {
+                frame: &blue_bg,
+                transform: Transform::default(),
+                base_rotation_deg: 0,
+                opacity: 1.0,
+                color_adjust: (0.0, 1.0, 1.0),
+                effects: ClipEffectsParams::default(),
+            }),
+            RenderLayer::Single(LayerClipInput {
+                frame: &green_fg,
+                transform: Transform::default(),
+                base_rotation_deg: 0,
+                opacity: 1.0,
+                color_adjust: (0.0, 1.0, 1.0),
+                effects: key_effects,
+            }),
+        ],
+    );
+    let px = readback_rgba8(&ctx, tex, w, h).unwrap();
+
+    // Left half (x = 16, y = 32): green keyed out -> blue background visible
+    let left_idx = ((h / 2) * w + (w / 4)) as usize * 4;
+    let left = &px[left_idx..left_idx + 4];
+    assert!(
+        left[2] >= 240 && left[1] <= 15 && left[0] <= 15,
+        "expected keyed green area to show blue background, got {left:?}"
+    );
+
+    // Right half (x = 48, y = 32): red subject preserved
+    let right_idx = ((h / 2) * w + (3 * w / 4)) as usize * 4;
+    let right = &px[right_idx..right_idx + 4];
+    assert!(
+        right[0] >= 240 && right[1] <= 15 && right[2] <= 15,
+        "expected red subject to remain opaque, got {right:?}"
+    );
+}
+
+#[test]
+fn chroma_key_disabled_no_despill_and_blue_key_preserves_neutral() {
+    let Some(ctx) = require_gpu() else {
+        return;
+    };
+    let (w, h) = (64u32, 64u32);
+    let mut comp = Compositor::new(ctx.clone(), w, h);
+
+    // 1. Disabled chroma key with green key color must NOT despill pure green pixels.
+    let green_solid = VideoFrame {
+        frame_id: kadr_core::next_frame_id(),
+        width: w,
+        height: h,
+        pts: Time::ZERO,
+        format: PixelFormat::Rgba8,
+        color: ColorInfo::default(),
+        planes: vec![Plane {
+            data: [0u8, 255, 0, 255].repeat((w * h) as usize),
+            stride: w * 4,
+        }],
+    };
+    let disabled_key = ClipEffectsParams {
+        chroma_key_enabled: false,
+        chroma_key_rgb: [0.0, 1.0, 0.0],
+        chroma_key_similarity: 0.4,
+        chroma_key_smoothness: 0.1,
+        ..Default::default()
+    };
+    let (tex, _) = comp.render_to_preview(
+        w,
+        h,
+        &[RenderLayer::Single(LayerClipInput {
+            frame: &green_solid,
+            transform: Transform::default(),
+            base_rotation_deg: 0,
+            opacity: 1.0,
+            color_adjust: (0.0, 1.0, 1.0),
+            effects: disabled_key,
+        })],
+    );
+    let px = readback_rgba8(&ctx, tex, w, h).unwrap();
+    let mid = ((h / 2) * w + (w / 2)) as usize * 4;
+    assert!(
+        px[mid + 1] >= 250 && px[mid] <= 5 && px[mid + 2] <= 5,
+        "disabled chroma key must not despill green, got {:?}",
+        &px[mid..mid + 4]
+    );
+
+    // 2. Blue chroma key removes blue band while preserving neutral gray and red bands.
+    let mut fg_data = Vec::with_capacity((w * h * 4) as usize);
+    for _y in 0..h {
+        for x in 0..w {
+            if x < 20 {
+                fg_data.extend_from_slice(&[0u8, 0, 255, 255]);
+            } else if x < 44 {
+                fg_data.extend_from_slice(&[128u8, 128, 128, 255]);
+            } else {
+                fg_data.extend_from_slice(&[255u8, 0, 0, 255]);
+            }
+        }
+    }
+    let blue_fg = VideoFrame {
+        frame_id: kadr_core::next_frame_id(),
+        width: w,
+        height: h,
+        pts: Time::ZERO,
+        format: PixelFormat::Rgba8,
+        color: ColorInfo::default(),
+        planes: vec![Plane {
+            data: fg_data,
+            stride: w * 4,
+        }],
+    };
+    let blue_key = ClipEffectsParams {
+        chroma_key_enabled: true,
+        chroma_key_rgb: [0.0, 0.0, 1.0],
+        chroma_key_similarity: 0.3,
+        chroma_key_smoothness: 0.08,
+        ..Default::default()
+    };
+    let (tex, _) = comp.render_to_preview(
+        w,
+        h,
+        &[
+            RenderLayer::Single(LayerClipInput {
+                frame: &green_solid,
+                transform: Transform::default(),
+                base_rotation_deg: 0,
+                opacity: 1.0,
+                color_adjust: (0.0, 1.0, 1.0),
+                effects: ClipEffectsParams::default(),
+            }),
+            RenderLayer::Single(LayerClipInput {
+                frame: &blue_fg,
+                transform: Transform::default(),
+                base_rotation_deg: 0,
+                opacity: 1.0,
+                color_adjust: (0.0, 1.0, 1.0),
+                effects: blue_key,
+            }),
+        ],
+    );
+    let px = readback_rgba8(&ctx, tex, w, h).unwrap();
+    let row = (h / 2) * w;
+    let p_blue = &px[((row + 10) as usize * 4)..((row + 10) as usize * 4 + 4)];
+    assert!(
+        p_blue[1] >= 240 && p_blue[0] <= 15 && p_blue[2] <= 15,
+        "blue key should reveal green bg, got {p_blue:?}"
+    );
+    let p_gray = &px[((row + 32) as usize * 4)..((row + 32) as usize * 4 + 4)];
+    assert!(
+        (p_gray[0] as i32 - 128).abs() <= 4
+            && (p_gray[1] as i32 - 128).abs() <= 4
+            && (p_gray[2] as i32 - 128).abs() <= 4,
+        "blue key must preserve neutral gray, got {p_gray:?}"
+    );
+    let p_red = &px[((row + 54) as usize * 4)..((row + 54) as usize * 4 + 4)];
+    assert!(
+        p_red[0] >= 240 && p_red[1] <= 15 && p_red[2] <= 15,
+        "blue key must preserve red subject, got {p_red:?}"
+    );
+
+    // 3. White balance extreme warm shift clamps cleanly without NaN.
+    let gray_solid = VideoFrame {
+        frame_id: kadr_core::next_frame_id(),
+        width: w,
+        height: h,
+        pts: Time::ZERO,
+        format: PixelFormat::Rgba8,
+        color: ColorInfo::default(),
+        planes: vec![Plane {
+            data: [128u8, 128, 128, 255].repeat((w * h) as usize),
+            stride: w * 4,
+        }],
+    };
+    let wb = ClipEffectsParams {
+        temperature: 1.0,
+        tint: -1.0,
+        ..Default::default()
+    };
+    let (tex, _) = comp.render_to_preview(
+        w,
+        h,
+        &[RenderLayer::Single(LayerClipInput {
+            frame: &gray_solid,
+            transform: Transform::default(),
+            base_rotation_deg: 0,
+            opacity: 1.0,
+            color_adjust: (0.0, 1.0, 1.0),
+            effects: wb,
+        })],
+    );
+    let px = readback_rgba8(&ctx, tex, w, h).unwrap();
+    let p_wb = &px[mid..mid + 4];
+    assert!(
+        p_wb[0] > p_wb[1] && p_wb[0] > p_wb[2] && p_wb[0] >= 150 && p_wb[2] >= 75,
+        "expected warm white balance shift on gray, got {p_wb:?}"
     );
 }

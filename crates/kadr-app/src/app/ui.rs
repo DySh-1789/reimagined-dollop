@@ -1,10 +1,12 @@
 use super::KadrApp;
+use crate::dialogs::ai::AiDialogAction;
 use crate::dialogs::export::{self, ExportDialogEvent};
 use crate::panels::{self, AppAction};
 use crate::workspace::WorkspacePreset;
 use egui::Color32;
 use kadr_core::{
-    MarkerColor, MemoryBudgetPreset, Project, Rational, UpdateMarker, load_project, remove_autosave,
+    MarkerColor, MemoryBudgetPreset, Project, Rational, RemoveCaption, ReplaceCaptions,
+    UpdateMarker, load_project, remove_autosave,
 };
 use kadr_media::ProxyStatus;
 use std::time::Duration;
@@ -218,6 +220,19 @@ impl KadrApp {
                                 self.open_export_dialog();
                             }
                             if ui
+                                .selectable_label(
+                                    self.dialogs.ai_dialog.open,
+                                    lang.t("AI & Captions", "AI и субтитры"),
+                                )
+                                .on_hover_text(lang.t(
+                                    "Open AI Studio (Whisper subtitles, background removal, SRT/VTT)",
+                                    "Открыть AI-модели и субтитры (Whisper, удаление фона, SRT/VTT)",
+                                ))
+                                .clicked()
+                            {
+                                actions.push(AppAction::OpenAiDialog);
+                            }
+                            if ui
                                 .button(lang.short_label())
                                 .on_hover_text(format!(
                                     "{}: {} — {}",
@@ -351,6 +366,7 @@ impl KadrApp {
                         panels::inspector::show(
                             ui,
                             &self.project,
+                            self.playback.playhead(),
                             &self.selected_clips,
                             primary_selected,
                             self.selected_transition,
@@ -392,6 +408,12 @@ impl KadrApp {
             )
             .show(ui, |ui| {
                 ui.add_enabled_ui(!ui_locked, |ui| {
+                    let playhead = self.playback.playhead();
+                    let active_caption = self
+                        .project
+                        .timeline
+                        .caption_at(playhead)
+                        .map(|c| c.text.as_str());
                     desired_preview_dims = panels::preview::show(
                         ui,
                         &self.project,
@@ -402,6 +424,7 @@ impl KadrApp {
                         &mut self.viewport.show_gizmos,
                         &mut self.viewport.show_safe_margins,
                         &mut self.viewport.gizmo_state,
+                        active_caption,
                         self.lang,
                         actions,
                     );
@@ -460,6 +483,8 @@ impl KadrApp {
                     .retain(|_, st| !matches!(st, ProxyStatus::Generating { .. }));
                 self.dialogs.marker_edit = None;
                 self.dialogs.command_palette.open = false;
+                self.dialogs.ai_dialog.cancel_and_join();
+                self.dialogs.ai_dialog.open = false;
                 self.timeline_state.clear_interaction();
                 self.viewport.gizmo_state.clear();
                 if let Some(dlg) = &mut self.dialogs.export_dialog {
@@ -481,6 +506,26 @@ impl KadrApp {
         // Command Palette modal (Ctrl+Shift+P)
         if !ui_locked && let Some(cmd) = self.dialogs.command_palette.show(ctx, self.lang) {
             self.execute_palette_command(ctx, cmd);
+        }
+
+        // AI Studio & Subtitles modal
+        if !ui_locked {
+            let primary_selected = self.primary_selected_clip();
+            let ai_actions =
+                self.dialogs
+                    .ai_dialog
+                    .show(ctx, &self.project, primary_selected, self.lang);
+            for act in ai_actions {
+                match act {
+                    AiDialogAction::ReplaceCaptions(cues) => {
+                        self.execute_command(Box::new(ReplaceCaptions::new(cues)));
+                    }
+                    AiDialogAction::RemoveCaption(id) => {
+                        self.execute_command(Box::new(RemoveCaption::new(id)));
+                    }
+                    AiDialogAction::Status(msg) => self.set_status(msg),
+                }
+            }
         }
 
         // Marker edit modal (label & color; blocked while export/recovery lock is active)

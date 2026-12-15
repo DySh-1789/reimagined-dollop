@@ -4,9 +4,9 @@ use crate::panels::{AppAction, EditTool};
 use crate::shortcuts::{self, ShortcutAction};
 use crate::workspace::{PaletteCommand, WorkspacePreset};
 use kadr_core::{
-    AddClips, AddMarker, AddTrack, Clip, ClipId, LinkId, Marker, MarkerColor, MediaId, Project,
-    RemoveClips, RemoveTransition, RippleDelete, SplitAt, Time, Track, TrackId, TrackKind,
-    remove_autosave,
+    AddClips, AddMarker, AddTrack, ClearKeyframes, Clip, ClipId, LinkId, Marker, MarkerColor,
+    MediaId, Project, RemoveClips, RemoveKeyframe, RemoveTransition, RippleDelete, SetClipEffects,
+    SetKeyframe, SplitAt, Time, Track, TrackId, TrackKind, remove_autosave,
 };
 use kadr_playback::PlaybackState;
 use std::collections::{BTreeSet, HashMap};
@@ -458,6 +458,9 @@ impl KadrApp {
                     self.open_export_dialog();
                 }
             }
+            PaletteCommand::OpenAiDialog => {
+                self.dialogs.ai_dialog.open = true;
+            }
             PaletteCommand::ToggleLanguage => {
                 self.lang = self.lang.toggle();
             }
@@ -487,6 +490,7 @@ impl KadrApp {
         // active; Command Palette itself still accepts Ctrl+Shift+P to toggle closed).
         if !ui_locked
             && self.dialogs.export_dialog.is_none()
+            && !self.dialogs.ai_dialog.open
             && !self.dialogs.close_confirm_open
             && self.dialogs.marker_edit.is_none()
             && let Some(act) = shortcuts::poll_shortcuts(ctx)
@@ -500,6 +504,9 @@ impl KadrApp {
         for action in actions {
             match action {
                 AppAction::OpenImportDialog => self.open_import_dialog(ctx),
+                AppAction::OpenAiDialog => {
+                    self.dialogs.ai_dialog.open = true;
+                }
                 AppAction::RelocateAsset(media_id) => self.relocate_asset(ctx, media_id),
                 AppAction::GenerateProxy(media_id, res) => {
                     self.generate_proxy_for(ctx, media_id, res)
@@ -511,6 +518,27 @@ impl KadrApp {
                     at_time,
                 } => self.add_asset_to_timeline(asset_id, target_track, at_time),
                 AppAction::ExecuteCommand(cmd) => self.execute_command(cmd),
+                AppAction::SetKeyframe {
+                    clip_id,
+                    param,
+                    time,
+                    value,
+                    easing,
+                } => self.execute_command(Box::new(SetKeyframe::new(
+                    clip_id, param, time, value, easing,
+                ))),
+                AppAction::RemoveKeyframe {
+                    clip_id,
+                    param,
+                    time,
+                } => self.execute_command(Box::new(RemoveKeyframe::new(clip_id, param, time))),
+                AppAction::ClearKeyframes { clip_id, param } => {
+                    self.execute_command(Box::new(ClearKeyframes::new(clip_id, param)))
+                }
+                AppAction::SetClipEffects { clip_id, effects } => {
+                    self.execute_command(Box::new(SetClipEffects::new(clip_id, effects)))
+                }
+                AppAction::SeekTo(t) => self.playback.seek(t),
                 AppAction::SelectClip(cid) => {
                     self.selected_clips.clear();
                     if let Some(id) = cid {

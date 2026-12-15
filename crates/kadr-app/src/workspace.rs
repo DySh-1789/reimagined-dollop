@@ -66,6 +66,7 @@ pub enum PaletteCommand {
     SaveProject,
     ImportMedia,
     ExportMp4,
+    OpenAiDialog,
     Undo,
     Redo,
     SplitAtPlayhead,
@@ -114,6 +115,12 @@ pub const PALETTE_ENTRIES: &[PaletteEntry] = &[
         en: "Export Video (MP4)...",
         ru: "Экспорт видео (MP4)...",
         shortcut: "Ctrl+E",
+    },
+    PaletteEntry {
+        cmd: PaletteCommand::OpenAiDialog,
+        en: "AI Studio & Captions...",
+        ru: "AI-модели и субтитры...",
+        shortcut: "",
     },
     PaletteEntry {
         cmd: PaletteCommand::NewProject,

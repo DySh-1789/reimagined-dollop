@@ -56,6 +56,7 @@ impl KadrApp {
         path: Option<PathBuf>,
     ) {
         self.session.join_autosave();
+        self.dialogs.ai_dialog.reset_for_project();
         self.media_workers.cancel_pending_tasks();
         self.project = project;
         self.session.project_path = path;

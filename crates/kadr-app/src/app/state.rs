@@ -1,3 +1,4 @@
+use crate::dialogs::ai::AiDialogState;
 use crate::dialogs::export::ExportDialogState;
 use crate::panels::preview::{PreviewGizmoState, PreviewQuality};
 use crate::workspace::CommandPaletteState;
@@ -140,6 +141,7 @@ pub(super) struct DialogState {
     pub(super) command_palette: CommandPaletteState,
     pub(super) marker_edit: Option<MarkerEditPrompt>,
     pub(super) export_dialog: Option<ExportDialogState>,
+    pub(super) ai_dialog: AiDialogState,
     pub(super) recovery_prompt: Option<RecoveryPrompt>,
     pub(super) close_confirm_open: bool,
 }

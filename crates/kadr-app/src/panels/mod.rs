@@ -5,7 +5,10 @@ pub mod timeline;
 pub mod vu_meter;
 
 use crate::i18n::Language;
-use kadr_core::{ClipId, Command, MarkerId, MediaId, Time, TrackId, TransitionId, TransitionKind};
+use kadr_core::{
+    ClipEffectsParams, ClipId, Command, Easing, KeyframeParam, MarkerId, MediaId, Time, TrackId,
+    TransitionId, TransitionKind,
+};
 use kadr_media::ProxyResolution;
 
 #[derive(Clone, Debug)]
@@ -63,6 +66,7 @@ impl EditTool {
 #[derive(Debug)]
 pub enum AppAction {
     OpenImportDialog,
+    OpenAiDialog,
     RelocateAsset(MediaId),
     GenerateProxy(MediaId, ProxyResolution),
     DeleteProxy(MediaId),
@@ -72,6 +76,27 @@ pub enum AppAction {
         at_time: Option<Time>,
     },
     ExecuteCommand(Box<dyn Command>),
+    SetKeyframe {
+        clip_id: ClipId,
+        param: KeyframeParam,
+        time: Time,
+        value: f32,
+        easing: Easing,
+    },
+    RemoveKeyframe {
+        clip_id: ClipId,
+        param: KeyframeParam,
+        time: Time,
+    },
+    ClearKeyframes {
+        clip_id: ClipId,
+        param: KeyframeParam,
+    },
+    SetClipEffects {
+        clip_id: ClipId,
+        effects: ClipEffectsParams,
+    },
+    SeekTo(Time),
     SelectClip(Option<ClipId>),
     SelectClips(Vec<ClipId>),
     ToggleSelectClip(ClipId),

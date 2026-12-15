@@ -7,7 +7,8 @@ pub(crate) use caches::{AudioChunkReq, AudioSharedState, ImageCache, ImageLoadRe
 use crate::workers;
 use kadr_audio::{AudioMeterState, AudioSink, CpalSink, NullSink};
 use kadr_core::{
-    ActiveVideoSource, MediaId, MemoryBudget, Project, Time, Transform, TransitionKind, VideoFrame,
+    ActiveVideoSource, ClipEffectsParams, MediaId, MemoryBudget, Project, Time, Transform,
+    TransitionKind, VideoFrame,
 };
 use kadr_media::{
     FrameCache, HwDecodeBackend, PtsIndex, RepaintCallback, VideoDecoderWorker,
@@ -38,6 +39,43 @@ pub struct ResolvedClip {
     pub base_rotation_deg: i32,
     pub opacity: f32,
     pub color_adjust: (f32, f32, f32),
+    pub effects: ClipEffectsParams,
+}
+
+#[inline]
+pub(super) fn f32_canonical_bits(v: f32) -> u64 {
+    if v == 0.0 {
+        0
+    } else if v.is_nan() {
+        f32::NAN.to_bits() as u64
+    } else {
+        v.to_bits() as u64
+    }
+}
+
+#[inline]
+pub(super) fn hash_clip_visuals(mut hash: u64, c: &ResolvedClip) -> u64 {
+    hash = hash.wrapping_mul(1315423911) ^ f32_canonical_bits(c.opacity);
+    hash = hash.rotate_left(7) ^ (c.base_rotation_deg as u32 as u64);
+    hash = hash.rotate_left(7) ^ f32_canonical_bits(c.transform.x);
+    hash = hash.rotate_left(7) ^ f32_canonical_bits(c.transform.y);
+    hash = hash.rotate_left(7) ^ f32_canonical_bits(c.transform.scale_x);
+    hash = hash.rotate_left(7) ^ f32_canonical_bits(c.transform.scale_y);
+    hash = hash.rotate_left(7) ^ f32_canonical_bits(c.transform.rotation_deg);
+    hash = hash.rotate_left(7) ^ f32_canonical_bits(c.color_adjust.0);
+    hash = hash.rotate_left(7) ^ f32_canonical_bits(c.color_adjust.1);
+    hash = hash.rotate_left(7) ^ f32_canonical_bits(c.color_adjust.2);
+    let e = &c.effects;
+    hash = hash.rotate_left(7) ^ f32_canonical_bits(e.vignette);
+    hash = hash.rotate_left(7) ^ f32_canonical_bits(e.temperature);
+    hash = hash.rotate_left(7) ^ f32_canonical_bits(e.tint);
+    hash = hash.rotate_left(7) ^ (u8::from(e.chroma_key_enabled) as u64);
+    hash = hash.rotate_left(7) ^ f32_canonical_bits(e.chroma_key_rgb[0]);
+    hash = hash.rotate_left(7) ^ f32_canonical_bits(e.chroma_key_rgb[1]);
+    hash = hash.rotate_left(7) ^ f32_canonical_bits(e.chroma_key_rgb[2]);
+    hash = hash.rotate_left(7) ^ f32_canonical_bits(e.chroma_key_similarity);
+    hash = hash.rotate_left(7) ^ f32_canonical_bits(e.chroma_key_smoothness);
+    hash
 }
 
 #[derive(Clone)]
@@ -69,6 +107,7 @@ impl ResolvedFrameSet {
                     base_rotation_deg: c.base_rotation_deg,
                     opacity: c.opacity,
                     color_adjust: c.color_adjust,
+                    effects: c.effects,
                 }),
                 ResolvedLayer::Transition {
                     left,
@@ -82,6 +121,7 @@ impl ResolvedFrameSet {
                         base_rotation_deg: left.base_rotation_deg,
                         opacity: left.opacity,
                         color_adjust: left.color_adjust,
+                        effects: left.effects,
                     },
                     right: LayerClipInput {
                         frame: &right.frame,
@@ -89,6 +129,7 @@ impl ResolvedFrameSet {
                         base_rotation_deg: right.base_rotation_deg,
                         opacity: right.opacity,
                         color_adjust: right.color_adjust,
+                        effects: right.effects,
                     },
                     progress: *progress,
                     kind: *kind,
@@ -336,7 +377,12 @@ impl PlaybackEngine {
                         ActiveVideoSource::Single { clip, .. } => {
                             set.insert(clip.source);
                             if let Some(asset) = proj.media.get(clip.source)
-                                && self.is_opaque_fullscreen_clip(clip, asset, &proj.settings)
+                                && self.is_opaque_fullscreen_clip(
+                                    clip,
+                                    asset,
+                                    &proj.settings,
+                                    self.playhead,
+                                )
                             {
                                 break;
                             }
@@ -565,7 +611,7 @@ impl PlaybackEngine {
                         needs_decode = true;
                     }
                 }
-                self.is_opaque_fullscreen_clip(clip, asset, &project.settings)
+                self.is_opaque_fullscreen_clip(clip, asset, &project.settings, self.playhead)
             };
             match &layer.source {
                 ActiveVideoSource::Single { clip, .. } => {
@@ -869,5 +915,58 @@ impl Drop for PlaybackEngine {
         if let Some(h) = self.reaper_thread.take() {
             let _ = h.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kadr_core::{ColorInfo, PixelFormat};
+
+    #[test]
+    fn hash_clip_visuals_normalizes_negative_zero() {
+        let frame = Arc::new(VideoFrame {
+            frame_id: 1,
+            width: 16,
+            height: 16,
+            pts: Time::ZERO,
+            format: PixelFormat::Rgba8,
+            color: ColorInfo::default(),
+            planes: Vec::new(),
+        });
+        let pos = ResolvedClip {
+            frame: Arc::clone(&frame),
+            transform: Transform {
+                x: 0.0,
+                y: 0.0,
+                scale_x: 1.0,
+                scale_y: 1.0,
+                rotation_deg: 0.0,
+            },
+            base_rotation_deg: 0,
+            opacity: 1.0,
+            color_adjust: (0.0, 1.0, 1.0),
+            effects: ClipEffectsParams::default(),
+        };
+        let neg = ResolvedClip {
+            frame,
+            transform: Transform {
+                x: -0.0,
+                y: -0.0,
+                scale_x: 1.0,
+                scale_y: 1.0,
+                rotation_deg: -0.0,
+            },
+            base_rotation_deg: 0,
+            opacity: 1.0,
+            color_adjust: (-0.0, 1.0, 1.0),
+            effects: ClipEffectsParams {
+                vignette: -0.0,
+                temperature: -0.0,
+                tint: -0.0,
+                ..ClipEffectsParams::default()
+            },
+        };
+        assert_eq!(hash_clip_visuals(42, &pos), hash_clip_visuals(42, &neg));
     }
 }
