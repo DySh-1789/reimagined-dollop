@@ -494,28 +494,52 @@ pub fn show(
                         playback.step_frames(-1);
                     }
                     let is_playing = matches!(playback.state(), PlaybackState::Playing { .. });
-                    let play_btn = egui::Button::new(
-                        egui::RichText::new(if is_playing { "||" } else { "▶" })
-                            .strong()
-                            .color(if is_playing {
-                                Color32::WHITE
-                            } else {
-                                theme::TEXT_PRIMARY
-                            }),
-                    )
-                    .fill(if is_playing {
-                        theme::ACCENT_BLUE
+                    let play_btn = egui::Button::new("")
+                        .fill(if is_playing {
+                            theme::ACCENT_BLUE
+                        } else {
+                            theme::BG_CARD
+                        })
+                        .min_size(Vec2::new(34.0, 22.0));
+                    let play_resp = ui.add(play_btn).on_hover_text(
+                        lang.t("Play / Pause (Space)", "Воспроизведение / Пауза (Space)"),
+                    );
+                    let icon_col = if is_playing {
+                        Color32::WHITE
                     } else {
-                        theme::BG_CARD
-                    })
-                    .min_size(Vec2::new(34.0, 22.0));
-                    if ui
-                        .add(play_btn)
-                        .on_hover_text(
-                            lang.t("Play / Pause (Space)", "Воспроизведение / Пауза (Space)"),
-                        )
-                        .clicked()
-                    {
+                        theme::TEXT_PRIMARY
+                    };
+                    let c = play_resp.rect.center();
+                    if is_playing {
+                        let bar_w = 2.6;
+                        let bar_h = 10.0;
+                        let gap = 2.6;
+                        ui.painter().rect_filled(
+                            Rect::from_center_size(
+                                Pos2::new(c.x - gap, c.y),
+                                Vec2::new(bar_w, bar_h),
+                            ),
+                            1.0,
+                            icon_col,
+                        );
+                        ui.painter().rect_filled(
+                            Rect::from_center_size(
+                                Pos2::new(c.x + gap, c.y),
+                                Vec2::new(bar_w, bar_h),
+                            ),
+                            1.0,
+                            icon_col,
+                        );
+                    } else {
+                        let tri = vec![
+                            Pos2::new(c.x - 3.5, c.y - 5.2),
+                            Pos2::new(c.x + 5.2, c.y),
+                            Pos2::new(c.x - 3.5, c.y + 5.2),
+                        ];
+                        ui.painter()
+                            .add(egui::Shape::convex_polygon(tri, icon_col, Stroke::NONE));
+                    }
+                    if play_resp.clicked() {
                         playback.toggle_play();
                     }
                     if ui

@@ -20,135 +20,149 @@ pub(super) fn show_top_toolbar_and_ruler(
     let canvas_left = ctx.canvas_left;
     let canvas_w = ctx.canvas_w;
     let full_rect = ctx.full_rect;
-    ui.horizontal(|ui| {
-        ui.allocate_ui(Vec2::new(HEADER_W - 6.0, RULER_H), |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
+    let (row_rect, _) =
+        ui.allocate_exact_size(Vec2::new(full_rect.width(), RULER_H), Sense::hover());
+    let toolbar_rect =
+        Rect::from_min_size(row_rect.min, Vec2::new((HEADER_W - 4.0).max(1.0), RULER_H));
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(toolbar_rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        |ui| {
+            ui.set_clip_rect(toolbar_rect);
+            ui.spacing_mut().item_spacing.x = 2.0;
+            ui.spacing_mut().button_padding = Vec2::new(4.0, 2.0);
+            if ui
+                .small_button("+V")
+                .on_hover_text(lang.t("Add Video Track", "Добавить видеодорожку"))
+                .clicked()
+            {
+                let n = project.timeline.video_tracks.len() + 1;
+                actions.push(AppAction::ExecuteCommand(Box::new(AddTrack::new(
+                    TrackKind::Video,
+                    format!("V{n}"),
+                ))));
+            }
+            if ui
+                .small_button("+A")
+                .on_hover_text(lang.t("Add Audio Track", "Добавить аудиодорожку"))
+                .clicked()
+            {
+                let n = project.timeline.audio_tracks.len() + 1;
+                actions.push(AppAction::ExecuteCommand(Box::new(AddTrack::new(
+                    TrackKind::Audio,
+                    format!("A{n}"),
+                ))));
+            }
+            if ui
+                .small_button("+M")
+                .on_hover_text(lang.t("Add Marker at Playhead (M)", "Добавить маркер (M)"))
+                .clicked()
+            {
+                actions.push(AppAction::AddMarkerAt {
+                    time: playback.playhead(),
+                    clip_id: None,
+                });
+            }
+            ui.separator();
+            for tool in EditTool::ALL {
                 if ui
-                    .small_button("+V")
-                    .on_hover_text(lang.t("Add Video Track", "Добавить видеодорожку"))
+                    .selectable_label(edit_tool == tool, tool.short_label())
+                    .on_hover_text(tool.tooltip(lang))
                     .clicked()
                 {
-                    let n = project.timeline.video_tracks.len() + 1;
-                    actions.push(AppAction::ExecuteCommand(Box::new(AddTrack::new(
-                        TrackKind::Video,
-                        format!("V{n}"),
-                    ))));
+                    actions.push(AppAction::SetEditTool(tool));
                 }
-                if ui
-                    .small_button("+A")
-                    .on_hover_text(lang.t("Add Audio Track", "Добавить аудиодорожку"))
-                    .clicked()
-                {
-                    let n = project.timeline.audio_tracks.len() + 1;
-                    actions.push(AppAction::ExecuteCommand(Box::new(AddTrack::new(
-                        TrackKind::Audio,
-                        format!("A{n}"),
-                    ))));
-                }
-                if ui
-                    .small_button("+M")
-                    .on_hover_text(lang.t("Add Marker at Playhead (M)", "Добавить маркер (M)"))
-                    .clicked()
-                {
-                    actions.push(AppAction::AddMarkerAt {
-                        time: playback.playhead(),
-                        clip_id: None,
-                    });
-                }
-                ui.separator();
-                for tool in EditTool::ALL {
-                    if ui
-                        .selectable_label(edit_tool == tool, tool.short_label())
-                        .on_hover_text(tool.tooltip(lang))
-                        .clicked()
-                    {
-                        actions.push(AppAction::SetEditTool(tool));
-                    }
-                }
-            });
-        });
+            }
+        },
+    );
 
-        let (ruler_rect, ruler_resp) =
-            ui.allocate_exact_size(Vec2::new(canvas_w, RULER_H), Sense::click_and_drag());
+    let ruler_rect = Rect::from_min_size(
+        Pos2::new(canvas_left, row_rect.top()),
+        Vec2::new(canvas_w, RULER_H),
+    );
+    let ruler_resp = ui.interact(
+        ruler_rect,
+        ui.make_persistent_id("timeline_ruler"),
+        Sense::click_and_drag(),
+    );
 
-        // Handle wheel zoom (Ctrl/Cmd+wheel) and horizontal wheel/Shift+wheel/ruler-wheel scroll
-        // before drawing the ruler and before ScrollArea::vertical() consumes wheel deltas.
-        if enabled
-            && state.active_drag.is_none()
-            && state.pan_drag.is_none()
-            && state.hscroll_drag.is_none()
-            && let Some(hover_pos) = ui.ctx().pointer_hover_pos()
-            && full_rect.contains(hover_pos)
-        {
-            let (scroll_delta, zoom_delta, modifiers) =
-                ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta(), i.modifiers));
-            let action = apply_timeline_wheel(
-                state,
-                scroll_delta,
-                zoom_delta,
-                modifiers.command || modifiers.ctrl,
-                modifiers.shift,
-                ruler_rect.contains(hover_pos),
-                hover_pos.x,
-                canvas_left,
-            );
-            match action {
-                WheelAction::Zoomed | WheelAction::ScrolledHorizontal { consumed_all: true } => {
-                    ui.input_mut(|i| i.smooth_scroll_delta = Vec2::ZERO);
-                }
-                WheelAction::ScrolledHorizontal {
-                    consumed_all: false,
-                } => {
-                    ui.input_mut(|i| i.smooth_scroll_delta.x = 0.0);
-                }
-                WheelAction::None => {}
+    // Handle wheel zoom (Ctrl/Cmd+wheel) and horizontal wheel/Shift+wheel/ruler-wheel scroll
+    // before drawing the ruler and before ScrollArea::vertical() consumes wheel deltas.
+    if enabled
+        && state.active_drag.is_none()
+        && state.pan_drag.is_none()
+        && state.hscroll_drag.is_none()
+        && let Some(hover_pos) = ui.ctx().pointer_hover_pos()
+        && full_rect.contains(hover_pos)
+    {
+        let (scroll_delta, zoom_delta, modifiers) =
+            ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta(), i.modifiers));
+        let action = apply_timeline_wheel(
+            state,
+            scroll_delta,
+            zoom_delta,
+            modifiers.command || modifiers.ctrl,
+            modifiers.shift,
+            ruler_rect.contains(hover_pos),
+            hover_pos.x,
+            canvas_left,
+        );
+        match action {
+            WheelAction::Zoomed | WheelAction::ScrolledHorizontal { consumed_all: true } => {
+                ui.input_mut(|i| i.smooth_scroll_delta = Vec2::ZERO);
+            }
+            WheelAction::ScrolledHorizontal {
+                consumed_all: false,
+            } => {
+                ui.input_mut(|i| i.smooth_scroll_delta.x = 0.0);
+            }
+            WheelAction::None => {}
+        }
+    }
+
+    draw_ruler(ui, ruler_rect, project, playback, state, lang, actions);
+
+    let snap_ruler = |raw_s: f64| -> Time {
+        if ui.input(|i| i.modifiers.alt) {
+            return Time::from_secs_f64(raw_s);
+        }
+        let thresh = (8.0 / state.px_per_sec.max(1.0)) as f64;
+        let mut best = raw_s;
+        let mut best_d = thresh;
+        for (mt, _) in project.timeline.resolved_markers() {
+            let ms = mt.as_secs_f64();
+            let d = (raw_s - ms).abs();
+            if d < best_d {
+                best_d = d;
+                best = ms;
             }
         }
+        Time::from_secs_f64(best)
+    };
 
-        draw_ruler(ui, ruler_rect, project, playback, state, lang, actions);
-
-        let snap_ruler = |raw_s: f64| -> Time {
-            if ui.input(|i| i.modifiers.alt) {
-                return Time::from_secs_f64(raw_s);
+    if enabled && state.pan_drag.is_none() && state.hscroll_drag.is_none() {
+        if ruler_resp.drag_started_by(PointerButton::Primary) {
+            playback.begin_scrub();
+            if let Some(pos) = ruler_resp.interact_pointer_pos() {
+                let t = snap_ruler(state.x_to_secs(pos.x, canvas_left));
+                playback.scrub_to(t);
             }
-            let thresh = (8.0 / state.px_per_sec.max(1.0)) as f64;
-            let mut best = raw_s;
-            let mut best_d = thresh;
-            for (mt, _) in project.timeline.resolved_markers() {
-                let ms = mt.as_secs_f64();
-                let d = (raw_s - ms).abs();
-                if d < best_d {
-                    best_d = d;
-                    best = ms;
-                }
+        } else if ruler_resp.dragged_by(PointerButton::Primary) {
+            if let Some(pos) = ruler_resp.interact_pointer_pos() {
+                let t = snap_ruler(state.x_to_secs(pos.x, canvas_left));
+                playback.scrub_to(t);
             }
-            Time::from_secs_f64(best)
-        };
-
-        if enabled && state.pan_drag.is_none() && state.hscroll_drag.is_none() {
-            if ruler_resp.drag_started_by(PointerButton::Primary) {
-                playback.begin_scrub();
-                if let Some(pos) = ruler_resp.interact_pointer_pos() {
-                    let t = snap_ruler(state.x_to_secs(pos.x, canvas_left));
-                    playback.scrub_to(t);
-                }
-            } else if ruler_resp.dragged_by(PointerButton::Primary) {
-                if let Some(pos) = ruler_resp.interact_pointer_pos() {
-                    let t = snap_ruler(state.x_to_secs(pos.x, canvas_left));
-                    playback.scrub_to(t);
-                }
-            } else if ruler_resp.drag_stopped_by(PointerButton::Primary) {
-                playback.end_scrub();
-            } else if ruler_resp.clicked_by(PointerButton::Primary) {
-                playback.pause();
-                if let Some(pos) = ruler_resp.interact_pointer_pos() {
-                    let t = snap_ruler(state.x_to_secs(pos.x, canvas_left));
-                    playback.seek(t);
-                }
+        } else if ruler_resp.drag_stopped_by(PointerButton::Primary) {
+            playback.end_scrub();
+        } else if ruler_resp.clicked_by(PointerButton::Primary) {
+            playback.pause();
+            if let Some(pos) = ruler_resp.interact_pointer_pos() {
+                let t = snap_ruler(state.x_to_secs(pos.x, canvas_left));
+                playback.seek(t);
             }
         }
-    });
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -4,7 +4,7 @@ use crate::dialogs::export::{self, ExportDialogEvent};
 use crate::panels::{self, AppAction};
 use crate::theme;
 use crate::workspace::WorkspacePreset;
-use egui::{Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
+use egui::{Color32, CornerRadius, Margin, Pos2, RichText, Stroke, Vec2};
 use kadr_core::{
     AspectPreset, MarkerColor, MemoryBudgetPreset, Project, RemoveCaption, ReplaceCaptions,
     UpdateMarker, load_project, remove_autosave,
@@ -419,7 +419,7 @@ impl KadrApp {
                                             .show(ui, |ui| {
                                                 for (idx, lbl) in undo_list.iter().rev().enumerate()
                                                 {
-                                                    if ui.button(format!("↶ {lbl}")).clicked() {
+                                                    if ui.button(format!("<- {lbl}")).clicked() {
                                                         undo_steps = idx + 1;
                                                         ui.close();
                                                     }
@@ -442,7 +442,7 @@ impl KadrApp {
                                             .show(ui, |ui| {
                                                 for (idx, lbl) in redo_list.iter().rev().enumerate()
                                                 {
-                                                    if ui.button(format!("↷ {lbl}")).clicked() {
+                                                    if ui.button(format!("-> {lbl}")).clicked() {
                                                         redo_steps = idx + 1;
                                                         ui.close();
                                                     }
@@ -452,35 +452,109 @@ impl KadrApp {
                                 },
                             );
 
-                            if ui
+                            let redo_enabled = self.history.can_redo();
+                            let redo_resp = ui
                                 .add_enabled(
-                                    self.history.can_redo(),
-                                    egui::Button::new("↷").min_size(Vec2::new(24.0, 24.0)),
+                                    redo_enabled,
+                                    egui::Button::new("").min_size(Vec2::new(24.0, 24.0)),
                                 )
                                 .on_hover_text(
                                     self.history
                                         .redo_label()
                                         .unwrap_or(lang.t("Nothing to redo", "Нечего повторять")),
-                                )
-                                .clicked()
+                                );
+                            {
+                                let c = redo_resp.rect.center();
+                                let col = if redo_enabled {
+                                    theme::TEXT_PRIMARY
+                                } else {
+                                    theme::TEXT_MUTED
+                                };
+                                let s = Stroke::new(1.5, col);
+                                ui.painter().line_segment(
+                                    [
+                                        Pos2::new(c.x - 4.5, c.y + 3.0),
+                                        Pos2::new(c.x - 4.5, c.y - 1.5),
+                                    ],
+                                    s,
+                                );
+                                ui.painter().line_segment(
+                                    [
+                                        Pos2::new(c.x - 4.5, c.y - 1.5),
+                                        Pos2::new(c.x + 4.5, c.y - 1.5),
+                                    ],
+                                    s,
+                                );
+                                ui.painter().line_segment(
+                                    [
+                                        Pos2::new(c.x + 1.5, c.y - 4.5),
+                                        Pos2::new(c.x + 4.5, c.y - 1.5),
+                                    ],
+                                    s,
+                                );
+                                ui.painter().line_segment(
+                                    [
+                                        Pos2::new(c.x + 1.5, c.y + 1.5),
+                                        Pos2::new(c.x + 4.5, c.y - 1.5),
+                                    ],
+                                    s,
+                                );
+                            }
+                            if redo_resp.clicked()
                                 && let Ok(true) = self.history.redo(&mut self.project)
                             {
                                 self.sync_after_project_change();
                             }
 
-                            if ui
+                            let undo_enabled = self.history.can_undo();
+                            let undo_resp = ui
                                 .add_enabled(
-                                    self.history.can_undo(),
-                                    egui::Button::new("↶").min_size(Vec2::new(24.0, 24.0)),
+                                    undo_enabled,
+                                    egui::Button::new("").min_size(Vec2::new(24.0, 24.0)),
                                 )
                                 .on_hover_text(
                                     self.history
                                         .undo_label()
                                         .unwrap_or(lang.t("Nothing to undo", "Нечего отменять")),
-                                )
-                                .clicked()
-                                && self.history.undo(&mut self.project)
+                                );
                             {
+                                let c = undo_resp.rect.center();
+                                let col = if undo_enabled {
+                                    theme::TEXT_PRIMARY
+                                } else {
+                                    theme::TEXT_MUTED
+                                };
+                                let s = Stroke::new(1.5, col);
+                                ui.painter().line_segment(
+                                    [
+                                        Pos2::new(c.x + 4.5, c.y + 3.0),
+                                        Pos2::new(c.x + 4.5, c.y - 1.5),
+                                    ],
+                                    s,
+                                );
+                                ui.painter().line_segment(
+                                    [
+                                        Pos2::new(c.x + 4.5, c.y - 1.5),
+                                        Pos2::new(c.x - 4.5, c.y - 1.5),
+                                    ],
+                                    s,
+                                );
+                                ui.painter().line_segment(
+                                    [
+                                        Pos2::new(c.x - 1.5, c.y - 4.5),
+                                        Pos2::new(c.x - 4.5, c.y - 1.5),
+                                    ],
+                                    s,
+                                );
+                                ui.painter().line_segment(
+                                    [
+                                        Pos2::new(c.x - 1.5, c.y + 1.5),
+                                        Pos2::new(c.x - 4.5, c.y - 1.5),
+                                    ],
+                                    s,
+                                );
+                            }
+                            if undo_resp.clicked() && self.history.undo(&mut self.project) {
                                 self.sync_after_project_change();
                             }
 

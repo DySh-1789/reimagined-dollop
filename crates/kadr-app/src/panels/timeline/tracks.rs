@@ -55,16 +55,20 @@ pub(super) fn build_track_rows(
             // Optional compact Titles strip at top when timeline has title overlays (purple 3px stripe)
             if !project.timeline.titles.is_empty() {
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
                     let hdr_resp = ui
-                        .allocate_ui(Vec2::new(HEADER_W - 6.0, TITLE_ROW_H), |ui| {
-                            ui.horizontal_centered(|ui| {
-                                ui.add_space(6.0);
+                        .allocate_ui_with_layout(
+                            Vec2::new(HEADER_W, TITLE_ROW_H),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                ui.add_space(8.0);
                                 ui.colored_label(
                                     theme::ACCENT_PURPLE,
                                     lang.t("T1 Titles", "T1 Титры"),
                                 );
-                            });
-                        })
+                            },
+                        )
                         .response;
                     paint_header_stripe(ui, hdr_resp.rect, theme::ACCENT_PURPLE);
                     let (lane_rect, _) =
@@ -77,16 +81,20 @@ pub(super) fn build_track_rows(
             // Optional compact Captions strip when timeline has subtitles (amber 3px stripe)
             if !project.timeline.captions.is_empty() {
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
                     let hdr_resp = ui
-                        .allocate_ui(Vec2::new(HEADER_W - 6.0, TITLE_ROW_H), |ui| {
-                            ui.horizontal_centered(|ui| {
-                                ui.add_space(6.0);
+                        .allocate_ui_with_layout(
+                            Vec2::new(HEADER_W, TITLE_ROW_H),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                ui.add_space(8.0);
                                 ui.colored_label(
                                     theme::ACCENT_AMBER,
                                     lang.t("CC Captions", "CC Субтитры"),
                                 );
-                            });
-                        })
+                            },
+                        )
                         .response;
                     paint_header_stripe(ui, hdr_resp.rect, theme::ACCENT_AMBER);
                     let (lane_rect, _) =
@@ -98,15 +106,19 @@ pub(super) fn build_track_rows(
 
             let mut build_row = |ui: &mut egui::Ui, trk: &Track| {
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
                     let stripe_col = if trk.kind == TrackKind::Video {
                         theme::ACCENT_BLUE
                     } else {
                         theme::ACCENT_EMERALD
                     };
                     let hdr_resp = ui
-                        .allocate_ui(Vec2::new(HEADER_W - 6.0, TRACK_H), |ui| {
-                            ui.horizontal(|ui| {
-                                ui.add_space(6.0);
+                        .allocate_ui_with_layout(
+                            Vec2::new(HEADER_W, TRACK_H),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                ui.add_space(8.0);
                                 ui.colored_label(stripe_col, &trk.name);
                                 if ui
                                     .selectable_label(trk.muted, "M")
@@ -135,8 +147,8 @@ pub(super) fn build_track_rows(
                                         SetTrackFlags::new(trk.id, None, Some(!trk.locked), None),
                                     )));
                                 }
-                            });
-                        })
+                            },
+                        )
                         .response;
                     paint_header_stripe(ui, hdr_resp.rect, stripe_col);
 

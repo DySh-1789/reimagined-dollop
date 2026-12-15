@@ -416,13 +416,7 @@ impl CommandPaletteState {
         let filtered_cmds: Vec<(PaletteCommand, String, &'static str)> = self
             .filtered_entries()
             .into_iter()
-            .map(|e| {
-                let label = match lang {
-                    Language::En => e.en.clone(),
-                    Language::Ru => e.ru.clone(),
-                };
-                (e.cmd, label, e.shortcut)
-            })
+            .map(|e| (e.cmd, lang.t_str(&e.en, &e.ru).to_string(), e.shortcut))
             .collect();
 
         if filtered_cmds.is_empty() {

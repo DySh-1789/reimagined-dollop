@@ -52,6 +52,14 @@ impl Language {
             Self::Ru => ru,
         }
     }
+
+    #[inline]
+    pub const fn t_str<'a>(self, en: &'a str, ru: &'a str) -> &'a str {
+        match self {
+            Self::En => en,
+            Self::Ru => ru,
+        }
+    }
 }
 
 #[cfg(test)]

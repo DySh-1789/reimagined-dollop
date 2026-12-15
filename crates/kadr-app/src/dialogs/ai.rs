@@ -879,6 +879,26 @@ impl AiDialogState {
                                 });
                         });
 
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.weak(lang.t("Download:", "Скачать:"));
+                            ui.hyperlink_to(
+                                lang.t(
+                                    "whisper.cpp (GitHub Releases)",
+                                    "whisper.cpp (релизы GitHub)",
+                                ),
+                                "https://github.com/ggml-org/whisper.cpp/releases",
+                            );
+                            ui.weak("|");
+                            ui.hyperlink_to(
+                                lang.t(
+                                    "GGML Models (Hugging Face)",
+                                    "Модели GGML (Hugging Face)",
+                                ),
+                                "https://huggingface.co/ggerganov/whisper.cpp/tree/main",
+                            );
+                        });
+
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
                             if is_running {

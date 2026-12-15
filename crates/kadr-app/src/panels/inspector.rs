@@ -120,7 +120,7 @@ fn rgb_wheel_sliders(
             || (rgb[2] - neutral).abs() > 1e-3
         {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button("↺").clicked() {
+                if ui.small_button("R").clicked() {
                     *rgb = [neutral; 3];
                     changed = true;
                 }

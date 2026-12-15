@@ -1,7 +1,7 @@
 use egui::{CursorIcon, PointerButton, Pos2, Rect, Vec2};
 use kadr_core::{ClipId, Project, Time, TrackId, TrackKind, TrimEdge};
 
-pub(super) const HEADER_W: f32 = 166.0;
+pub(super) const HEADER_W: f32 = 236.0;
 pub(super) const RULER_H: f32 = 28.0;
 pub(super) const TRACK_H: f32 = 54.0;
 pub(super) const TRACK_GAP: f32 = 4.0;

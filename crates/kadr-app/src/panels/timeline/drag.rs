@@ -585,7 +585,7 @@ pub(super) fn handle_external_drops(
                         actions.push(AppAction::SetStatus(
                             lang.t(
                                 "Insufficient clip handles for transition — trim edges inward first",
-                                "Недостаточно запаса клипов для перехода — сначала подрежьте края",
+                                "Нет запаса кадров для перехода — слегка подрежьте края клипов на стыке",
                             )
                             .into(),
                         ));

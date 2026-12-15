@@ -95,7 +95,7 @@ pub fn section_card(
                     let btn_col = if modified { TEXT_PRIMARY } else { TEXT_MUTED };
                     let mut btn = ui.add_enabled(
                         modified,
-                        egui::Button::new(RichText::new("↺").size(11.5).color(btn_col))
+                        egui::Button::new(RichText::new("R").size(10.5).strong().color(btn_col))
                             .frame(false)
                             .min_size(Vec2::new(18.0, 18.0)),
                     );

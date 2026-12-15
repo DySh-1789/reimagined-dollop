@@ -112,7 +112,16 @@ pub fn show(
     tctx.visible_canvas_rect = visible_canvas_rect;
     let painter = ui.painter().with_clip_rect(visible_canvas_rect);
 
-    // 3. Paint track backgrounds, titles/captions strips, clips, waveforms, thumbnails, markers, and transitions
+    // 3a. Register empty-canvas hit target BEFORE clips/titles/transitions so foreground items win egui hit-testing
+    let bg_resp = enabled.then(|| {
+        ui.interact(
+            visible_canvas_rect,
+            ui.make_persistent_id("timeline_empty_canvas"),
+            Sense::click_and_drag(),
+        )
+    });
+
+    // 3b. Paint track backgrounds, titles/captions strips, clips, waveforms, thumbnails, markers, and transitions
     let mut active_snap_secs = state.active_snap_secs();
     let (rendered_clip_rects, any_clip_interacted) = tracks::paint_and_interact_tracks(
         ui,
@@ -125,13 +134,8 @@ pub fn show(
         actions,
     );
 
-    // 3b. Empty-canvas interactions: Marquee box multi-selection, RMB menu & external drops
-    if enabled {
-        let bg_resp = ui.interact(
-            visible_canvas_rect,
-            ui.make_persistent_id("timeline_empty_canvas"),
-            Sense::click_and_drag(),
-        );
+    // 3c. Empty-canvas interactions: Marquee box multi-selection, RMB menu & external drops
+    if let Some(bg_resp) = bg_resp {
         drag::handle_marquee_selection(
             &bg_resp,
             &painter,

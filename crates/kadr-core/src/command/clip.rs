@@ -611,7 +611,7 @@ pub struct ClipPropsSnapshot {
 }
 
 impl ClipPropsSnapshot {
-    pub fn from_clip(clip: &crate::clip::Clip) -> Self {
+    pub fn from_clip(clip: &Clip) -> Self {
         Self {
             transform: clip.transform,
             opacity: clip.opacity,
