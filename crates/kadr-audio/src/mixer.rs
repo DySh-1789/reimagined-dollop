@@ -190,7 +190,7 @@ fn sample_resampled_stereo<S: PcmSample>(
 }
 
 #[inline]
-fn eval_fade_gain(
+fn eval_transition_fade_gain(
     sample_pos: f64,
     left_fade: Option<(f64, f64, f64)>,
     right_fade: Option<(f64, f64, f64)>,
@@ -338,8 +338,8 @@ fn try_linearize_fades(
     {
         return None;
     }
-    let g0 = eval_fade_gain(block_s0, left_fade, right_fade);
-    let g1 = eval_fade_gain(block_s1_last, left_fade, right_fade);
+    let g0 = eval_transition_fade_gain(block_s0, left_fade, right_fade);
+    let g1 = eval_transition_fade_gain(block_s1_last, left_fade, right_fade);
     Some((g0, g1))
 }
 
@@ -363,8 +363,32 @@ fn eval_clip_block_gain(
     }
 }
 
+/// Returns `true` when clip-level fade-in or fade-out overlaps `[i_lo..i_hi)`.
+#[inline]
+fn clip_fade_overlaps_range(
+    clip: &kadr_core::Clip,
+    dsp: &kadr_core::ClipAudioDsp,
+    start_frame: u64,
+    i_lo: usize,
+    i_hi: usize,
+    sr: f64,
+) -> bool {
+    if !dsp.has_fades() || i_lo >= i_hi {
+        return false;
+    }
+    let t_lo = kadr_core::Time::from_secs_f64((start_frame + i_lo as u64) as f64 / sr);
+    let t_hi = kadr_core::Time::from_secs_f64((start_frame + (i_hi - 1) as u64) as f64 / sr);
+    let local_lo = t_lo - clip.timeline_start;
+    let local_hi = t_hi - clip.timeline_start;
+    let in_fade_in = dsp.fade_in > kadr_core::Time::ZERO && local_lo < dsp.fade_in;
+    let in_fade_out = dsp.fade_out > kadr_core::Time::ZERO
+        && kadr_core::Time(clip.duration.0.saturating_sub(local_hi.0)) < dsp.fade_out;
+    in_fade_in || in_fade_out
+}
+
 /// Mixes `[start_frame .. start_frame + frame_count)` of `timeline` into `out_interleaved`
-/// (`len == frame_count * 2`) with sample-accurate clip bounds, gain/pan, and transition crossfades.
+/// (`len == frame_count * 2`) with sample-accurate clip bounds, gain/pan, clip DSP (EQ,
+/// dynamics, cosine fade-in/out), and transition crossfades.
 pub fn render_timeline_audio_block<'a, S, F>(
     timeline: &kadr_core::Timeline,
     sample_rate: u32,
@@ -385,6 +409,9 @@ pub fn render_timeline_audio_block<'a, S, F>(
     let block_t0 = kadr_core::Time::from_secs_f64(start_frame as f64 / sr);
     let block_t1 = kadr_core::Time::from_secs_f64((start_frame + frame_count as u64) as f64 / sr);
     let inv_n = 1.0 / frame_count as f32;
+
+    // Lazily allocated only if at least one active clip has EQ or dynamics enabled (0 allocs on fast path).
+    let mut dsp_scratch: Vec<f32> = Vec::new();
 
     for trk in timeline.audible_audio_tracks() {
         let max_tr_pad = trk
@@ -495,9 +522,63 @@ pub fn render_timeline_audio_block<'a, S, F>(
                 })
                 .filter(|&(rs, re, _)| block_s1 > rs && block_s0 < re);
 
-            if (src_step - 1.0).abs() < 1e-9 {
-                if !has_gain_ramp {
-                    if left_fade.is_none() && right_fade.is_none() {
+            let dsp = clip.audio_dsp();
+            let needs_dsp = dsp.has_eq() || dsp.has_dynamics();
+            let clip_fade_active =
+                clip_fade_overlaps_range(clip, &dsp, start_frame, i_lo, i_hi, sr);
+
+            {
+                let dst: &mut [f32] = if needs_dsp {
+                    let needed_out = frame_count * 2;
+                    if dsp_scratch.len() < needed_out {
+                        dsp_scratch.resize(needed_out, 0.0);
+                    }
+                    dsp_scratch[i_lo * 2..i_hi * 2].fill(0.0);
+                    &mut dsp_scratch[..needed_out]
+                } else {
+                    &mut out_interleaved[..frame_count * 2]
+                };
+
+                let mut mixed_fast = false;
+                if !clip_fade_active && (src_step - 1.0).abs() < 1e-9 {
+                    if !has_gain_ramp {
+                        if left_fade.is_none() && right_fade.is_none() {
+                            mix_clip_unit_speed(
+                                pcm,
+                                pcm_frames,
+                                src_base,
+                                start_frame,
+                                i_lo,
+                                i_hi,
+                                gain_l,
+                                gain_r,
+                                None,
+                                dst,
+                            );
+                            mixed_fast = true;
+                        } else if let Some(endpoints) = try_linearize_fades(
+                            block_s0,
+                            (start_frame + (i_hi - 1) as u64) as f64,
+                            left_fade,
+                            right_fade,
+                        ) {
+                            mix_clip_unit_speed(
+                                pcm,
+                                pcm_frames,
+                                src_base,
+                                start_frame,
+                                i_lo,
+                                i_hi,
+                                gain_l,
+                                gain_r,
+                                Some(endpoints),
+                                dst,
+                            );
+                            mixed_fast = true;
+                        }
+                    } else if left_fade.is_none() && right_fade.is_none() {
+                        let g_lo = gain_start + gain_delta * (i_lo as f32 * inv_n);
+                        let g_hi = gain_start + gain_delta * ((i_hi - 1) as f32 * inv_n);
                         mix_clip_unit_speed(
                             pcm,
                             pcm_frames,
@@ -505,80 +586,76 @@ pub fn render_timeline_audio_block<'a, S, F>(
                             start_frame,
                             i_lo,
                             i_hi,
-                            gain_l,
-                            gain_r,
-                            None,
-                            out_interleaved,
+                            pan_l,
+                            pan_r,
+                            Some((g_lo, g_hi)),
+                            dst,
                         );
-                        continue;
+                        mixed_fast = true;
                     }
-                    if let Some(endpoints) = try_linearize_fades(
-                        block_s0,
-                        (start_frame + (i_hi - 1) as u64) as f64,
-                        left_fade,
-                        right_fade,
-                    ) {
-                        mix_clip_unit_speed(
-                            pcm,
-                            pcm_frames,
-                            src_base,
-                            start_frame,
-                            i_lo,
-                            i_hi,
-                            gain_l,
-                            gain_r,
-                            Some(endpoints),
-                            out_interleaved,
-                        );
-                        continue;
+                }
+
+                if !mixed_fast {
+                    if has_gain_ramp || clip_fade_active {
+                        for i in i_lo..i_hi {
+                            let sample_pos = (start_frame + i as u64) as f64;
+                            let src_f = src_base + sample_pos * src_step;
+                            if src_f < 0.0 || src_f >= pcm_frames as f64 {
+                                continue;
+                            }
+                            let g = if has_gain_ramp {
+                                gain_start + gain_delta * (i as f32 * inv_n)
+                            } else {
+                                gain_start
+                            };
+                            let clip_fade = if clip_fade_active {
+                                let local_t = kadr_core::Time::from_secs_f64(sample_pos / sr)
+                                    - clip.timeline_start;
+                                crate::dsp::eval_fade_gain(
+                                    local_t,
+                                    clip.duration,
+                                    dsp.fade_in,
+                                    dsp.fade_out,
+                                )
+                            } else {
+                                1.0
+                            };
+                            let scale = g
+                                * clip_fade
+                                * eval_transition_fade_gain(sample_pos, left_fade, right_fade);
+                            let (l, r) = sample_resampled_stereo(pcm, pcm_frames, src_f, src_step);
+
+                            let out_i = i * 2;
+                            dst[out_i] += l * pan_l * scale;
+                            dst[out_i + 1] += r * pan_r * scale;
+                        }
+                    } else {
+                        for i in i_lo..i_hi {
+                            let sample_pos = (start_frame + i as u64) as f64;
+                            let src_f = src_base + sample_pos * src_step;
+                            if src_f < 0.0 || src_f >= pcm_frames as f64 {
+                                continue;
+                            }
+                            let xfade =
+                                eval_transition_fade_gain(sample_pos, left_fade, right_fade);
+                            let (l, r) = sample_resampled_stereo(pcm, pcm_frames, src_f, src_step);
+
+                            let out_i = i * 2;
+                            dst[out_i] += l * gain_l * xfade;
+                            dst[out_i + 1] += r * gain_r * xfade;
+                        }
                     }
-                } else if left_fade.is_none() && right_fade.is_none() {
-                    let g_lo = gain_start + gain_delta * (i_lo as f32 * inv_n);
-                    let g_hi = gain_start + gain_delta * ((i_hi - 1) as f32 * inv_n);
-                    mix_clip_unit_speed(
-                        pcm,
-                        pcm_frames,
-                        src_base,
-                        start_frame,
-                        i_lo,
-                        i_hi,
-                        pan_l,
-                        pan_r,
-                        Some((g_lo, g_hi)),
-                        out_interleaved,
-                    );
-                    continue;
                 }
             }
 
-            if has_gain_ramp {
-                for i in i_lo..i_hi {
-                    let sample_pos = (start_frame + i as u64) as f64;
-                    let src_f = src_base + sample_pos * src_step;
-                    if src_f < 0.0 || src_f >= pcm_frames as f64 {
-                        continue;
-                    }
-                    let g = gain_start + gain_delta * (i as f32 * inv_n);
-                    let scale = g * eval_fade_gain(sample_pos, left_fade, right_fade);
-                    let (l, r) = sample_resampled_stereo(pcm, pcm_frames, src_f, src_step);
-
-                    let out_i = i * 2;
-                    out_interleaved[out_i] += l * pan_l * scale;
-                    out_interleaved[out_i + 1] += r * pan_r * scale;
-                }
-            } else {
-                for i in i_lo..i_hi {
-                    let sample_pos = (start_frame + i as u64) as f64;
-                    let src_f = src_base + sample_pos * src_step;
-                    if src_f < 0.0 || src_f >= pcm_frames as f64 {
-                        continue;
-                    }
-                    let xfade = eval_fade_gain(sample_pos, left_fade, right_fade);
-                    let (l, r) = sample_resampled_stereo(pcm, pcm_frames, src_f, src_step);
-
-                    let out_i = i * 2;
-                    out_interleaved[out_i] += l * gain_l * xfade;
-                    out_interleaved[out_i + 1] += r * gain_r * xfade;
+            if needs_dsp {
+                let slice = &mut dsp_scratch[i_lo * 2..i_hi * 2];
+                crate::dsp::process_block_dsp(slice, sample_rate, &dsp);
+                for (out_s, &dsp_s) in out_interleaved[i_lo * 2..i_hi * 2]
+                    .iter_mut()
+                    .zip(slice.iter())
+                {
+                    *out_s += dsp_s;
                 }
             }
         }
@@ -615,6 +692,9 @@ pub fn render_timeline_audio_block_streaming<F>(
     let block_t0 = kadr_core::Time::from_secs_f64(start_frame as f64 / sr);
     let block_t1 = kadr_core::Time::from_secs_f64((start_frame + frame_count as u64) as f64 / sr);
     let inv_n = 1.0 / frame_count as f32;
+
+    // Lazily allocated only if at least one active clip has EQ or dynamics enabled (0 allocs on fast path).
+    let mut dsp_scratch: Vec<f32> = Vec::new();
 
     for trk in timeline.audible_audio_tracks() {
         let max_tr_pad = trk
@@ -738,10 +818,64 @@ pub fn render_timeline_audio_block_streaming<F>(
                 })
                 .filter(|&(rs, re, _)| block_s1 > rs && block_s0 < re);
 
-            if (src_step - 1.0).abs() < 1e-9 {
-                let src_base_rel = src_base - s_min as f64;
-                if !has_gain_ramp {
-                    if left_fade.is_none() && right_fade.is_none() {
+            let dsp = clip.audio_dsp();
+            let needs_dsp = dsp.has_eq() || dsp.has_dynamics();
+            let clip_fade_active =
+                clip_fade_overlaps_range(clip, &dsp, start_frame, i_lo, i_hi, sr);
+
+            {
+                let dst: &mut [f32] = if needs_dsp {
+                    let needed_out = frame_count * 2;
+                    if dsp_scratch.len() < needed_out {
+                        dsp_scratch.resize(needed_out, 0.0);
+                    }
+                    dsp_scratch[i_lo * 2..i_hi * 2].fill(0.0);
+                    &mut dsp_scratch[..needed_out]
+                } else {
+                    &mut out_interleaved[..frame_count * 2]
+                };
+
+                let mut mixed_fast = false;
+                if !clip_fade_active && (src_step - 1.0).abs() < 1e-9 {
+                    let src_base_rel = src_base - s_min as f64;
+                    if !has_gain_ramp {
+                        if left_fade.is_none() && right_fade.is_none() {
+                            mix_clip_unit_speed(
+                                win_buf,
+                                win_frames,
+                                src_base_rel,
+                                start_frame,
+                                i_lo,
+                                i_hi,
+                                gain_l,
+                                gain_r,
+                                None,
+                                dst,
+                            );
+                            mixed_fast = true;
+                        } else if let Some(endpoints) = try_linearize_fades(
+                            block_s0,
+                            (start_frame + (i_hi - 1) as u64) as f64,
+                            left_fade,
+                            right_fade,
+                        ) {
+                            mix_clip_unit_speed(
+                                win_buf,
+                                win_frames,
+                                src_base_rel,
+                                start_frame,
+                                i_lo,
+                                i_hi,
+                                gain_l,
+                                gain_r,
+                                Some(endpoints),
+                                dst,
+                            );
+                            mixed_fast = true;
+                        }
+                    } else if left_fade.is_none() && right_fade.is_none() {
+                        let g_lo = gain_start + gain_delta * (i_lo as f32 * inv_n);
+                        let g_hi = gain_start + gain_delta * ((i_hi - 1) as f32 * inv_n);
                         mix_clip_unit_speed(
                             win_buf,
                             win_frames,
@@ -749,82 +883,80 @@ pub fn render_timeline_audio_block_streaming<F>(
                             start_frame,
                             i_lo,
                             i_hi,
-                            gain_l,
-                            gain_r,
-                            None,
-                            out_interleaved,
+                            pan_l,
+                            pan_r,
+                            Some((g_lo, g_hi)),
+                            dst,
                         );
-                        continue;
+                        mixed_fast = true;
                     }
-                    if let Some(endpoints) = try_linearize_fades(
-                        block_s0,
-                        (start_frame + (i_hi - 1) as u64) as f64,
-                        left_fade,
-                        right_fade,
-                    ) {
-                        mix_clip_unit_speed(
-                            win_buf,
-                            win_frames,
-                            src_base_rel,
-                            start_frame,
-                            i_lo,
-                            i_hi,
-                            gain_l,
-                            gain_r,
-                            Some(endpoints),
-                            out_interleaved,
-                        );
-                        continue;
+                }
+
+                if !mixed_fast {
+                    if has_gain_ramp || clip_fade_active {
+                        for i in i_lo..i_hi {
+                            let sample_pos = (start_frame + i as u64) as f64;
+                            let src_f = src_base + sample_pos * src_step;
+                            let rel_f = src_f - s_min as f64;
+                            if rel_f < 0.0 || rel_f >= win_frames as f64 {
+                                continue;
+                            }
+                            let g = if has_gain_ramp {
+                                gain_start + gain_delta * (i as f32 * inv_n)
+                            } else {
+                                gain_start
+                            };
+                            let clip_fade = if clip_fade_active {
+                                let local_t = kadr_core::Time::from_secs_f64(sample_pos / sr)
+                                    - clip.timeline_start;
+                                crate::dsp::eval_fade_gain(
+                                    local_t,
+                                    clip.duration,
+                                    dsp.fade_in,
+                                    dsp.fade_out,
+                                )
+                            } else {
+                                1.0
+                            };
+                            let scale = g
+                                * clip_fade
+                                * eval_transition_fade_gain(sample_pos, left_fade, right_fade);
+                            let (l, r) =
+                                sample_resampled_stereo(win_buf, win_frames, rel_f, src_step);
+
+                            let out_i = i * 2;
+                            dst[out_i] += l * pan_l * scale;
+                            dst[out_i + 1] += r * pan_r * scale;
+                        }
+                    } else {
+                        for i in i_lo..i_hi {
+                            let sample_pos = (start_frame + i as u64) as f64;
+                            let src_f = src_base + sample_pos * src_step;
+                            let rel_f = src_f - s_min as f64;
+                            if rel_f < 0.0 || rel_f >= win_frames as f64 {
+                                continue;
+                            }
+                            let xfade =
+                                eval_transition_fade_gain(sample_pos, left_fade, right_fade);
+                            let (l, r) =
+                                sample_resampled_stereo(win_buf, win_frames, rel_f, src_step);
+
+                            let out_i = i * 2;
+                            dst[out_i] += l * gain_l * xfade;
+                            dst[out_i + 1] += r * gain_r * xfade;
+                        }
                     }
-                } else if left_fade.is_none() && right_fade.is_none() {
-                    let g_lo = gain_start + gain_delta * (i_lo as f32 * inv_n);
-                    let g_hi = gain_start + gain_delta * ((i_hi - 1) as f32 * inv_n);
-                    mix_clip_unit_speed(
-                        win_buf,
-                        win_frames,
-                        src_base_rel,
-                        start_frame,
-                        i_lo,
-                        i_hi,
-                        pan_l,
-                        pan_r,
-                        Some((g_lo, g_hi)),
-                        out_interleaved,
-                    );
-                    continue;
                 }
             }
 
-            if has_gain_ramp {
-                for i in i_lo..i_hi {
-                    let sample_pos = (start_frame + i as u64) as f64;
-                    let src_f = src_base + sample_pos * src_step;
-                    let rel_f = src_f - s_min as f64;
-                    if rel_f < 0.0 || rel_f >= win_frames as f64 {
-                        continue;
-                    }
-                    let g = gain_start + gain_delta * (i as f32 * inv_n);
-                    let scale = g * eval_fade_gain(sample_pos, left_fade, right_fade);
-                    let (l, r) = sample_resampled_stereo(win_buf, win_frames, rel_f, src_step);
-
-                    let out_i = i * 2;
-                    out_interleaved[out_i] += l * pan_l * scale;
-                    out_interleaved[out_i + 1] += r * pan_r * scale;
-                }
-            } else {
-                for i in i_lo..i_hi {
-                    let sample_pos = (start_frame + i as u64) as f64;
-                    let src_f = src_base + sample_pos * src_step;
-                    let rel_f = src_f - s_min as f64;
-                    if rel_f < 0.0 || rel_f >= win_frames as f64 {
-                        continue;
-                    }
-                    let xfade = eval_fade_gain(sample_pos, left_fade, right_fade);
-                    let (l, r) = sample_resampled_stereo(win_buf, win_frames, rel_f, src_step);
-
-                    let out_i = i * 2;
-                    out_interleaved[out_i] += l * gain_l * xfade;
-                    out_interleaved[out_i + 1] += r * gain_r * xfade;
+            if needs_dsp {
+                let slice = &mut dsp_scratch[i_lo * 2..i_hi * 2];
+                crate::dsp::process_block_dsp(slice, sample_rate, &dsp);
+                for (out_s, &dsp_s) in out_interleaved[i_lo * 2..i_hi * 2]
+                    .iter_mut()
+                    .zip(slice.iter())
+                {
+                    *out_s += dsp_s;
                 }
             }
         }

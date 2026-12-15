@@ -4,7 +4,8 @@ use crate::readback::YuvReadback;
 use crate::upload::{FrameUploader, UploadedFrame};
 use crate::wgpu;
 use kadr_core::{
-    ClipEffectsParams, ColorRange, ColorSpace, PixelFormat, Transform, TransitionKind, VideoFrame,
+    BlendMode, ClipEffectsParams, ColorRange, ColorSpace, PixelFormat, Transform, TransitionKind,
+    VideoFrame,
 };
 use std::collections::HashMap;
 
@@ -22,6 +23,113 @@ const ADDITIVE_BLEND: wgpu::BlendState = wgpu::BlendState {
         operation: wgpu::BlendOperation::Add,
     },
 };
+
+const BLEND_MODE_COUNT: usize = 7;
+
+fn blend_state_for_mode(mode: BlendMode) -> wgpu::BlendState {
+    let alpha_over = wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::One,
+        dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+        operation: wgpu::BlendOperation::Add,
+    };
+    match mode {
+        BlendMode::Normal => wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
+        BlendMode::Multiply => wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::Dst,
+                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: alpha_over,
+        },
+        BlendMode::Screen => wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::OneMinusDst,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: alpha_over,
+        },
+        BlendMode::Overlay => wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::Dst,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: alpha_over,
+        },
+        BlendMode::Add => wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: alpha_over,
+        },
+        BlendMode::Darken => wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Min,
+            },
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Max,
+            },
+        },
+        BlendMode::Lighten => wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Max,
+            },
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Max,
+            },
+        },
+    }
+}
+
+fn create_blend_pipelines(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    target_format: wgpu::TextureFormat,
+) -> [wgpu::RenderPipeline; BLEND_MODE_COUNT] {
+    let modes = [
+        (BlendMode::Normal, "comp_pipe_normal"),
+        (BlendMode::Multiply, "comp_pipe_multiply"),
+        (BlendMode::Screen, "comp_pipe_screen"),
+        (BlendMode::Overlay, "comp_pipe_overlay"),
+        (BlendMode::Add, "comp_pipe_add"),
+        (BlendMode::Darken, "comp_pipe_darken"),
+        (BlendMode::Lighten, "comp_pipe_lighten"),
+    ];
+    modes.map(|(mode, label)| {
+        debug_assert_eq!(mode.to_u32() as usize, {
+            match mode {
+                BlendMode::Normal => 0,
+                BlendMode::Multiply => 1,
+                BlendMode::Screen => 2,
+                BlendMode::Overlay => 3,
+                BlendMode::Add => 4,
+                BlendMode::Darken => 5,
+                BlendMode::Lighten => 6,
+            }
+        });
+        create_fullscreen_pipeline(
+            device,
+            label,
+            layout,
+            shader,
+            target_format,
+            blend_state_for_mode(mode),
+        )
+    })
+}
 
 #[derive(Clone, Debug)]
 pub struct LayerClipInput<'a> {
@@ -197,7 +305,10 @@ fn create_canvas_target(
 }
 
 enum CanvasDraw {
-    Comp(wgpu::BindGroup),
+    Comp {
+        bg: wgpu::BindGroup,
+        blend: BlendMode,
+    },
     BlitTrA(wgpu::BindGroup),
 }
 
@@ -211,8 +322,9 @@ pub struct Compositor {
     blit_shader: wgpu::ShaderModule,
     comp_bgl: wgpu::BindGroupLayout,
     comp_pl: wgpu::PipelineLayout,
-    comp_pipe: wgpu::RenderPipeline,
-    /// Additive premultiplied composite pipeline used for 1-target CrossDissolve (`A*(1-t) + B*t`).
+    /// Per-`BlendMode` composite pipelines indexed by `BlendMode::to_u32()` (`0..=6`).
+    comp_blend_pipes: [wgpu::RenderPipeline; BLEND_MODE_COUNT],
+    /// Additive premultiplied composite pipeline used for 1-target CrossDissolve/ZoomIn (`A*(1-t) + B*t`).
     comp_add_pipe: wgpu::RenderPipeline,
 
     present_bgl: wgpu::BindGroupLayout,
@@ -306,14 +418,8 @@ impl Compositor {
             bind_group_layouts: &[Some(&comp_bgl)],
             immediate_size: 0,
         });
-        let comp_pipe = create_fullscreen_pipeline(
-            device,
-            "comp_pipe",
-            &comp_pl,
-            &comp_shader,
-            target_format,
-            wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
-        );
+        let comp_blend_pipes =
+            create_blend_pipelines(device, &comp_pl, &comp_shader, target_format);
         let comp_add_pipe = create_fullscreen_pipeline(
             device,
             "comp_add_pipe",
@@ -365,7 +471,7 @@ impl Compositor {
             blit_shader,
             comp_bgl,
             comp_pl,
-            comp_pipe,
+            comp_blend_pipes,
             comp_add_pipe,
             present_bgl,
             present_pl,
@@ -420,14 +526,8 @@ impl Compositor {
         self.precision = effective;
         let target_format = effective.texture_format();
         let device = &self.ctx.device;
-        self.comp_pipe = create_fullscreen_pipeline(
-            device,
-            "comp_pipe",
-            &self.comp_pl,
-            &self.comp_shader,
-            target_format,
-            wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
-        );
+        self.comp_blend_pipes =
+            create_blend_pipelines(device, &self.comp_pl, &self.comp_shader, target_format);
         self.comp_add_pipe = create_fullscreen_pipeline(
             device,
             "comp_add_pipe",
@@ -625,6 +725,11 @@ impl Compositor {
         }
     }
 
+    fn pipeline_for_blend(&self, blend: BlendMode) -> &wgpu::RenderPipeline {
+        let idx = (blend.to_u32() as usize).min(self.comp_blend_pipes.len() - 1);
+        &self.comp_blend_pipes[idx]
+    }
+
     fn flush_canvas_draws(
         &self,
         enc: &mut wgpu::CommandEncoder,
@@ -655,8 +760,8 @@ impl Compositor {
         });
         for draw in draws.drain(..) {
             match draw {
-                CanvasDraw::Comp(bg) => {
-                    pass.set_pipeline(&self.comp_pipe);
+                CanvasDraw::Comp { bg, blend } => {
+                    pass.set_pipeline(self.pipeline_for_blend(blend));
                     pass.set_bind_group(0, &bg, &[]);
                     pass.draw(0..6, 0..1);
                 }
@@ -689,13 +794,16 @@ impl Compositor {
             match layer {
                 RenderLayer::Single(clip) => {
                     let bg = self.prepare_clip_bind_group(w, h, clip, 1.0);
-                    pending_draws.push(CanvasDraw::Comp(bg));
+                    pending_draws.push(CanvasDraw::Comp {
+                        bg,
+                        blend: clip.effects.blend_mode,
+                    });
                 }
                 RenderLayer::Transition {
                     left,
                     right,
                     progress,
-                    kind: TransitionKind::CrossDissolve,
+                    kind,
                 } => {
                     // If an earlier transition in this same frame already queued a blit from tr_a,
                     // flush the canvas pass first so tr_a can be safely reused.
@@ -703,39 +811,119 @@ impl Compositor {
                         self.flush_canvas_draws(enc, &mut pending_draws, &mut canvas_cleared);
                     }
 
-                    let t = progress.clamp(0.0, 1.0);
+                    let t = finite_clamp(*progress, 0.0, 1.0, 0.0);
                     self.ensure_transition_target(w, h);
-                    let left_bg = self.prepare_clip_bind_group(w, h, left, 1.0 - t);
-                    let right_bg = self.prepare_clip_bind_group(w, h, right, t);
 
-                    // Single RenderPass on tr_a: left*(1-t) + additive right*t = mix(left, right, t)
-                    if let (Some(tr_a), Some(tr_a_bg)) = (&self.tr_a, &self.tr_a_bg) {
-                        {
-                            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                                label: Some("transition_scratch_pass"),
-                                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                                    view: &tr_a.view,
-                                    depth_slice: None,
-                                    resolve_target: None,
-                                    ops: wgpu::Operations {
-                                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                                        store: wgpu::StoreOp::Store,
-                                    },
-                                })],
-                                depth_stencil_attachment: None,
-                                occlusion_query_set: None,
-                                timestamp_writes: None,
-                                multiview_mask: None,
-                            });
-                            pass.set_pipeline(&self.comp_pipe);
-                            pass.set_bind_group(0, &left_bg, &[]);
-                            pass.draw(0..6, 0..1);
-
-                            pass.set_pipeline(&self.comp_add_pipe);
-                            pass.set_bind_group(0, &right_bg, &[]);
-                            pass.draw(0..6, 0..1);
+                    match *kind {
+                        TransitionKind::CrossDissolve => {
+                            let left_bg = self.prepare_clip_bind_group(w, h, left, 1.0 - t);
+                            let right_bg = self.prepare_clip_bind_group(w, h, right, t);
+                            self.encode_transition_pass(
+                                enc,
+                                wgpu::Color::TRANSPARENT,
+                                Some(&left_bg),
+                                Some((&right_bg, true)),
+                            );
                         }
+                        TransitionKind::DipToBlack => {
+                            let active_bg = if t < 0.5 {
+                                self.prepare_clip_bind_group(w, h, left, 1.0 - 2.0 * t)
+                            } else {
+                                self.prepare_clip_bind_group(w, h, right, 2.0 * t - 1.0)
+                            };
+                            self.encode_transition_pass(
+                                enc,
+                                wgpu::Color::BLACK,
+                                Some(&active_bg),
+                                None,
+                            );
+                        }
+                        TransitionKind::DipToWhite => {
+                            let boost = 1.0 - (2.0 * t - 1.0).abs();
+                            let mut active = if t < 0.5 { left.clone() } else { right.clone() };
+                            let base_brightness =
+                                finite_clamp(active.color_adjust.0, -1.0, 1.0, 0.0);
+                            // Push brightness smoothly toward +1.0 at midpoint (pure white)
+                            active.color_adjust.0 = base_brightness * (1.0 - boost) + boost;
+                            let active_bg = self.prepare_clip_bind_group(w, h, &active, 1.0);
+                            let bg_rgb = boost as f64;
+                            self.encode_transition_pass(
+                                enc,
+                                wgpu::Color {
+                                    r: bg_rgb,
+                                    g: bg_rgb,
+                                    b: bg_rgb,
+                                    a: 1.0,
+                                },
+                                Some(&active_bg),
+                                None,
+                            );
+                        }
+                        TransitionKind::WipeLeft
+                        | TransitionKind::WipeRight
+                        | TransitionKind::WipeUp
+                        | TransitionKind::WipeDown => {
+                            let left_bg = self.prepare_clip_bind_group(w, h, left, 1.0);
+                            let mut right_wiped = right.clone();
+                            right_wiped.effects.crop_left =
+                                finite_clamp(right_wiped.effects.crop_left, 0.0, 1.0, 0.0);
+                            right_wiped.effects.crop_right =
+                                finite_clamp(right_wiped.effects.crop_right, 0.0, 1.0, 0.0);
+                            right_wiped.effects.crop_top =
+                                finite_clamp(right_wiped.effects.crop_top, 0.0, 1.0, 0.0);
+                            right_wiped.effects.crop_bottom =
+                                finite_clamp(right_wiped.effects.crop_bottom, 0.0, 1.0, 0.0);
+                            let reveal_crop = 1.0 - t;
+                            match *kind {
+                                TransitionKind::WipeLeft => {
+                                    right_wiped.effects.crop_right =
+                                        right_wiped.effects.crop_right.max(reveal_crop);
+                                }
+                                TransitionKind::WipeRight => {
+                                    right_wiped.effects.crop_left =
+                                        right_wiped.effects.crop_left.max(reveal_crop);
+                                }
+                                TransitionKind::WipeUp => {
+                                    right_wiped.effects.crop_bottom =
+                                        right_wiped.effects.crop_bottom.max(reveal_crop);
+                                }
+                                TransitionKind::WipeDown => {
+                                    right_wiped.effects.crop_top =
+                                        right_wiped.effects.crop_top.max(reveal_crop);
+                                }
+                                _ => {}
+                            }
+                            let right_visible = right_wiped.effects.crop_left
+                                + right_wiped.effects.crop_right
+                                < 1.0
+                                && right_wiped.effects.crop_top + right_wiped.effects.crop_bottom
+                                    < 1.0;
+                            let right_bg = right_visible
+                                .then(|| self.prepare_clip_bind_group(w, h, &right_wiped, 1.0));
+                            self.encode_transition_pass(
+                                enc,
+                                wgpu::Color::TRANSPARENT,
+                                Some(&left_bg),
+                                right_bg.as_ref().map(|bg| (bg, false)),
+                            );
+                        }
+                        TransitionKind::ZoomIn => {
+                            let left_bg = self.prepare_clip_bind_group(w, h, left, 1.0 - t);
+                            let mut right_zoomed = right.clone();
+                            let scale_mul = 0.65 + 0.35 * t;
+                            right_zoomed.transform.scale_x *= scale_mul;
+                            right_zoomed.transform.scale_y *= scale_mul;
+                            let right_bg = self.prepare_clip_bind_group(w, h, &right_zoomed, t);
+                            self.encode_transition_pass(
+                                enc,
+                                wgpu::Color::TRANSPARENT,
+                                Some(&left_bg),
+                                Some((&right_bg, true)),
+                            );
+                        }
+                    }
 
+                    if let Some(tr_a_bg) = &self.tr_a_bg {
                         pending_draws.push(CanvasDraw::BlitTrA(tr_a_bg.clone()));
                         tr_a_in_pending = true;
                     }
@@ -745,6 +933,49 @@ impl Compositor {
 
         if !pending_draws.is_empty() || !canvas_cleared {
             self.flush_canvas_draws(enc, &mut pending_draws, &mut canvas_cleared);
+        }
+    }
+
+    fn encode_transition_pass(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        clear_color: wgpu::Color,
+        first_bg: Option<&wgpu::BindGroup>,
+        second_bg: Option<(&wgpu::BindGroup, bool)>,
+    ) {
+        let Some(tr_a) = &self.tr_a else {
+            return;
+        };
+        let normal_pipe = self.pipeline_for_blend(BlendMode::Normal);
+        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("transition_scratch_pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &tr_a.view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(clear_color),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            occlusion_query_set: None,
+            timestamp_writes: None,
+            multiview_mask: None,
+        });
+        if let Some(bg) = first_bg {
+            pass.set_pipeline(normal_pipe);
+            pass.set_bind_group(0, bg, &[]);
+            pass.draw(0..6, 0..1);
+        }
+        if let Some((bg, additive)) = second_bg {
+            pass.set_pipeline(if additive {
+                &self.comp_add_pipe
+            } else {
+                normal_pipe
+            });
+            pass.set_bind_group(0, bg, &[]);
+            pass.draw(0..6, 0..1);
         }
     }
 
@@ -879,12 +1110,20 @@ impl Compositor {
             self.uploader
                 .upload(&self.ctx.device, &self.ctx.queue, clip.frame);
         let (brightness, contrast, saturation) = clip.color_adjust;
+        let flip_flags =
+            (u32::from(clip.effects.flip_h) | (u32::from(clip.effects.flip_v) << 1)) as f32;
         let u = LayerUniform {
             canvas_size: [canvas_w as f32, canvas_h as f32],
             source_size: [uploaded.width as f32, uploaded.height as f32],
-            offset: [clip.transform.x, clip.transform.y],
-            scale: [clip.transform.scale_x, clip.transform.scale_y],
-            rotation_rad: clip.transform.rotation_deg.to_radians(),
+            offset: [
+                finite_or(clip.transform.x, 0.0),
+                finite_or(clip.transform.y, 0.0),
+            ],
+            scale: [
+                finite_or(clip.transform.scale_x, 1.0),
+                finite_or(clip.transform.scale_y, 1.0),
+            ],
+            rotation_rad: finite_or(clip.transform.rotation_deg, 0.0).to_radians(),
             opacity: (finite_clamp(clip.opacity, 0.0, 1.0, 1.0)
                 * finite_clamp(opacity_mul, 0.0, 1.0, 1.0))
             .clamp(0.0, 1.0),
@@ -922,6 +1161,36 @@ impl Compositor {
                     0.0
                 },
                 0.0,
+                0.0,
+            ],
+            crop: [
+                finite_clamp(clip.effects.crop_left, 0.0, 1.0, 0.0),
+                finite_clamp(clip.effects.crop_right, 0.0, 1.0, 0.0),
+                finite_clamp(clip.effects.crop_top, 0.0, 1.0, 0.0),
+                finite_clamp(clip.effects.crop_bottom, 0.0, 1.0, 0.0),
+            ],
+            grade_misc: [
+                finite_clamp(clip.effects.hue_shift_deg, -360.0, 360.0, 0.0).to_radians(),
+                finite_clamp(clip.effects.blur_radius, 0.0, 4.0, 0.0),
+                finite_clamp(clip.effects.sharpen_amount, 0.0, 4.0, 0.0),
+                0.0,
+            ],
+            lift_flip: [
+                finite_clamp(clip.effects.lift[0], -1.0, 1.0, 0.0),
+                finite_clamp(clip.effects.lift[1], -1.0, 1.0, 0.0),
+                finite_clamp(clip.effects.lift[2], -1.0, 1.0, 0.0),
+                flip_flags,
+            ],
+            gamma_pad: [
+                finite_clamp(clip.effects.gamma[0], 0.2, 3.0, 1.0),
+                finite_clamp(clip.effects.gamma[1], 0.2, 3.0, 1.0),
+                finite_clamp(clip.effects.gamma[2], 0.2, 3.0, 1.0),
+                0.0,
+            ],
+            gain_pad: [
+                finite_clamp(clip.effects.gain[0], 0.0, 4.0, 1.0),
+                finite_clamp(clip.effects.gain[1], 0.0, 4.0, 1.0),
+                finite_clamp(clip.effects.gain[2], 0.0, 4.0, 1.0),
                 0.0,
             ],
         };
@@ -984,6 +1253,11 @@ impl Compositor {
         }
         bg
     }
+}
+
+#[inline]
+fn finite_or(v: f32, fallback: f32) -> f32 {
+    if v.is_finite() { v } else { fallback }
 }
 
 #[inline]

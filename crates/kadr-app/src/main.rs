@@ -9,6 +9,7 @@ mod i18n;
 mod media_workers;
 mod panels;
 mod shortcuts;
+mod theme;
 mod workspace;
 
 use app::{CliOptions, KadrApp};

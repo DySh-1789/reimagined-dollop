@@ -2,10 +2,11 @@ use super::KadrApp;
 use crate::dialogs::ai::AiDialogAction;
 use crate::dialogs::export::{self, ExportDialogEvent};
 use crate::panels::{self, AppAction};
+use crate::theme;
 use crate::workspace::WorkspacePreset;
-use egui::Color32;
+use egui::{Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
 use kadr_core::{
-    MarkerColor, MemoryBudgetPreset, Project, Rational, RemoveCaption, ReplaceCaptions,
+    AspectPreset, MarkerColor, MemoryBudgetPreset, Project, RemoveCaption, ReplaceCaptions,
     UpdateMarker, load_project, remove_autosave,
 };
 use kadr_media::ProxyStatus;
@@ -22,250 +23,549 @@ impl KadrApp {
     ) {
         let lang = self.lang;
         egui::Panel::top("top_bar")
+            .exact_size(36.0)
             .frame(
-                egui::Frame::side_top_panel(&ctx.global_style())
-                    .fill(Color32::from_rgb(20, 22, 27)),
+                egui::Frame::NONE
+                    .fill(theme::BG_PANEL)
+                    .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+                    .inner_margin(Margin::symmetric(10, 4)),
             )
             .show(ui, |ui| {
                 ui.add_enabled_ui(!ui_locked, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.strong(
-                            egui::RichText::new("KADR").color(Color32::from_rgb(56, 189, 248)),
-                        );
-                        ui.separator();
-                        if ui.button(lang.t("New", "Новый")).clicked() {
-                            self.session.join_autosave();
-                            remove_autosave(self.session.project_path.as_deref());
-                            self.reset_project_state(ctx, Project::new("Untitled"), None);
-                            self.set_status(lang.t("New project created", "Создан новый проект"));
-                        }
-                        if ui.button(lang.t("Open", "Открыть")).clicked() {
-                            self.open_project_dialog(ctx);
-                        }
-                        if ui.button(lang.t("Save", "Сохранить")).clicked() {
-                            let _ = self.save_current_project(false);
-                        }
-                        if ui.button(lang.t("Import", "Импорт")).clicked() {
-                            actions.push(AppAction::OpenImportDialog);
-                        }
-                        ui.separator();
-                        if ui
-                            .add_enabled(
-                                self.history.can_undo(),
-                                egui::Button::new(lang.t("Undo", "Отмена")),
-                            )
-                            .on_hover_text(
-                                self.history
-                                    .undo_label()
-                                    .unwrap_or(lang.t("Nothing to undo", "Нечего отменять")),
-                            )
-                            .clicked()
-                            && self.history.undo(&mut self.project)
-                        {
-                            self.sync_after_project_change();
-                        }
-                        if ui
-                            .add_enabled(
-                                self.history.can_redo(),
-                                egui::Button::new(lang.t("Redo", "Повтор")),
-                            )
-                            .on_hover_text(
-                                self.history
-                                    .redo_label()
-                                    .unwrap_or(lang.t("Nothing to redo", "Нечего повторять")),
-                            )
-                            .clicked()
-                            && let Ok(true) = self.history.redo(&mut self.project)
-                        {
-                            self.sync_after_project_change();
-                        }
-                        if ui
-                            .button(lang.t("Split", "Разрез"))
-                            .on_hover_text(
-                                lang.t("Split at Playhead (S)", "Разрезать под курсором (S)"),
-                            )
-                            .clicked()
-                        {
-                            self.split_selected_or_under_playhead();
-                        }
-                        ui.separator();
+                    let full_rect = ui.available_rect_before_wrap();
+                    let mut undo_steps = 0usize;
+                    let mut redo_steps = 0usize;
 
-                        // Workspace presets: Edit / Color / Audio / Export
-                        for preset in WorkspacePreset::ALL {
+                    ui.horizontal_centered(|ui| {
+                        // Left: Brand + File / Edit menus + project name + dirty dot + format badge
+                        ui.label(
+                            RichText::new("KADR")
+                                .strong()
+                                .size(12.5)
+                                .color(theme::ACCENT_BLUE),
+                        );
+
+                        ui.menu_button(lang.t("File", "Файл"), |ui| {
+                            ui.set_min_width(210.0);
+                            if ui.button(lang.t("New Project", "Новый проект")).clicked()
+                            {
+                                self.session.join_autosave();
+                                remove_autosave(self.session.project_path.as_deref());
+                                self.reset_project_state(ctx, Project::new("Untitled"), None);
+                                self.set_status(
+                                    lang.t("New project created", "Создан новый проект"),
+                                );
+                                ui.close();
+                            }
                             if ui
-                                .selectable_label(self.workspace == preset, preset.label(lang))
+                                .button(lang.t("Open...  (Ctrl+O)", "Открыть...  (Ctrl+O)"))
                                 .clicked()
                             {
-                                self.workspace = preset;
-                                if preset == WorkspacePreset::Export
-                                    && !export_running
-                                    && self.dialogs.export_dialog.is_none()
-                                {
-                                    self.open_export_dialog();
-                                }
+                                self.open_project_dialog(ctx);
+                                ui.close();
                             }
-                        }
-                        ui.separator();
-
-                        let seq_label = format!(
-                            "{}x{} · {:.0}fps",
-                            self.project.settings.width,
-                            self.project.settings.height,
-                            self.project.settings.fps.as_f64()
-                        );
-                        egui::ComboBox::from_id_salt("seq_preset")
-                            .width(116.0)
-                            .selected_text(seq_label)
-                            .show_ui(ui, |ui| {
-                                for (label, w, h, fps) in [
-                                    ("1080p 30fps", 1920, 1080, Rational::fps(30, 1)),
-                                    ("1080p 60fps", 1920, 1080, Rational::fps(60, 1)),
-                                    ("4K 30fps", 3840, 2160, Rational::fps(30, 1)),
-                                    ("720p 30fps", 1280, 720, Rational::fps(30, 1)),
-                                    (
-                                        "Vertical 9:16 (1080x1920)",
-                                        1080,
-                                        1920,
-                                        Rational::fps(30, 1),
-                                    ),
-                                ] {
-                                    if ui.selectable_label(false, label).clicked() {
-                                        self.project.settings.width = w;
-                                        self.project.settings.height = h;
-                                        self.project.settings.fps = fps;
-                                        self.viewport.last_rendered_hash = u64::MAX;
-                                        self.viewport.last_rendered_rev = u64::MAX;
-                                        self.mark_dirty();
-                                        self.playback.sync_project(&self.project);
-                                    }
-                                }
-                            });
-
-                        let mut chosen_preset = self.perf.memory_preset;
-                        egui::ComboBox::from_id_salt("ram_budget")
-                            .width(96.0)
-                            .selected_text(format!("RAM: {}", self.perf.memory_preset.short_label()))
-                            .show_ui(ui, |ui| {
-                                for p in MemoryBudgetPreset::all() {
-                                    ui.selectable_value(&mut chosen_preset, p, p.label());
-                                }
-                            })
-                            .response
-                            .on_hover_text(lang.t(
-                                "Cache & decoder worker memory budget",
-                                "Лимит памяти кэша и декодеров",
-                            ));
-                        if chosen_preset != self.perf.memory_preset {
-                            self.apply_memory_preset(ctx, chosen_preset);
-                        }
-
-                        let mut vram_8bit = self.perf.compact_vram;
-                        let supports_16f = self.compositor.context().supports_rgba16float;
-                        if ui
-                            .add_enabled(
-                                supports_16f,
-                                egui::Checkbox::new(&mut vram_8bit, "8-bit"),
-                            )
-                            .on_hover_text(if supports_16f {
-                                lang.t(
-                                    "Use Rgba8UnormSrgb render targets (halves VRAM for <=2 GB iGPUs)",
-                                    "8-битный рендер (вдвое меньше VRAM для iGPU <=2 ГБ)",
-                                )
-                            } else {
-                                lang.t(
-                                    "Adapter lacks float16 filtering; 8-bit VRAM mode active",
-                                    "GPU не поддерживает float16; активен режим 8-bit VRAM",
-                                )
-                            })
-                            .changed()
-                        {
-                            self.set_compact_vram(ctx, vram_8bit);
-                        }
-
-                        if ui
-                            .selectable_label(
-                                self.perf.use_proxies,
-                                lang.t("Proxies", "Прокси"),
-                            )
-                            .on_hover_text(lang.t(
-                                "Use generated editing proxies during playback (export always uses originals)",
-                                "Использовать прокси при монтаже (экспорт всегда рендерит оригиналы)",
-                            ))
-                            .clicked()
-                        {
-                            self.set_use_proxies(!self.perf.use_proxies);
-                        }
-
-                        let hw_label = format!("HW: {}", self.playback.active_hw_backend().label());
-                        if ui
-                            .selectable_label(self.perf.hw_decode_enabled, hw_label)
-                            .on_hover_text(lang.t(
-                                "Toggle hardware video decoding (D3D11VA / VAAPI / CUDA / VideoToolbox with CPU fallback)",
-                                "Аппаратное декодирование видео (D3D11VA / VAAPI / CUDA / VideoToolbox с откатом на CPU)",
-                            ))
-                            .clicked()
-                        {
-                            self.set_hw_decode(!self.perf.hw_decode_enabled);
-                        }
-
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .button(lang.t("Save  (Ctrl+S)", "Сохранить  (Ctrl+S)"))
+                                .clicked()
+                            {
+                                let _ = self.save_current_project(false);
+                                ui.close();
+                            }
+                            if ui
+                                .button(lang.t("Save As...", "Сохранить как..."))
+                                .clicked()
+                            {
+                                let _ = self.save_current_project(true);
+                                ui.close();
+                            }
+                            ui.separator();
                             if ui
                                 .button(
-                                    egui::RichText::new(lang.t("Export MP4", "Экспорт MP4"))
-                                        .strong(),
+                                    lang.t(
+                                        "Import Media...  (Ctrl+I)",
+                                        "Импорт медиа...  (Ctrl+I)",
+                                    ),
                                 )
                                 .clicked()
-                                && !export_running
+                            {
+                                actions.push(AppAction::OpenImportDialog);
+                                ui.close();
+                            }
+                            if ui
+                                .add_enabled(
+                                    !export_running,
+                                    egui::Button::new(
+                                        lang.t("Export...  (Ctrl+E)", "Экспорт...  (Ctrl+E)"),
+                                    ),
+                                )
+                                .clicked()
                             {
                                 self.open_export_dialog();
+                                ui.close();
                             }
+                            ui.separator();
+                            ui.menu_button(
+                                lang.t("Performance & Engine", "Производительность"),
+                                |ui| {
+                                    ui.set_min_width(220.0);
+                                    let mut chosen_preset = self.perf.memory_preset;
+                                    ui.label(
+                                        RichText::new(lang.t("RAM Budget", "Лимит ОЗУ"))
+                                            .small()
+                                            .color(theme::TEXT_MUTED),
+                                    );
+                                    for p in MemoryBudgetPreset::all() {
+                                        ui.selectable_value(&mut chosen_preset, p, p.label());
+                                    }
+                                    if chosen_preset != self.perf.memory_preset {
+                                        self.apply_memory_preset(ctx, chosen_preset);
+                                    }
+                                    ui.separator();
+                                    let mut vram_8bit = self.perf.compact_vram;
+                                    let supports_16f =
+                                        self.compositor.context().supports_rgba16float;
+                                    if ui
+                                        .add_enabled(
+                                            supports_16f,
+                                            egui::Checkbox::new(
+                                                &mut vram_8bit,
+                                                lang.t(
+                                                    "8-bit VRAM (Compact)",
+                                                    "8-бит VRAM (экономный)",
+                                                ),
+                                            ),
+                                        )
+                                        .changed()
+                                    {
+                                        self.set_compact_vram(ctx, vram_8bit);
+                                    }
+                                    let mut proxies = self.perf.use_proxies;
+                                    if ui
+                                        .checkbox(
+                                            &mut proxies,
+                                            lang.t("Use Editing Proxies", "Использовать прокси"),
+                                        )
+                                        .changed()
+                                    {
+                                        self.set_use_proxies(proxies);
+                                    }
+                                    let mut hw_dec = self.perf.hw_decode_enabled;
+                                    let hw_label = format!(
+                                        "{} ({})",
+                                        lang.t("HW Decode", "HW декодер"),
+                                        self.playback.active_hw_backend().label()
+                                    );
+                                    if ui.checkbox(&mut hw_dec, hw_label).changed() {
+                                        self.set_hw_decode(hw_dec);
+                                    }
+                                },
+                            );
                             if ui
-                                .selectable_label(
-                                    self.dialogs.ai_dialog.open,
-                                    lang.t("AI & Captions", "AI и субтитры"),
-                                )
-                                .on_hover_text(lang.t(
-                                    "Open AI Studio (Whisper subtitles, background removal, SRT/VTT)",
-                                    "Открыть AI-модели и субтитры (Whisper, удаление фона, SRT/VTT)",
-                                ))
-                                .clicked()
-                            {
-                                actions.push(AppAction::OpenAiDialog);
-                            }
-                            if ui
-                                .button(lang.short_label())
-                                .on_hover_text(format!(
-                                    "{}: {} — {}",
+                                .button(format!(
+                                    "{}: {} -> {}",
                                     lang.t("Language", "Язык"),
-                                    lang.display_name(),
-                                    lang.t(
-                                        "click to switch EN / RU",
-                                        "нажмите для переключения EN / RU"
-                                    )
+                                    lang.short_label(),
+                                    lang.toggle().short_label()
                                 ))
                                 .clicked()
                             {
                                 self.lang = self.lang.toggle();
+                                ui.close();
+                            }
+                        });
+
+                        ui.menu_button(lang.t("Edit", "Правка"), |ui| {
+                            ui.set_min_width(210.0);
+                            if ui
+                                .add_enabled(
+                                    self.history.can_undo(),
+                                    egui::Button::new(
+                                        lang.t("Undo  (Ctrl+Z)", "Отменить  (Ctrl+Z)"),
+                                    ),
+                                )
+                                .clicked()
+                            {
+                                if self.history.undo(&mut self.project) {
+                                    self.sync_after_project_change();
+                                }
+                                ui.close();
                             }
                             if ui
-                                .button("Cmd")
+                                .add_enabled(
+                                    self.history.can_redo(),
+                                    egui::Button::new(
+                                        lang.t("Redo  (Ctrl+Shift+Z)", "Повторить  (Ctrl+Shift+Z)"),
+                                    ),
+                                )
+                                .clicked()
+                            {
+                                if let Ok(true) = self.history.redo(&mut self.project) {
+                                    self.sync_after_project_change();
+                                }
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui
+                                .button(
+                                    lang.t("Split at Playhead  (S)", "Разрезать под курсором  (S)"),
+                                )
+                                .clicked()
+                            {
+                                self.split_selected_or_under_playhead();
+                                ui.close();
+                            }
+                            if ui
+                                .button(lang.t("Copy  (Ctrl+C)", "Копировать  (Ctrl+C)"))
+                                .clicked()
+                            {
+                                actions.push(AppAction::CopySelected);
+                                ui.close();
+                            }
+                            if ui
+                                .button(lang.t("Paste  (Ctrl+V)", "Вставить  (Ctrl+V)"))
+                                .clicked()
+                            {
+                                actions.push(AppAction::PasteAt(None));
+                                ui.close();
+                            }
+                            if ui
+                                .button(
+                                    lang.t(
+                                        "Copy Attributes  (Ctrl+Shift+C)",
+                                        "Копировать атрибуты",
+                                    ),
+                                )
+                                .clicked()
+                            {
+                                actions.push(AppAction::CopyClipAttributes);
+                                ui.close();
+                            }
+                            if ui
+                                .add_enabled(
+                                    self.attr_clipboard.is_some(),
+                                    egui::Button::new(lang.t(
+                                        "Paste Attributes  (Ctrl+Shift+V)",
+                                        "Вставить атрибуты",
+                                    )),
+                                )
+                                .clicked()
+                            {
+                                actions.push(AppAction::PasteClipAttributes);
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui
+                                .button(lang.t("Delete  (Del)", "Удалить  (Del)"))
+                                .clicked()
+                            {
+                                actions.push(AppAction::DeleteSelected);
+                                ui.close();
+                            }
+                            if ui
+                                .button(lang.t("Ripple Delete  (Shift+Del)", "Удалить со сдвигом"))
+                                .clicked()
+                            {
+                                actions.push(AppAction::RippleDeleteSelected);
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui
+                                .button(
+                                    lang.t(
+                                        "AI Studio & Smart Audio...",
+                                        "AI-студия и умное аудио...",
+                                    ),
+                                )
+                                .clicked()
+                            {
+                                actions.push(AppAction::OpenAiDialog);
+                                ui.close();
+                            }
+                        });
+
+                        ui.separator();
+
+                        // Project name (truncated so it never collides with center tabs) + amber dirty dot
+                        ui.add_sized(
+                            Vec2::new(120.0_f32.min(full_rect.width() * 0.14).max(60.0), 20.0),
+                            egui::Label::new(
+                                RichText::new(&self.project.name)
+                                    .size(12.0)
+                                    .color(theme::TEXT_PRIMARY),
+                            )
+                            .truncate(),
+                        );
+                        if self.session.unsaved_changes {
+                            ui.label(
+                                RichText::new("•")
+                                    .strong()
+                                    .size(14.0)
+                                    .color(theme::ACCENT_AMBER),
+                            )
+                            .on_hover_text(
+                                lang.t("Unsaved changes", "Есть несохранённые изменения"),
+                            );
+                        }
+
+                        // Clickable aspect/resolution badge (e.g. 16:9 · 1080p)
+                        let cur_dims = (self.project.settings.width, self.project.settings.height);
+                        let badge_text = format_aspect_badge(cur_dims.0, cur_dims.1);
+                        ui.menu_button(
+                            RichText::new(badge_text)
+                                .size(11.0)
+                                .color(theme::TEXT_MUTED),
+                            |ui| {
+                                ui.set_min_width(180.0);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{}x{} · {:.0} fps",
+                                        cur_dims.0,
+                                        cur_dims.1,
+                                        self.project.settings.fps.as_f64()
+                                    ))
+                                    .small()
+                                    .color(theme::TEXT_MUTED),
+                                );
+                                ui.separator();
+                                for preset in AspectPreset::ALL {
+                                    let is_cur = preset.dimensions() == cur_dims;
+                                    if ui.selectable_label(is_cur, preset.name()).clicked() {
+                                        actions.push(AppAction::ApplyAspectPreset(preset));
+                                        ui.close();
+                                    }
+                                }
+                            },
+                        );
+
+                        // Inline workspace switcher fallback on narrow windows (< 960px)
+                        if full_rect.width() < 960.0 {
+                            ui.separator();
+                            let mut inline_ws: Option<WorkspacePreset> = None;
+                            egui::ComboBox::from_id_salt("narrow_workspace_combo")
+                                .width(92.0)
+                                .selected_text(self.workspace.label(lang))
+                                .show_ui(ui, |ui| {
+                                    for preset in WorkspacePreset::ALL {
+                                        if ui
+                                            .selectable_label(
+                                                self.workspace == preset,
+                                                preset.label(lang),
+                                            )
+                                            .clicked()
+                                        {
+                                            inline_ws = Some(preset);
+                                        }
+                                    }
+                                });
+                            if let Some(preset) = inline_ws {
+                                self.set_workspace(preset);
+                            }
+                        }
+
+                        // Right section: Export CTA + Undo/Redo + History + Ctrl+K pill
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let export_btn = egui::Button::new(
+                                RichText::new(lang.t("Export", "Экспорт"))
+                                    .strong()
+                                    .size(11.5)
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(theme::ACCENT_BLUE)
+                            .stroke(Stroke::new(1.0, theme::ACCENT_BLUE))
+                            .corner_radius(CornerRadius::same(4))
+                            .min_size(Vec2::new(66.0, 24.0));
+                            if ui
+                                .add_enabled(!export_running, export_btn)
                                 .on_hover_text(lang.t(
-                                    "Command Palette (Ctrl+Shift+P)",
-                                    "Палитра команд (Ctrl+Shift+P)",
+                                    "Export Video / Audio (Ctrl+E)",
+                                    "Экспорт видео / аудио (Ctrl+E)",
                                 ))
                                 .clicked()
                             {
-                                self.dialogs.command_palette.open_fresh();
+                                self.open_export_dialog();
                             }
-                            if let Some((msg, when)) = &self.viewport.status_msg {
-                                if when.elapsed() < Duration::from_secs(5) {
-                                    ui.colored_label(Color32::from_rgb(250, 204, 21), msg);
-                                } else {
-                                    self.viewport.status_msg = None;
-                                }
+
+                            // History dropdown
+                            ui.menu_button(
+                                RichText::new(lang.t("History", "История"))
+                                    .size(11.0)
+                                    .color(theme::TEXT_MUTED),
+                                |ui| {
+                                    ui.set_min_width(220.0);
+                                    let undo_list: Vec<String> = self
+                                        .history
+                                        .undo_labels()
+                                        .into_iter()
+                                        .map(str::to_string)
+                                        .collect();
+                                    let redo_list: Vec<String> = self
+                                        .history
+                                        .redo_labels()
+                                        .into_iter()
+                                        .map(str::to_string)
+                                        .collect();
+
+                                    ui.strong(format!(
+                                        "{} ({})",
+                                        lang.t("Undo Stack", "Стек отмены"),
+                                        undo_list.len()
+                                    ));
+                                    if undo_list.is_empty() {
+                                        ui.weak(lang.t("Empty", "Пусто"));
+                                    } else {
+                                        egui::ScrollArea::vertical()
+                                            .id_salt("history_undo_scroll")
+                                            .max_height(150.0)
+                                            .show(ui, |ui| {
+                                                for (idx, lbl) in undo_list.iter().rev().enumerate()
+                                                {
+                                                    if ui.button(format!("↶ {lbl}")).clicked() {
+                                                        undo_steps = idx + 1;
+                                                        ui.close();
+                                                    }
+                                                }
+                                            });
+                                    }
+
+                                    ui.separator();
+                                    ui.strong(format!(
+                                        "{} ({})",
+                                        lang.t("Redo Stack", "Стек повтора"),
+                                        redo_list.len()
+                                    ));
+                                    if redo_list.is_empty() {
+                                        ui.weak(lang.t("Empty", "Пусто"));
+                                    } else {
+                                        egui::ScrollArea::vertical()
+                                            .id_salt("history_redo_scroll")
+                                            .max_height(120.0)
+                                            .show(ui, |ui| {
+                                                for (idx, lbl) in redo_list.iter().rev().enumerate()
+                                                {
+                                                    if ui.button(format!("↷ {lbl}")).clicked() {
+                                                        redo_steps = idx + 1;
+                                                        ui.close();
+                                                    }
+                                                }
+                                            });
+                                    }
+                                },
+                            );
+
+                            if ui
+                                .add_enabled(
+                                    self.history.can_redo(),
+                                    egui::Button::new("↷").min_size(Vec2::new(24.0, 24.0)),
+                                )
+                                .on_hover_text(
+                                    self.history
+                                        .redo_label()
+                                        .unwrap_or(lang.t("Nothing to redo", "Нечего повторять")),
+                                )
+                                .clicked()
+                                && let Ok(true) = self.history.redo(&mut self.project)
+                            {
+                                self.sync_after_project_change();
+                            }
+
+                            if ui
+                                .add_enabled(
+                                    self.history.can_undo(),
+                                    egui::Button::new("↶").min_size(Vec2::new(24.0, 24.0)),
+                                )
+                                .on_hover_text(
+                                    self.history
+                                        .undo_label()
+                                        .unwrap_or(lang.t("Nothing to undo", "Нечего отменять")),
+                                )
+                                .clicked()
+                                && self.history.undo(&mut self.project)
+                            {
+                                self.sync_after_project_change();
+                            }
+
+                            if theme::pill_toggle(
+                                ui,
+                                "Ctrl+K",
+                                self.dialogs.command_palette.open,
+                                theme::ACCENT_BLUE,
+                            )
+                            .on_hover_text(
+                                lang.t("Command Palette (Ctrl+K)", "Палитра команд (Ctrl+K)"),
+                            )
+                            .clicked()
+                            {
+                                self.dialogs.command_palette.open_fresh();
                             }
                         });
                     });
+
+                    // Center: 4 segmented workspace tabs (Edit | Color | Audio | Titles & AI)
+                    let mut chosen_ws: Option<WorkspacePreset> = None;
+                    if full_rect.width() >= 960.0 {
+                        let center_w = 360.0_f32.min((full_rect.width() * 0.38).max(240.0));
+                        let center_rect = egui::Rect::from_center_size(
+                            full_rect.center(),
+                            Vec2::new(center_w, full_rect.height()),
+                        );
+                        ui.scope_builder(egui::UiBuilder::new().max_rect(center_rect), |ui| {
+                            ui.with_layout(
+                                egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
+                                |ui| {
+                                    egui::Frame::NONE
+                                        .fill(theme::BG_CARD)
+                                        .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+                                        .corner_radius(CornerRadius::same(6))
+                                        .inner_margin(Margin::same(2))
+                                        .show(ui, |ui| {
+                                            ui.spacing_mut().item_spacing.x = 2.0;
+                                            ui.horizontal(|ui| {
+                                                for preset in WorkspacePreset::ALL {
+                                                    if theme::tab_button(
+                                                        ui,
+                                                        preset.label(lang),
+                                                        self.workspace == preset,
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        chosen_ws = Some(preset);
+                                                    }
+                                                }
+                                            });
+                                        });
+                                },
+                            );
+                        });
+                    }
+                    if let Some(preset) = chosen_ws {
+                        self.set_workspace(preset);
+                    }
+
+                    if undo_steps > 0 {
+                        let mut changed = false;
+                        for _ in 0..undo_steps {
+                            if self.history.undo(&mut self.project) {
+                                changed = true;
+                            } else {
+                                break;
+                            }
+                        }
+                        if changed {
+                            self.sync_after_project_change();
+                        }
+                    } else if redo_steps > 0 {
+                        let mut changed = false;
+                        for _ in 0..redo_steps {
+                            if let Ok(true) = self.history.redo(&mut self.project) {
+                                changed = true;
+                            } else {
+                                break;
+                            }
+                        }
+                        if changed {
+                            self.sync_after_project_change();
+                        }
+                    }
                 });
             });
     }
@@ -286,10 +586,7 @@ impl KadrApp {
             .min_size(timeline_min_h)
             .max_size(timeline_max_h)
             .show_separator_line(true)
-            .frame(
-                egui::Frame::side_top_panel(&ctx.global_style())
-                    .fill(Color32::from_rgb(18, 20, 25)),
-            )
+            .frame(egui::Frame::side_top_panel(&ctx.global_style()).fill(theme::BG_PANEL))
             .show(ui, |ui| {
                 ui.add_enabled_ui(!ui_locked, |ui| {
                     panels::timeline::show(
@@ -301,6 +598,7 @@ impl KadrApp {
                         &self.media_caches.missing_media,
                         &self.selected_clips,
                         self.selected_transition,
+                        self.selected_title,
                         self.edit_tool,
                         self.lang,
                         &mut self.timeline_state,
@@ -328,10 +626,7 @@ impl KadrApp {
                 .resizable(true)
                 .default_size(270.0)
                 .min_size(200.0)
-                .frame(
-                    egui::Frame::side_top_panel(&ctx.global_style())
-                        .fill(Color32::from_rgb(22, 24, 30)),
-                )
+                .frame(egui::Frame::side_top_panel(&ctx.global_style()).fill(theme::BG_PANEL))
                 .show(ui, |ui| {
                     ui.add_enabled_ui(!ui_locked, |ui| {
                         panels::media_pool::show(
@@ -355,12 +650,9 @@ impl KadrApp {
         if self.workspace.show_inspector() {
             egui::Panel::right("inspector_panel")
                 .resizable(true)
-                .default_size(265.0)
-                .min_size(200.0)
-                .frame(
-                    egui::Frame::side_top_panel(&ctx.global_style())
-                        .fill(Color32::from_rgb(22, 24, 30)),
-                )
+                .default_size(275.0)
+                .min_size(210.0)
+                .frame(egui::Frame::side_top_panel(&ctx.global_style()).fill(theme::BG_PANEL))
                 .show(ui, |ui| {
                     ui.add_enabled_ui(!ui_locked, |ui| {
                         panels::inspector::show(
@@ -370,7 +662,9 @@ impl KadrApp {
                             &self.selected_clips,
                             primary_selected,
                             self.selected_transition,
-                            self.workspace,
+                            self.selected_title,
+                            self.attr_clipboard.is_some(),
+                            &mut self.ui_panels.inspector_tab,
                             self.lang,
                             actions,
                         );
@@ -391,7 +685,7 @@ impl KadrApp {
                 .exact_size(meter_w)
                 .frame(
                     egui::Frame::side_top_panel(&ctx.global_style())
-                        .fill(Color32::from_rgb(18, 20, 25))
+                        .fill(theme::BG_PANEL)
                         .inner_margin(egui::Margin::symmetric(4, 6)),
                 )
                 .show(ui, |ui| {
@@ -399,13 +693,11 @@ impl KadrApp {
                 });
         }
 
-        // Center GPU Preview (with interactive Transform Gizmos & Safe Margins)
+        // Center GPU Preview (with Transform Gizmos, Safe Margins, Rule of Thirds, Titles & Bypass)
         let mut desired_preview_dims = self.viewport.preview_target_dims;
         let prev_preview_quality = self.viewport.preview_quality;
         egui::CentralPanel::default()
-            .frame(
-                egui::Frame::central_panel(&ctx.global_style()).fill(Color32::from_rgb(14, 15, 19)),
-            )
+            .frame(egui::Frame::central_panel(&ctx.global_style()).fill(theme::BG_CANVAS))
             .show(ui, |ui| {
                 ui.add_enabled_ui(!ui_locked, |ui| {
                     let playhead = self.playback.playhead();
@@ -423,6 +715,8 @@ impl KadrApp {
                         primary_selected,
                         &mut self.viewport.show_gizmos,
                         &mut self.viewport.show_safe_margins,
+                        &mut self.viewport.show_rule_of_thirds,
+                        self.viewport.scopes.open,
                         &mut self.viewport.gizmo_state,
                         active_caption,
                         self.lang,
@@ -446,7 +740,7 @@ impl KadrApp {
             ui.painter().hline(
                 tl_rect.x_range(),
                 divider_y,
-                egui::Stroke::new(3.0, Color32::from_rgb(56, 189, 248)),
+                egui::Stroke::new(3.0, theme::ACCENT_BLUE),
             );
         } else if tl_resize_hovered {
             ui.painter().hline(
@@ -456,7 +750,7 @@ impl KadrApp {
             );
         }
         let pill_col = if tl_resize_active {
-            Color32::from_rgb(56, 189, 248)
+            theme::ACCENT_BLUE
         } else if tl_resize_hovered {
             Color32::from_rgb(147, 197, 253)
         } else {
@@ -473,7 +767,12 @@ impl KadrApp {
     pub(super) fn show_modals(&mut self, ctx: &egui::Context, ui_locked: bool) {
         // Export modal: release playback caches & wait for background proxy/media workers BEFORE
         // spawning the export thread so export never hits double RAM/VRAM peaks on 4-8 GB systems.
-        match export::show(ctx, &mut self.dialogs.export_dialog, self.lang) {
+        match export::show(
+            ctx,
+            &self.project,
+            &mut self.dialogs.export_dialog,
+            self.lang,
+        ) {
             ExportDialogEvent::RequestStart => {
                 self.playback.release_caches_for_export();
                 self.media_workers
@@ -500,15 +799,21 @@ impl KadrApp {
                     ));
                 }
             }
+            ExportDialogEvent::Status(msg) => self.set_status(msg),
             ExportDialogEvent::None => {}
         }
 
-        // Command Palette modal (Ctrl+Shift+P)
+        // Real-Time Video Scopes floating window (v0.6.0)
+        if !ui_locked {
+            self.viewport.scopes.show(ctx, self.lang);
+        }
+
+        // Command Palette modal (Ctrl+K)
         if !ui_locked && let Some(cmd) = self.dialogs.command_palette.show(ctx, self.lang) {
             self.execute_palette_command(ctx, cmd);
         }
 
-        // AI Studio & Subtitles modal
+        // AI Studio, Smart Audio & Subtitles modal
         if !ui_locked {
             let primary_selected = self.primary_selected_clip();
             let ai_actions =
@@ -522,6 +827,12 @@ impl KadrApp {
                     }
                     AiDialogAction::RemoveCaption(id) => {
                         self.execute_command(Box::new(RemoveCaption::new(id)));
+                    }
+                    AiDialogAction::ApplyClipGain { clip_id, gain_db } => {
+                        self.apply_clip_gain(clip_id, gain_db);
+                    }
+                    AiDialogAction::CutSilences { clip_id, intervals } => {
+                        self.cut_clip_silences(clip_id, intervals);
                     }
                     AiDialogAction::Status(msg) => self.set_status(msg),
                 }
@@ -729,5 +1040,28 @@ impl KadrApp {
                 }
             }
         }
+
+        // Non-blocking status toast in bottom-right corner (2.5s with smooth fade-out)
+        if let Some((msg, when)) = &self.viewport.status_msg {
+            let age = when.elapsed().as_secs_f32();
+            if age < 2.5 {
+                theme::draw_toast_overlay(ctx, msg, age);
+            } else {
+                self.viewport.status_msg = None;
+            }
+        }
+    }
+}
+
+fn format_aspect_badge(w: u32, h: u32) -> String {
+    match (w, h) {
+        (1920, 1080) => "16:9 · 1080p".to_string(),
+        (3840, 2160) => "16:9 · 4K".to_string(),
+        (1280, 720) => "16:9 · 720p".to_string(),
+        (1080, 1920) => "9:16 · 1080p".to_string(),
+        (1080, 1080) => "1:1 · 1080p".to_string(),
+        (1440, 1080) => "4:3 · 1080p".to_string(),
+        (2560, 1080) => "21:9 · 1080p".to_string(),
+        _ => format!("{w}×{h}"),
     }
 }

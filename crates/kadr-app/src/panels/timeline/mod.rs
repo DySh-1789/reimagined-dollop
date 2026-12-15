@@ -10,7 +10,7 @@ use super::{AppAction, EditTool};
 use crate::i18n::Language;
 use egui::{CursorIcon, Pos2, Rect, Sense};
 use kadr_audio::WaveformCache;
-use kadr_core::{ClipId, MediaId, Project, Time, TrackId, TransitionId};
+use kadr_core::{ClipId, MediaId, Project, Time, TitleId, TrackId, TransitionId};
 use kadr_playback::PlaybackEngine;
 use state::{HEADER_W, HSCROLL_ROW_H, RULER_H, update_pointer_and_pan_state};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -23,6 +23,7 @@ pub(super) struct TimelineCtx<'a> {
     pub(super) missing_media: &'a HashSet<MediaId>,
     pub(super) selected_clips: &'a BTreeSet<ClipId>,
     pub(super) selected_transition: Option<(TrackId, TransitionId)>,
+    pub(super) selected_title: Option<TitleId>,
     pub(super) edit_tool: EditTool,
     pub(super) lang: Language,
     pub(super) full_rect: Rect,
@@ -44,6 +45,7 @@ pub fn show(
     missing_media: &HashSet<MediaId>,
     selected_clips: &BTreeSet<ClipId>,
     selected_transition: Option<(TrackId, TransitionId)>,
+    selected_title: Option<TitleId>,
     edit_tool: EditTool,
     lang: Language,
     state: &mut TimelineViewState,
@@ -79,6 +81,7 @@ pub fn show(
         missing_media,
         selected_clips,
         selected_transition,
+        selected_title,
         edit_tool,
         lang,
         full_rect,
@@ -96,8 +99,12 @@ pub fn show(
     ui.separator();
 
     // 2. Scrollable tracks area (reserve exact space at the bottom for the horizontal scrollbar)
-    let (track_slots, tracks_clip_rect) =
-        tracks::build_track_rows(ui, project, canvas_w, lang, actions);
+    let tracks::TrackRowsLayout {
+        track_slots,
+        titles_lane,
+        captions_lane,
+        tracks_clip_rect,
+    } = tracks::build_track_rows(ui, project, canvas_w, lang, actions);
     let visible_canvas_rect = Rect::from_min_max(
         Pos2::new(canvas_left, tracks_clip_rect.top()),
         Pos2::new(canvas_right, tracks_clip_rect.bottom()),
@@ -105,10 +112,18 @@ pub fn show(
     tctx.visible_canvas_rect = visible_canvas_rect;
     let painter = ui.painter().with_clip_rect(visible_canvas_rect);
 
-    // 3. Paint track backgrounds, clips, waveforms, thumbnails, clip markers, and transitions
+    // 3. Paint track backgrounds, titles/captions strips, clips, waveforms, thumbnails, markers, and transitions
     let mut active_snap_secs = state.active_snap_secs();
-    let (rendered_clip_rects, any_clip_interacted) =
-        tracks::paint_and_interact_tracks(ui, &painter, &track_slots, &tctx, state, actions);
+    let (rendered_clip_rects, any_clip_interacted) = tracks::paint_and_interact_tracks(
+        ui,
+        &painter,
+        &track_slots,
+        titles_lane,
+        captions_lane,
+        &tctx,
+        state,
+        actions,
+    );
 
     // 3b. Empty-canvas interactions: Marquee box multi-selection, RMB menu & external drops
     if enabled {
@@ -374,6 +389,7 @@ mod tests {
                             &waveforms,
                             &missing_media,
                             &empty_sel,
+                            None,
                             None,
                             EditTool::Select,
                             Language::En,

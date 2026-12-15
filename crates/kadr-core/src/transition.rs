@@ -22,6 +22,52 @@ impl Default for TransitionId {
 pub enum TransitionKind {
     #[default]
     CrossDissolve,
+    DipToBlack,
+    DipToWhite,
+    WipeLeft,
+    WipeRight,
+    WipeUp,
+    WipeDown,
+    ZoomIn,
+}
+
+impl TransitionKind {
+    pub const ALL: [Self; 8] = [
+        Self::CrossDissolve,
+        Self::DipToBlack,
+        Self::DipToWhite,
+        Self::WipeLeft,
+        Self::WipeRight,
+        Self::WipeUp,
+        Self::WipeDown,
+        Self::ZoomIn,
+    ];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::CrossDissolve => "Cross Dissolve",
+            Self::DipToBlack => "Dip to Black",
+            Self::DipToWhite => "Dip to White",
+            Self::WipeLeft => "Wipe Left",
+            Self::WipeRight => "Wipe Right",
+            Self::WipeUp => "Wipe Up",
+            Self::WipeDown => "Wipe Down",
+            Self::ZoomIn => "Zoom In",
+        }
+    }
+
+    pub const fn to_u32(self) -> u32 {
+        match self {
+            Self::CrossDissolve => 0,
+            Self::DipToBlack => 1,
+            Self::DipToWhite => 2,
+            Self::WipeLeft => 3,
+            Self::WipeRight => 4,
+            Self::WipeUp => 5,
+            Self::WipeDown => 6,
+            Self::ZoomIn => 7,
+        }
+    }
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]

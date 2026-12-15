@@ -1,8 +1,9 @@
 use crate::i18n::Language;
 use crate::panels::AppAction;
 use kadr_core::{
-    AddTrack, Clip, ClipPropsSnapshot, LinkClips, Project, RemoveTrack, SetClipProps,
-    SetTrackFlags, Time, Track, TrackKind, UnlinkClips,
+    AddTrack, Clip, ClipPropsSnapshot, LinkClips, Project, RemoveTrack, RemoveTransition,
+    SetClipProps, SetTrackFlags, Time, TitlePreset, Track, TrackId, TrackKind, Transition,
+    TransitionKind, UnlinkClips,
 };
 
 pub(super) fn show_track_header_context_menu(
@@ -107,6 +108,7 @@ pub(super) fn show_track_header_context_menu(
 pub(super) fn show_clip_context_menu(
     b_resp: &egui::Response,
     clip: &Clip,
+    track_id: TrackId,
     trk_kind: TrackKind,
     ctx: &super::TimelineCtx<'_>,
     actions: &mut Vec<AppAction>,
@@ -127,10 +129,41 @@ pub(super) fn show_clip_context_menu(
             ui.close();
         }
         if ui
+            .button(lang.t("Freeze Frame (2s)", "Стоп-кадр (2с)"))
+            .clicked()
+        {
+            actions.push(AppAction::InsertFreezeFrame {
+                track_id,
+                clip_id: clip.id,
+            });
+            ui.close();
+        }
+        ui.separator();
+        if ui
             .button(lang.t("Copy (Ctrl+C)", "Копировать (Ctrl+C)"))
             .clicked()
         {
             actions.push(AppAction::CopySelected);
+            ui.close();
+        }
+        if ui
+            .button(lang.t(
+                "Copy Attributes (Ctrl+Shift+C)",
+                "Копировать атрибуты (Ctrl+Shift+C)",
+            ))
+            .clicked()
+        {
+            actions.push(AppAction::CopyClipAttributes);
+            ui.close();
+        }
+        if ui
+            .button(lang.t(
+                "Paste Attributes (Ctrl+Shift+V)",
+                "Вставить атрибуты (Ctrl+Shift+V)",
+            ))
+            .clicked()
+        {
+            actions.push(AppAction::PasteClipAttributes);
             ui.close();
         }
         ui.separator();
@@ -204,6 +237,39 @@ pub(super) fn show_clip_context_menu(
     });
 }
 
+pub(super) fn show_transition_context_menu(
+    tr_resp: &egui::Response,
+    track_id: TrackId,
+    tr: &Transition,
+    lang: Language,
+    actions: &mut Vec<AppAction>,
+) {
+    tr_resp.context_menu(|ui| {
+        ui.small(lang.t("Transition Type", "Тип перехода"));
+        for kind in TransitionKind::ALL {
+            if ui.selectable_label(tr.kind == kind, kind.name()).clicked() {
+                actions.push(AppAction::SetTransitionKind {
+                    track_id,
+                    transition_id: tr.id,
+                    kind,
+                });
+                ui.close();
+            }
+        }
+        ui.separator();
+        if ui
+            .button(lang.t("Remove Transition", "Удалить переход"))
+            .clicked()
+        {
+            actions.push(AppAction::ExecuteCommand(Box::new(RemoveTransition::new(
+                track_id, tr.id,
+            ))));
+            actions.push(AppAction::SelectTransition(None));
+            ui.close();
+        }
+    });
+}
+
 pub(super) fn show_empty_canvas_context_menu(
     bg_resp: &egui::Response,
     rmb_time: Time,
@@ -226,6 +292,13 @@ pub(super) fn show_empty_canvas_context_menu(
                 time: rmb_time,
                 clip_id: None,
             });
+            ui.close();
+        }
+        if ui
+            .button(lang.t("Add Lower Third Title", "Добавить титр (Lower Third)"))
+            .clicked()
+        {
+            actions.push(AppAction::AddTitlePreset(TitlePreset::LowerThird));
             ui.close();
         }
     });

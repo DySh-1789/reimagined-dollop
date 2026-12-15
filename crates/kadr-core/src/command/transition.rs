@@ -6,7 +6,7 @@ use crate::timeline::{TrackId, ValidationError};
 use crate::transition::{Transition, TransitionId, TransitionKind};
 
 // ---------------------------------------------------------------------------
-// AddTransition / RemoveTransition / SetTransitionDuration
+// AddTransition / RemoveTransition / SetTransitionDuration / SetTransitionKind
 // ---------------------------------------------------------------------------
 
 #[derive(Debug)]
@@ -231,6 +231,65 @@ impl Command for SetTransitionDuration {
             return true;
         }
         false
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+#[derive(Debug)]
+pub struct SetTransitionKind {
+    pub track_id: TrackId,
+    pub transition_id: TransitionId,
+    pub kind: TransitionKind,
+    prev_kind: Option<TransitionKind>,
+}
+
+impl SetTransitionKind {
+    pub fn new(track_id: TrackId, transition_id: TransitionId, kind: TransitionKind) -> Self {
+        Self {
+            track_id,
+            transition_id,
+            kind,
+            prev_kind: None,
+        }
+    }
+}
+
+impl Command for SetTransitionKind {
+    fn apply(&mut self, project: &mut Project) -> Result<(), EditError> {
+        ensure_unlocked(&project.timeline, self.track_id)?;
+        let trk = project
+            .timeline
+            .find_track_mut(self.track_id)
+            .ok_or(EditError::TrackNotFound(self.track_id))?;
+        let tr = trk
+            .transitions
+            .iter_mut()
+            .find(|t| t.id == self.transition_id)
+            .ok_or(EditError::TransitionNotFound(self.transition_id))?;
+        if self.prev_kind.is_none() {
+            self.prev_kind = Some(tr.kind);
+        }
+        tr.kind = self.kind;
+        Ok(())
+    }
+
+    fn revert(&mut self, project: &mut Project) {
+        if let Some(prev) = self.prev_kind
+            && let Some(trk) = project.timeline.find_track_mut(self.track_id)
+            && let Some(tr) = trk
+                .transitions
+                .iter_mut()
+                .find(|t| t.id == self.transition_id)
+        {
+            tr.kind = prev;
+        }
+    }
+
+    fn label(&self) -> &str {
+        "Set Transition Kind"
     }
 
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {

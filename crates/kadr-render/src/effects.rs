@@ -23,15 +23,30 @@ pub struct LayerUniform {
     pub chroma_key_rgb_sim: [f32; 4],
     /// `.x` = smoothness, `.y` = enabled (1.0 or 0.0), `.zw` = 0.0
     pub chroma_key_smooth_en: [f32; 4],
+    /// `.x` = crop_left, `.y` = crop_right, `.z` = crop_top, `.w` = crop_bottom
+    pub crop: [f32; 4],
+    /// `.x` = hue_shift_rad, `.y` = blur_radius, `.z` = sharpen_amount, `.w` = reserved
+    pub grade_misc: [f32; 4],
+    /// `.xyz` = lift RGB, `.w` = flip_flags ((flip_h as u32) | ((flip_v as u32) << 1)) as f32
+    pub lift_flip: [f32; 4],
+    /// `.xyz` = gamma RGB, `.w` = 0.0
+    pub gamma_pad: [f32; 4],
+    /// `.xyz` = gain RGB, `.w` = 0.0
+    pub gain_pad: [f32; 4],
 }
 
 const _: () = {
-    assert!(std::mem::size_of::<LayerUniform>() == 112);
+    assert!(std::mem::size_of::<LayerUniform>() == 192);
     assert!(std::mem::offset_of!(LayerUniform, vignette) == 68);
     assert!(std::mem::offset_of!(LayerUniform, temperature) == 72);
     assert!(std::mem::offset_of!(LayerUniform, tint) == 76);
     assert!(std::mem::offset_of!(LayerUniform, chroma_key_rgb_sim) == 80);
     assert!(std::mem::offset_of!(LayerUniform, chroma_key_smooth_en) == 96);
+    assert!(std::mem::offset_of!(LayerUniform, crop) == 112);
+    assert!(std::mem::offset_of!(LayerUniform, grade_misc) == 128);
+    assert!(std::mem::offset_of!(LayerUniform, lift_flip) == 144);
+    assert!(std::mem::offset_of!(LayerUniform, gamma_pad) == 160);
+    assert!(std::mem::offset_of!(LayerUniform, gain_pad) == 176);
 };
 
 #[repr(C)]
@@ -60,7 +75,21 @@ impl EffectRegistry {
                 "WhiteBalance",
                 "Vignette",
                 "ChromaKey",
+                "Crop",
+                "Flip",
+                "HueShift",
+                "Blur",
+                "Sharpen",
+                "ColorWheels",
+                "BlendMode",
                 "CrossDissolve",
+                "DipToBlack",
+                "DipToWhite",
+                "WipeLeft",
+                "WipeRight",
+                "WipeUp",
+                "WipeDown",
+                "ZoomIn",
             ],
         }
     }

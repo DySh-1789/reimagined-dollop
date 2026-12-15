@@ -64,6 +64,7 @@ impl KadrApp {
         self.selected_clips.clear();
         self.primary_selected = None;
         self.selected_transition = None;
+        self.selected_title = None;
         self.clipboard.clear();
         self.dialogs.marker_edit = None;
         self.viewport.gizmo_state.clear();

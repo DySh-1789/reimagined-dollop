@@ -17,6 +17,11 @@ struct LayerParams {
     tint: f32,
     chroma_key_rgb_sim: vec4<f32>,   // .xyz = key RGB, .w = similarity
     chroma_key_smooth_en: vec4<f32>, // .x = smoothness, .y = enabled (0/1), .zw = 0
+    crop: vec4<f32>,                 // .x = left, .y = right, .z = top, .w = bottom
+    grade_misc: vec4<f32>,           // .x = hue_shift_rad, .y = blur_radius, .z = sharpen_amount, .w = reserved
+    lift_flip: vec4<f32>,            // .xyz = lift, .w = flip_flags (bit0 = flip_h, bit1 = flip_v)
+    gamma_pad: vec4<f32>,            // .xyz = gamma, .w = 0
+    gain_pad: vec4<f32>,             // .xyz = gain, .w = 0
 }
 
 @group(0) @binding(0) var<uniform> params: LayerParams;
@@ -103,12 +108,13 @@ fn rgb_to_cbcr(c: vec3<f32>) -> vec2<f32> {
     return vec2<f32>(cb, cr);
 }
 
-fn sample_gamma_rgba(uv: vec2<f32>) -> vec4<f32> {
+fn sample_source_srgb(uv_in: vec2<f32>) -> vec4<f32> {
+    let uv = clamp(uv_in, vec2<f32>(0.0), vec2<f32>(1.0));
     if params.format_kind == 2u {
-        return textureSample(tex_p0, samp, uv);
+        return textureSampleLevel(tex_p0, samp, uv, 0.0);
     }
 
-    let y_raw = textureSample(tex_p0, samp, uv).r;
+    let y_raw = textureSampleLevel(tex_p0, samp, uv, 0.0).r;
     // MPEG-2 / H.264 4:2:0 chroma is sited horizontally left-aligned with the even luma column
     // (u = (2k + 0.5) / W), while chroma texel k is centered at (k + 0.5) / (W / 2) = (2k + 1) / W,
     // so sampling chroma requires shifting +0.5 luma texels (+0.5 / source_size.x).
@@ -119,10 +125,10 @@ fn sample_gamma_rgba(uv: vec2<f32>) -> vec4<f32> {
     var cb_raw: f32;
     var cr_raw: f32;
     if params.format_kind == 0u {
-        cb_raw = textureSample(tex_p1, samp, chroma_uv).r;
-        cr_raw = textureSample(tex_p2, samp, chroma_uv).r;
+        cb_raw = textureSampleLevel(tex_p1, samp, chroma_uv, 0.0).r;
+        cr_raw = textureSampleLevel(tex_p2, samp, chroma_uv, 0.0).r;
     } else {
-        let uv_s = textureSample(tex_p1, samp, chroma_uv).rg;
+        let uv_s = textureSampleLevel(tex_p1, samp, chroma_uv, 0.0).rg;
         cb_raw = uv_s.r;
         cr_raw = uv_s.g;
     }
@@ -161,9 +167,63 @@ fn sample_gamma_rgba(uv: vec2<f32>) -> vec4<f32> {
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    let gamma_rgba = sample_gamma_rgba(in.uv);
+    // 1. Crop in display UV space (before Flip H/V so crop edges and Wipe transitions
+    //    stay screen-aligned even on flipped clips; discard preserves dst under Darken blend).
+    if params.crop.x + params.crop.y >= 1.0
+        || params.crop.z + params.crop.w >= 1.0
+        || in.uv.x < params.crop.x
+        || in.uv.x > (1.0 - params.crop.y)
+        || in.uv.y < params.crop.z
+        || in.uv.y > (1.0 - params.crop.w)
+    {
+        discard;
+    }
+
+    // 2. Flip H/V before texture sampling
+    var src_uv = in.uv;
+    let flip_flags = u32(round(max(params.lift_flip.w, 0.0)));
+    if (flip_flags & 1u) != 0u {
+        src_uv.x = 1.0 - src_uv.x;
+    }
+    if (flip_flags & 2u) != 0u {
+        src_uv.y = 1.0 - src_uv.y;
+    }
+
+    // 3. Sample source (with optional 9-tap Gaussian blur across all 3 formats)
+    let safe_src_size = max(params.source_size, vec2<f32>(1.0));
+    let blur_radius = params.grade_misc.y;
+    var gamma_rgba: vec4<f32>;
+    if blur_radius > 0.0001 {
+        let step = vec2<f32>(blur_radius * 12.0) / safe_src_size;
+        let c00 = sample_source_srgb(src_uv) * 0.25;
+        let c10 = sample_source_srgb(src_uv + vec2<f32>( step.x, 0.0)) * 0.125;
+        let cm0 = sample_source_srgb(src_uv + vec2<f32>(-step.x, 0.0)) * 0.125;
+        let c01 = sample_source_srgb(src_uv + vec2<f32>(0.0,  step.y)) * 0.125;
+        let c0m = sample_source_srgb(src_uv + vec2<f32>(0.0, -step.y)) * 0.125;
+        let c11 = sample_source_srgb(src_uv + vec2<f32>( step.x,  step.y)) * 0.0625;
+        let cm1 = sample_source_srgb(src_uv + vec2<f32>(-step.x,  step.y)) * 0.0625;
+        let c1m = sample_source_srgb(src_uv + vec2<f32>( step.x, -step.y)) * 0.0625;
+        let cmm = sample_source_srgb(src_uv + vec2<f32>(-step.x, -step.y)) * 0.0625;
+        gamma_rgba = c00 + c10 + cm0 + c01 + c0m + c11 + cm1 + c1m + cmm;
+    } else {
+        gamma_rgba = sample_source_srgb(src_uv);
+    }
+
     var g = gamma_rgba.rgb;
 
+    // 4. Sharpen (5-tap Unsharp Mask)
+    let sharpen_amount = params.grade_misc.z;
+    if sharpen_amount > 0.0001 {
+        let px = vec2<f32>(1.0) / safe_src_size;
+        let n1 = sample_source_srgb(src_uv + vec2<f32>( px.x, 0.0)).rgb;
+        let n2 = sample_source_srgb(src_uv + vec2<f32>(-px.x, 0.0)).rgb;
+        let n3 = sample_source_srgb(src_uv + vec2<f32>(0.0,  px.y)).rgb;
+        let n4 = sample_source_srgb(src_uv + vec2<f32>(0.0, -px.y)).rgb;
+        let avg_n = (n1 + n2 + n3 + n4) * 0.25;
+        g = clamp(g + sharpen_amount * (g - avg_n), vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+
+    // 5. Brightness / Contrast / Saturation
     if abs(params.brightness) > 0.0001 || abs(params.contrast - 1.0) > 0.0001 || abs(params.saturation - 1.0) > 0.0001 {
         g = clamp(g + vec3<f32>(params.brightness), vec3<f32>(0.0), vec3<f32>(1.0));
         g = clamp((g - vec3<f32>(0.5)) * params.contrast + vec3<f32>(0.5), vec3<f32>(0.0), vec3<f32>(1.0));
@@ -171,7 +231,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         g = clamp(mix(vec3<f32>(lum), g, params.saturation), vec3<f32>(0.0), vec3<f32>(1.0));
     }
 
-    // White balance (temperature & tint)
+    // 6. White balance (temperature & tint)
     if abs(params.temperature) > 0.0001 || abs(params.tint) > 0.0001 {
         g = clamp(
             vec3<f32>(
@@ -184,9 +244,19 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         );
     }
 
+    // 7. Hue shift (Rodrigues rotation around (1,1,1)/sqrt(3))
+    let hue_rad = params.grade_misc.x;
+    if abs(hue_rad) > 0.0001 {
+        let k = vec3<f32>(0.57735027, 0.57735027, 0.57735027);
+        let cos_a = cos(hue_rad);
+        let sin_a = sin(hue_rad);
+        let rotated = g * cos_a + cross(k, g) * sin_a + k * dot(k, g) * (1.0 - cos_a);
+        g = clamp(rotated, vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+
     var alpha = clamp(gamma_rgba.a * params.opacity, 0.0, 1.0);
 
-    // Chroma key in CbCr space with soft despill
+    // 8. Chroma key in CbCr space with soft despill
     if params.chroma_key_smooth_en.y > 0.5 {
         let key_rgb = clamp(params.chroma_key_rgb_sim.xyz, vec3<f32>(0.0), vec3<f32>(1.0));
         let sim = clamp(params.chroma_key_rgb_sim.w, 0.0, 1.0);
@@ -218,11 +288,29 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         srgb_to_linear_ch(g.b),
     );
 
-    // Vignette in linear light
+    // 9. 3-Way Color Wheels (Lift / Gamma / Gain) in linear light
+    let lift = params.lift_flip.xyz;
+    let gamma_v = params.gamma_pad.xyz;
+    let gain = params.gain_pad.xyz;
+    if any(abs(lift) > vec3<f32>(0.0001))
+        || any(abs(gamma_v - vec3<f32>(1.0)) > vec3<f32>(0.0001))
+        || any(abs(gain - vec3<f32>(1.0)) > vec3<f32>(0.0001))
+    {
+        let base_c = max(rgb * gain + lift, vec3<f32>(0.0));
+        let inv_gamma = vec3<f32>(1.0) / clamp(gamma_v, vec3<f32>(0.2), vec3<f32>(3.0));
+        let powered = pow(max(base_c, vec3<f32>(1e-7)), inv_gamma);
+        rgb = select(powered, vec3<f32>(0.0), base_c <= vec3<f32>(0.0));
+    }
+
+    // 10. Vignette in linear light
     if params.vignette > 0.0001 {
         let d = length((in.uv - vec2<f32>(0.5, 0.5)) * vec2<f32>(1.41421356, 1.41421356));
         let vig = 1.0 - clamp(params.vignette, 0.0, 1.0) * smoothstep(0.35, 1.05, d);
         rgb = rgb * clamp(vig, 0.0, 1.0);
+    }
+
+    if alpha <= 0.0 {
+        discard;
     }
 
     return vec4<f32>(rgb * alpha, alpha);

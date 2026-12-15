@@ -13,6 +13,8 @@ pub enum ShortcutAction {
     RippleDeleteSelected,
     Copy,
     Paste,
+    CopyAttributes,
+    PasteAttributes,
     AddMarker,
     CommandPalette,
     ToolSelect,
@@ -29,9 +31,14 @@ pub enum ShortcutAction {
 }
 
 pub fn poll_shortcuts(ctx: &egui::Context) -> Option<ShortcutAction> {
-    // Allow Ctrl+Shift+P even when another widget has focus
-    let palette_pressed =
-        ctx.input(|i| i.modifiers.command && i.modifiers.shift && i.key_pressed(Key::P));
+    // Allow Ctrl+K and Ctrl+Shift+P even when another widget has focus
+    let palette_pressed = ctx.input(|i| {
+        (i.modifiers.command && !i.modifiers.shift && !i.modifiers.alt && i.key_pressed(Key::K))
+            || (i.modifiers.command
+                && i.modifiers.shift
+                && !i.modifiers.alt
+                && i.key_pressed(Key::P))
+    });
     if palette_pressed {
         return Some(ShortcutAction::CommandPalette);
     }
@@ -41,8 +48,16 @@ pub fn poll_shortcuts(ctx: &egui::Context) -> Option<ShortcutAction> {
     ctx.input(|i| {
         let m: Modifiers = i.modifiers;
         let cmd = m.command;
-        if cmd && m.shift && !m.alt && i.key_pressed(Key::Z) {
-            return Some(ShortcutAction::Redo);
+        if cmd && m.shift && !m.alt {
+            if i.key_pressed(Key::Z) {
+                return Some(ShortcutAction::Redo);
+            }
+            if i.key_pressed(Key::C) {
+                return Some(ShortcutAction::CopyAttributes);
+            }
+            if i.key_pressed(Key::V) {
+                return Some(ShortcutAction::PasteAttributes);
+            }
         }
         if cmd && !m.shift && !m.alt {
             if i.key_pressed(Key::Z) {
@@ -62,9 +77,6 @@ pub fn poll_shortcuts(ctx: &egui::Context) -> Option<ShortcutAction> {
             }
             if i.key_pressed(Key::I) {
                 return Some(ShortcutAction::Import);
-            }
-            if i.key_pressed(Key::K) {
-                return Some(ShortcutAction::SplitAtPlayhead);
             }
             if i.key_pressed(Key::C) {
                 return Some(ShortcutAction::Copy);

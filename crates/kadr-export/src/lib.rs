@@ -1,8 +1,8 @@
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use kadr_audio::render_timeline_audio_block_streaming;
 use kadr_core::{
-    ActiveVideoSource, ClipEffectsParams, ClipId, MediaId, Project, Rational, SequenceSettings,
-    Time, TransitionKind, VideoFrame, is_opaque_fullscreen_geometry,
+    ActiveVideoSource, BlendMode, ClipEffectsParams, ClipId, MediaId, Project, Rational,
+    SequenceSettings, Time, TransitionKind, VideoFrame, is_opaque_fullscreen_geometry,
 };
 use kadr_media::{
     ExportCodecConfig, MediaError, Mp4Encoder, PtsIndex, StreamingAudioDecoder, VideoDecoder,
@@ -13,6 +13,7 @@ use kadr_render::{
     RgbaReadback, Yuv420pPlanes, YuvReadback, rgba8_to_yuv420p_bt709,
 };
 use std::collections::HashMap;
+use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -22,6 +23,7 @@ use thiserror::Error;
 
 const PROGRESS_THROTTLE_MS: u64 = 66;
 const MAX_EXPORT_HW_DECODERS: usize = 4;
+const WAV_STREAM_BLOCK_FRAMES: usize = 4096;
 
 static EXPORT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -137,41 +139,102 @@ pub enum ExportError {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ExportPreset {
-    P1080_30,
-    P1080_60,
-    Uhd4k30,
-    Vertical1080x1920,
     Custom,
+    YouTube1080p60,
+    YouTube4K,
+    VerticalShorts1080x1920,
+    Square1080,
+    Web720p,
+    AudioOnlyWav,
 }
 
 impl ExportPreset {
-    pub fn label(self) -> &'static str {
+    pub const ALL: &[ExportPreset] = &[
+        Self::Custom,
+        Self::YouTube1080p60,
+        Self::YouTube4K,
+        Self::VerticalShorts1080x1920,
+        Self::Square1080,
+        Self::Web720p,
+        Self::AudioOnlyWav,
+    ];
+
+    pub fn name(self) -> &'static str {
         match self {
-            Self::P1080_30 => "1080p 30fps (1920x1080)",
-            Self::P1080_60 => "1080p 60fps (1920x1080)",
-            Self::Uhd4k30 => "4K UHD 30fps (3840x2160)",
-            Self::Vertical1080x1920 => "Vertical 9:16 30fps (1080x1920)",
             Self::Custom => "Custom",
+            Self::YouTube1080p60 => "YouTube 1080p 60fps (1920x1080)",
+            Self::YouTube4K => "YouTube 4K UHD 30fps (3840x2160)",
+            Self::VerticalShorts1080x1920 => "Vertical Shorts 9:16 (1080x1920)",
+            Self::Square1080 => "Square 1:1 (1080x1080)",
+            Self::Web720p => "Web 720p 30fps (1280x720)",
+            Self::AudioOnlyWav => "Audio Only (16-bit Stereo WAV)",
         }
+    }
+
+    pub fn label(self) -> &'static str {
+        self.name()
     }
 
     pub fn spec(self) -> Option<(u32, u32, Rational)> {
         match self {
-            Self::P1080_30 => Some((1920, 1080, Rational::fps(30, 1))),
-            Self::P1080_60 => Some((1920, 1080, Rational::fps(60, 1))),
-            Self::Uhd4k30 => Some((3840, 2160, Rational::fps(30, 1))),
-            Self::Vertical1080x1920 => Some((1080, 1920, Rational::fps(30, 1))),
-            Self::Custom => None,
+            Self::Custom | Self::AudioOnlyWav => None,
+            Self::YouTube1080p60 => Some((1920, 1080, Rational::fps(60, 1))),
+            Self::YouTube4K => Some((3840, 2160, Rational::fps(30, 1))),
+            Self::VerticalShorts1080x1920 => Some((1080, 1920, Rational::fps(30, 1))),
+            Self::Square1080 => Some((1080, 1080, Rational::fps(30, 1))),
+            Self::Web720p => Some((1280, 720, Rational::fps(30, 1))),
+        }
+    }
+
+    pub fn apply(&self, settings: &mut ExportSettings) {
+        settings.preset = *self;
+        match self {
+            Self::Custom => {
+                settings.audio_only_wav = false;
+            }
+            Self::YouTube1080p60 => {
+                settings.width = 1920;
+                settings.height = 1080;
+                settings.fps = Rational::fps(60, 1);
+                settings.crf = 18;
+                settings.audio_only_wav = false;
+            }
+            Self::YouTube4K => {
+                settings.width = 3840;
+                settings.height = 2160;
+                settings.fps = Rational::fps(30, 1);
+                settings.crf = 18;
+                settings.audio_only_wav = false;
+            }
+            Self::VerticalShorts1080x1920 => {
+                settings.width = 1080;
+                settings.height = 1920;
+                settings.fps = Rational::fps(30, 1);
+                settings.crf = 19;
+                settings.audio_only_wav = false;
+            }
+            Self::Square1080 => {
+                settings.width = 1080;
+                settings.height = 1080;
+                settings.fps = Rational::fps(30, 1);
+                settings.crf = 19;
+                settings.audio_only_wav = false;
+            }
+            Self::Web720p => {
+                settings.width = 1280;
+                settings.height = 720;
+                settings.fps = Rational::fps(30, 1);
+                settings.crf = 23;
+                settings.audio_only_wav = false;
+            }
+            Self::AudioOnlyWav => {
+                settings.audio_only_wav = true;
+            }
         }
     }
 
     pub fn matching(width: u32, height: u32, fps: Rational) -> Self {
-        for preset in [
-            Self::P1080_30,
-            Self::P1080_60,
-            Self::Uhd4k30,
-            Self::Vertical1080x1920,
-        ] {
+        for &preset in Self::ALL {
             if let Some((pw, ph, pfps)) = preset.spec()
                 && pw == width
                 && ph == height
@@ -205,6 +268,34 @@ pub struct ExportSettings {
     pub force_cpu_yuv_readback: bool,
     /// When `true` and the timeline has captions, write an adjacent `<output>.srt` sidecar file.
     pub export_srt_sidecar: bool,
+    /// When `true` and the timeline has captions, write an adjacent `<output>.ass` sidecar file.
+    pub export_ass_sidecar: bool,
+    /// When `true`, export 16-bit stereo PCM WAV directly without video rendering/encoding.
+    pub audio_only_wav: bool,
+}
+
+impl Default for ExportSettings {
+    fn default() -> Self {
+        let def = ExportCodecConfig::default();
+        Self {
+            output_path: PathBuf::new(),
+            preset: ExportPreset::Custom,
+            width: 1920,
+            height: 1080,
+            fps: Rational::fps(30, 1),
+            sample_rate: 48_000,
+            crf: def.crf,
+            bitrate_kbps: def.bitrate_kbps,
+            video_preset: def.preset,
+            encoder_preference: def.encoder_preference,
+            compact_vram: false,
+            hw_decode: true,
+            force_cpu_yuv_readback: false,
+            export_srt_sidecar: false,
+            export_ass_sidecar: false,
+            audio_only_wav: false,
+        }
+    }
 }
 
 impl ExportSettings {
@@ -230,16 +321,13 @@ impl ExportSettings {
             hw_decode: true,
             force_cpu_yuv_readback: false,
             export_srt_sidecar: false,
+            export_ass_sidecar: false,
+            audio_only_wav: false,
         }
     }
 
     pub fn apply_preset(&mut self, preset: ExportPreset) {
-        self.preset = preset;
-        if let Some((w, h, fps)) = preset.spec() {
-            self.width = w;
-            self.height = h;
-            self.fps = fps;
-        }
+        preset.apply(self);
     }
 
     pub fn validate(&self) -> Result<(), ExportError> {
@@ -247,6 +335,14 @@ impl ExportSettings {
             return Err(ExportError::InvalidSettings(
                 "output path cannot be empty".into(),
             ));
+        }
+        if self.sample_rate == 0 {
+            return Err(ExportError::InvalidSettings(
+                "sample_rate must be > 0".into(),
+            ));
+        }
+        if self.audio_only_wav {
+            return Ok(());
         }
         if self.width < 2 || !self.width.is_multiple_of(2) {
             return Err(ExportError::InvalidSettings(format!(
@@ -265,11 +361,6 @@ impl ExportSettings {
                 "fps {}/{} must be strictly positive",
                 self.fps.num, self.fps.den
             )));
-        }
-        if self.sample_rate == 0 {
-            return Err(ExportError::InvalidSettings(
-                "sample_rate must be > 0".into(),
-            ));
         }
         if let Some(kbps) = self.bitrate_kbps
             && kbps == 0
@@ -429,6 +520,8 @@ impl EvaluatedClipParams {
         canvas_settings: &SequenceSettings,
     ) -> bool {
         !self.effects.chroma_key_enabled
+            && !self.effects.has_crop()
+            && self.effects.blend_mode == BlendMode::Normal
             && self.opacity >= 1.0 - 1e-4
             && self.transform == clip.transform
             && project
@@ -486,12 +579,8 @@ fn has_audible_audio_in_window(
     false
 }
 
-fn validate_referenced_media(project: &Project) -> Result<(), ExportError> {
-    for trk in project
-        .timeline
-        .visible_video_tracks()
-        .chain(project.timeline.audible_audio_tracks())
-    {
+fn validate_referenced_media(project: &Project, audio_only: bool) -> Result<(), ExportError> {
+    let check_track = |trk: &kadr_core::Track| -> Result<(), ExportError> {
         for clip in &trk.clips {
             let Some(asset) = project.media.get(clip.source) else {
                 return Err(ExportError::MissingMedia {
@@ -506,6 +595,15 @@ fn validate_referenced_media(project: &Project) -> Result<(), ExportError> {
                 });
             }
         }
+        Ok(())
+    };
+    if !audio_only {
+        for trk in project.timeline.visible_video_tracks() {
+            check_track(trk)?;
+        }
+    }
+    for trk in project.timeline.audible_audio_tracks() {
+        check_track(trk)?;
     }
     Ok(())
 }
@@ -1070,6 +1168,191 @@ impl<'a> FrameEmitter<'a> {
     }
 }
 
+fn write_caption_sidecars(project: &Project, settings: &ExportSettings) -> Result<(), ExportError> {
+    if project.timeline.captions.is_empty() {
+        return Ok(());
+    }
+    if settings.export_srt_sidecar {
+        let srt_path = settings.output_path.with_extension("srt");
+        let srt_text = kadr_core::format_srt(&project.timeline.captions);
+        if let Err(e) = write_file_atomic(&srt_path, srt_text.as_bytes()) {
+            tracing::error!("failed to write SRT sidecar to {}: {e}", srt_path.display());
+            return Err(ExportError::Io(e));
+        }
+    }
+    if settings.export_ass_sidecar {
+        let ass_path = settings.output_path.with_extension("ass");
+        let ass_text =
+            kadr_core::format_ass(&project.timeline.captions, settings.width, settings.height);
+        if let Err(e) = write_file_atomic(&ass_path, ass_text.as_bytes()) {
+            tracing::error!("failed to write ASS sidecar to {}: {e}", ass_path.display());
+            return Err(ExportError::Io(e));
+        }
+    }
+    Ok(())
+}
+
+fn build_wav_header(sample_rate: u32, data_bytes: u32) -> [u8; 44] {
+    let channels: u16 = 2;
+    let bits_per_sample: u16 = 16;
+    let block_align: u16 = channels * (bits_per_sample / 8);
+    let byte_rate: u32 = sample_rate.saturating_mul(block_align as u32);
+    let riff_size: u32 = 36u32.saturating_add(data_bytes);
+
+    let mut hdr = [0u8; 44];
+    hdr[0..4].copy_from_slice(b"RIFF");
+    hdr[4..8].copy_from_slice(&riff_size.to_le_bytes());
+    hdr[8..12].copy_from_slice(b"WAVE");
+    hdr[12..16].copy_from_slice(b"fmt ");
+    hdr[16..20].copy_from_slice(&16u32.to_le_bytes());
+    hdr[20..22].copy_from_slice(&1u16.to_le_bytes()); // PCM
+    hdr[22..24].copy_from_slice(&channels.to_le_bytes());
+    hdr[24..28].copy_from_slice(&sample_rate.to_le_bytes());
+    hdr[28..32].copy_from_slice(&byte_rate.to_le_bytes());
+    hdr[32..34].copy_from_slice(&block_align.to_le_bytes());
+    hdr[34..36].copy_from_slice(&bits_per_sample.to_le_bytes());
+    hdr[36..40].copy_from_slice(b"data");
+    hdr[40..44].copy_from_slice(&data_bytes.to_le_bytes());
+    hdr
+}
+
+fn export_audio_only_wav(
+    project: &Project,
+    settings: &ExportSettings,
+    cancel: &AtomicBool,
+    progress_tx: Option<&Sender<ExportProgress>>,
+    on_progress: Option<&(dyn Fn() + Send + Sync)>,
+) -> Result<(), ExportError> {
+    let sr = settings.sample_rate;
+    let sr_f64 = sr as f64;
+    let dur = project.timeline.duration();
+    let total_samples = ((dur.as_secs_f64() * sr_f64).ceil() as u64).max(1);
+    let data_bytes_u64 = total_samples.saturating_mul(4);
+    if data_bytes_u64 > (u32::MAX as u64 - 36) {
+        return Err(ExportError::InvalidSettings(
+            "WAV output exceeds 4 GB RIFF container limit".into(),
+        ));
+    }
+    let data_bytes = data_bytes_u64 as u32;
+
+    let lifetimes = ExportLifetimes::compute(project);
+    let mut media_pool = ExportMediaPool::new(1);
+
+    let temp_path = temp_export_path(&settings.output_path);
+    let mut temp_guard = TempFileGuard::new(temp_path.clone());
+    if cancel.load(Ordering::Acquire) {
+        return Err(ExportError::Cancelled);
+    }
+
+    let send_progress = |cur: u64, frac: f32, eta: f64, done: bool| {
+        if let Some(tx) = progress_tx {
+            let _ = tx.send(ExportProgress {
+                current_frame: cur,
+                total_frames: total_samples,
+                fraction: frac,
+                eta_secs: eta,
+                encoder_name: Some("pcm_s16le (WAV)".into()),
+                done,
+                error: None,
+            });
+            if let Some(cb) = on_progress {
+                cb();
+            }
+        }
+    };
+
+    tracing::info!(
+        "starting audio-only WAV export {} Hz stereo ({} sample frames)",
+        sr,
+        total_samples
+    );
+    send_progress(0, 0.0, 0.0, false);
+
+    {
+        let file = std::fs::File::create(&temp_path)?;
+        let mut writer = BufWriter::with_capacity(64 * 1024, file);
+        let header = build_wav_header(sr, data_bytes);
+        writer.write_all(&header)?;
+
+        let mut audio_buf = vec![0.0_f32; WAV_STREAM_BLOCK_FRAMES * 2];
+        let mut clip_scratch: Vec<f32> = Vec::new();
+        let mut pcm_bytes = Vec::with_capacity(WAV_STREAM_BLOCK_FRAMES * 4);
+        let t_start = Instant::now();
+        let mut last_progress = t_start
+            .checked_sub(Duration::from_millis(PROGRESS_THROTTLE_MS))
+            .unwrap_or(t_start);
+
+        let mut pos: u64 = 0;
+        while pos < total_samples {
+            if cancel.load(Ordering::Acquire) {
+                return Err(ExportError::Cancelled);
+            }
+            let block_frames = (total_samples - pos).min(WAV_STREAM_BLOCK_FRAMES as u64) as usize;
+            let needed = block_frames * 2;
+            let block_t0 = Time::from_secs_f64(pos as f64 / sr_f64);
+            let block_t1 = Time::from_secs_f64((pos + block_frames as u64) as f64 / sr_f64);
+
+            if has_audible_audio_in_window(&project.timeline, block_t0, block_t1) {
+                media_pool.mix_audio_block(
+                    project,
+                    sr,
+                    pos,
+                    block_frames,
+                    &mut clip_scratch,
+                    &mut audio_buf[..needed],
+                )?;
+            } else {
+                audio_buf[..needed].fill(0.0);
+            }
+
+            pcm_bytes.clear();
+            for &sample in &audio_buf[..needed] {
+                let clamped = if sample.is_finite() {
+                    sample.clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                };
+                let s16 = (clamped * 32767.0).round() as i16;
+                pcm_bytes.extend_from_slice(&s16.to_le_bytes());
+            }
+            writer.write_all(&pcm_bytes)?;
+
+            pos += block_frames as u64;
+            media_pool.evict_finished_audio(&lifetimes, block_t1);
+
+            if progress_tx.is_some() {
+                let now = Instant::now();
+                if pos >= total_samples
+                    || now.duration_since(last_progress)
+                        >= Duration::from_millis(PROGRESS_THROTTLE_MS)
+                {
+                    last_progress = now;
+                    let frac = pos as f32 / total_samples as f32;
+                    let elapsed = t_start.elapsed().as_secs_f64();
+                    let eta = if pos > 0 {
+                        elapsed * ((total_samples - pos) as f64 / pos as f64)
+                    } else {
+                        0.0
+                    };
+                    send_progress(pos, frac, eta, false);
+                }
+            }
+        }
+
+        writer.flush()?;
+    }
+
+    if cancel.load(Ordering::Acquire) {
+        return Err(ExportError::Cancelled);
+    }
+
+    rename_with_retry(&temp_path, &settings.output_path)?;
+    temp_guard.disarm();
+    write_caption_sidecars(project, settings)?;
+    send_progress(total_samples, 1.0, 0.0, true);
+    Ok(())
+}
+
 fn export_project_sync_inner(
     project: &Project,
     settings: &ExportSettings,
@@ -1081,12 +1364,16 @@ fn export_project_sync_inner(
     if cancel.load(Ordering::Acquire) {
         return Err(ExportError::Cancelled);
     }
-    validate_referenced_media(project)?;
+    validate_referenced_media(project, settings.audio_only_wav)?;
 
     if let Some(parent) = settings.output_path.parent()
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent)?;
+    }
+
+    if settings.audio_only_wav {
+        return export_audio_only_wav(project, settings, cancel, progress_tx, on_progress);
     }
 
     let dur = project.timeline.duration();
@@ -1238,14 +1525,7 @@ fn export_project_sync_inner(
     encoder.finish()?;
     rename_with_retry(&temp_path, &settings.output_path)?;
     temp_guard.disarm();
-    if settings.export_srt_sidecar && !project.timeline.captions.is_empty() {
-        let srt_path = settings.output_path.with_extension("srt");
-        let srt_text = kadr_core::format_srt(&project.timeline.captions);
-        if let Err(e) = write_file_atomic(&srt_path, srt_text.as_bytes()) {
-            tracing::error!("failed to write SRT sidecar to {}: {e}", srt_path.display());
-            return Err(ExportError::Io(e));
-        }
-    }
+    write_caption_sidecars(project, settings)?;
     emitter.send_progress(total_frames, 1.0, 0.0, true);
     Ok(())
 }
@@ -1300,5 +1580,103 @@ mod tests {
             .join("out.srt");
         let err = write_file_atomic(&missing_path, b"test").unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn export_presets_apply_expected_dimensions_fps_and_wav_flag() {
+        let mut settings = ExportSettings::default();
+        assert!(!settings.export_ass_sidecar);
+        assert!(!settings.audio_only_wav);
+        assert_eq!(ExportPreset::ALL.len(), 7);
+
+        ExportPreset::YouTube1080p60.apply(&mut settings);
+        assert_eq!((settings.width, settings.height), (1920, 1080));
+        assert_eq!(settings.fps, Rational::fps(60, 1));
+        assert!(!settings.audio_only_wav);
+
+        ExportPreset::YouTube4K.apply(&mut settings);
+        assert_eq!((settings.width, settings.height), (3840, 2160));
+        assert_eq!(settings.fps, Rational::fps(30, 1));
+
+        ExportPreset::VerticalShorts1080x1920.apply(&mut settings);
+        assert_eq!((settings.width, settings.height), (1080, 1920));
+
+        ExportPreset::Square1080.apply(&mut settings);
+        assert_eq!((settings.width, settings.height), (1080, 1080));
+
+        ExportPreset::Web720p.apply(&mut settings);
+        assert_eq!((settings.width, settings.height), (1280, 720));
+
+        ExportPreset::AudioOnlyWav.apply(&mut settings);
+        assert!(settings.audio_only_wav);
+        assert!(!ExportPreset::AudioOnlyWav.name().is_empty());
+
+        ExportPreset::Custom.apply(&mut settings);
+        assert!(
+            !settings.audio_only_wav,
+            "switching back to ExportPreset::Custom must clear audio_only_wav"
+        );
+    }
+
+    #[test]
+    fn build_wav_header_and_empty_timeline_wav_edge_cases() {
+        let hdr = build_wav_header(48_000, 192_000);
+        assert_eq!(&hdr[0..4], b"RIFF");
+        assert_eq!(
+            u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]),
+            36 + 192_000
+        );
+        assert_eq!(&hdr[8..12], b"WAVE");
+        assert_eq!(
+            u32::from_le_bytes([hdr[24], hdr[25], hdr[26], hdr[27]]),
+            48_000
+        );
+        assert_eq!(
+            u32::from_le_bytes([hdr[28], hdr[29], hdr[30], hdr[31]]),
+            192_000
+        );
+        assert_eq!(u16::from_le_bytes([hdr[32], hdr[33]]), 4);
+        assert_eq!(u16::from_le_bytes([hdr[34], hdr[35]]), 16);
+        assert_eq!(&hdr[36..40], b"data");
+        assert_eq!(
+            u32::from_le_bytes([hdr[40], hdr[41], hdr[42], hdr[43]]),
+            192_000
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "kadr_empty_wav_{}_{}",
+            std::process::id(),
+            EXPORT_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav_path = dir.join("empty.wav");
+
+        let proj = Project::new("empty_wav");
+        let mut settings = ExportSettings::from_project(&proj, wav_path.clone());
+        ExportPreset::AudioOnlyWav.apply(&mut settings);
+        settings.export_srt_sidecar = true;
+        settings.export_ass_sidecar = true;
+
+        let cancel = AtomicBool::new(false);
+        export_project_sync(&proj, &settings, &cancel, None).unwrap();
+
+        let bytes = std::fs::read(&wav_path).unwrap();
+        assert_eq!(
+            bytes.len(),
+            48,
+            "empty timeline must produce 44B header + 4B (1 frame) silence"
+        );
+        assert_eq!(
+            u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
+            40
+        );
+        assert_eq!(
+            u32::from_le_bytes([bytes[40], bytes[41], bytes[42], bytes[43]]),
+            4
+        );
+        assert!(!wav_path.with_extension("srt").exists());
+        assert!(!wav_path.with_extension("ass").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

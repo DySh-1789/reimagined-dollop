@@ -610,6 +610,17 @@ pub struct ClipPropsSnapshot {
     pub color_adjust: (f32, f32, f32),
 }
 
+impl ClipPropsSnapshot {
+    pub fn from_clip(clip: &crate::clip::Clip) -> Self {
+        Self {
+            transform: clip.transform,
+            opacity: clip.opacity,
+            audio: clip.audio,
+            color_adjust: clip.color_adjust(),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct SetClipProps {
     pub clip_id: ClipId,
@@ -901,6 +912,195 @@ impl Command for RelocateMedia {
 
     fn label(&self) -> &str {
         "Relocate Media"
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+// ---------------------------------------------------------------------------
+// InsertFreezeFrame
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+pub struct InsertFreezeFrame {
+    pub track_id: TrackId,
+    pub clip_id: ClipId,
+    pub split_time: Time,
+    pub hold_duration: Time,
+    pub freeze_clip_id: Option<ClipId>,
+    pub right_clip_id: Option<ClipId>,
+    prev_delta: Option<TimelineDelta>,
+    after_delta: Option<TimelineDelta>,
+}
+
+impl InsertFreezeFrame {
+    pub fn new(track_id: TrackId, clip_id: ClipId, split_time: Time, hold_duration: Time) -> Self {
+        Self {
+            track_id,
+            clip_id,
+            split_time,
+            hold_duration,
+            freeze_clip_id: None,
+            right_clip_id: None,
+            prev_delta: None,
+            after_delta: None,
+        }
+    }
+}
+
+impl Command for InsertFreezeFrame {
+    fn apply(&mut self, project: &mut Project) -> Result<(), EditError> {
+        if let Some(after) = &self.after_delta {
+            self.prev_delta = Some(TimelineDelta::capture_matching(&project.timeline, after));
+            after.clone().restore(&mut project.timeline);
+            return Ok(());
+        }
+
+        if self.hold_duration.0 <= 0 {
+            return Err(EditError::InvalidEdit(
+                "freeze frame hold duration must be positive",
+            ));
+        }
+        ensure_unlocked(&project.timeline, self.track_id)?;
+
+        let backup = project.timeline.clone();
+        let trk = project
+            .timeline
+            .find_track_mut(self.track_id)
+            .ok_or(EditError::TrackNotFound(self.track_id))?;
+        let idx = trk
+            .clips
+            .iter()
+            .position(|c| c.id == self.clip_id)
+            .ok_or(EditError::ClipNotFound(self.clip_id))?;
+
+        let clip = &trk.clips[idx];
+        if self.split_time <= clip.timeline_start || self.split_time >= clip.timeline_end() {
+            return Err(EditError::InvalidSplitTime);
+        }
+
+        let orig_id = clip.id;
+        let left_dur = self.split_time - clip.timeline_start;
+        let right_dur = clip.timeline_end() - self.split_time;
+        let freeze_src_t = clip.timeline_to_source(self.split_time);
+        let (left_kf, right_kf) = clip.keyframes.split_at(left_dur);
+
+        let right_start = self
+            .split_time
+            .0
+            .checked_add(self.hold_duration.0)
+            .map(Time)
+            .ok_or(EditError::InvalidEdit("freeze frame timestamp overflow"))?;
+        for trailing in &trk.clips[idx + 1..] {
+            if trailing
+                .timeline_start
+                .0
+                .checked_add(self.hold_duration.0)
+                .is_none()
+            {
+                return Err(EditError::InvalidEdit("freeze frame timestamp overflow"));
+            }
+        }
+
+        let mut freeze_speed = crate::time::Rational::new(1, 1_000);
+        let mut freeze_source_in = freeze_src_t;
+        let mut right_source_in = freeze_src_t;
+        if let Some(asset) = project.media.get(clip.source)
+            && !asset.is_image
+        {
+            if self.hold_duration.scale(freeze_speed) > asset.duration {
+                freeze_speed = crate::time::Rational::new(1, 1_000_000);
+            }
+            if self.hold_duration.scale(freeze_speed) > asset.duration && asset.duration.0 > 0 {
+                let min_den = ((self.hold_duration.0 as i128) / (asset.duration.0 as i128))
+                    .saturating_add(2)
+                    .clamp(1_000_000, i64::MAX as i128) as i64;
+                freeze_speed = crate::time::Rational::new(1, min_den);
+            }
+            let needed = self.hold_duration.scale(freeze_speed);
+            if freeze_source_in + needed > asset.duration {
+                freeze_source_in = asset.duration.saturating_sub(needed).max(Time::ZERO);
+            }
+            let right_src_dur = right_dur.scale(clip.speed);
+            if right_source_in + right_src_dur > asset.duration {
+                right_source_in = asset.duration.saturating_sub(right_src_dur).max(Time::ZERO);
+            }
+        }
+
+        let mut left = clip.clone();
+        left.duration = left_dur;
+        left.keyframes = left_kf;
+
+        let mut freeze = clip.clone();
+        freeze.id = ClipId::new();
+        freeze.link = None;
+        freeze.timeline_start = self.split_time;
+        freeze.source_in = freeze_source_in;
+        freeze.duration = self.hold_duration;
+        freeze.speed = freeze_speed;
+        freeze.keyframes = crate::keyframes::ClipKeyframes::default();
+
+        let mut right = clip.clone();
+        right.id = ClipId::new();
+        right.link = None;
+        right.timeline_start = right_start;
+        right.source_in = right_source_in;
+        right.duration = right_dur;
+        right.keyframes = right_kf;
+
+        let freeze_id = freeze.id;
+        let right_id = right.id;
+
+        trk.clips[idx] = left;
+        trk.clips.insert(idx + 1, freeze);
+        trk.clips.insert(idx + 2, right);
+        for trailing in &mut trk.clips[idx + 3..] {
+            trailing.timeline_start += self.hold_duration;
+        }
+
+        for tr in &mut trk.transitions {
+            if tr.left == orig_id {
+                tr.left = right_id;
+            }
+        }
+        prune_invalid_transitions_on_track(trk, &project.media);
+
+        for m in &mut project.timeline.markers {
+            if m.clip_id == Some(orig_id) && m.time >= freeze_src_t {
+                m.clip_id = Some(right_id);
+            }
+        }
+
+        if let Err(e) = project.timeline.validate(&project.media) {
+            project.timeline = backup;
+            return Err(e.into());
+        }
+        if let Err(msg) = project.validate() {
+            project.timeline = backup;
+            return Err(EditError::ProjectValidation(msg));
+        }
+
+        self.freeze_clip_id = Some(freeze_id);
+        self.right_clip_id = Some(right_id);
+        let prev_delta = TimelineDelta::from_diff(backup, &project.timeline);
+        self.after_delta = Some(TimelineDelta::capture_matching(
+            &project.timeline,
+            &prev_delta,
+        ));
+        self.prev_delta = Some(prev_delta);
+        Ok(())
+    }
+
+    fn revert(&mut self, project: &mut Project) {
+        if let Some(delta) = self.prev_delta.take() {
+            delta.restore(&mut project.timeline);
+        }
+    }
+
+    fn label(&self) -> &str {
+        "Insert Freeze Frame"
     }
 
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {

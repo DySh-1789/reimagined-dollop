@@ -21,6 +21,7 @@ impl Language {
         }
     }
 
+    #[allow(dead_code)]
     pub const fn display_name(self) -> &'static str {
         match self {
             Self::En => "English",

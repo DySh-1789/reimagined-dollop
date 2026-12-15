@@ -10,21 +10,26 @@ pub mod media;
 pub mod project;
 pub mod time;
 pub mod timeline;
+pub mod titles;
 pub mod transition;
 
 pub use budget::{MemoryBudget, MemoryBudgetPreset};
-pub use captions::{CaptionCue, CaptionId, format_srt, format_vtt, parse_srt, parse_vtt};
+pub use captions::{
+    CaptionCue, CaptionId, format_ass, format_srt, format_vtt, parse_srt, parse_vtt,
+};
 pub use clip::{
-    Clip, ClipAudio, ClipEffectsParams, ClipId, EffectId, EffectInstance, EffectKind, LinkId,
-    Transform,
+    BlendMode, Clip, ClipAudio, ClipAudioDsp, ClipEffectsParams, ClipId, ColorPreset, EffectId,
+    EffectInstance, EffectKind, LinkId, Transform,
 };
 pub use command::{
-    AddCaption, AddClips, AddMarker, AddTrack, AddTransition, ClearKeyframes, ClipMove,
-    ClipPropsSnapshot, Command, EditError, History, ImportMedia, LinkClips, MAX_HISTORY, MoveClips,
-    RelocateMedia, RemoveCaption, RemoveClips, RemoveKeyframe, RemoveMarker, RemoveTrack,
-    RemoveTransition, ReplaceCaptions, RippleDelete, RippleTrim, RollingEdit, SetClipEffects,
-    SetClipProps, SetKeyframe, SetTrackFlags, SetTransitionDuration, SlideClip, SlipClip, SplitAt,
-    TrimClip, TrimEdge, UnlinkClips, UpdateCaption, UpdateMarker,
+    AddCaption, AddClips, AddMarker, AddTitle, AddTrack, AddTransition, ClearKeyframes,
+    ClipAttributesClipboard, ClipMove, ClipPropsSnapshot, Command, EditError, History, ImportMedia,
+    InsertFreezeFrame, LinkClips, MAX_HISTORY, MoveClips, PasteClipAttributes, RelocateMedia,
+    RemoveCaption, RemoveClips, RemoveKeyframe, RemoveMarker, RemoveTitle, RemoveTrack,
+    RemoveTransition, ReplaceCaptions, RippleDelete, RippleTrim, RollingEdit, SetClipAudioDsp,
+    SetClipEffects, SetClipProps, SetKeyframe, SetSequenceSettings, SetTrackFlags,
+    SetTransitionDuration, SetTransitionKind, SlideClip, SlipClip, SplitAt, TrimClip, TrimEdge,
+    UnlinkClips, UpdateCaption, UpdateMarker, UpdateTitle,
 };
 pub use frame::{PixelFormat, Plane, VideoFrame, next_frame_id};
 pub use io::{
@@ -32,15 +37,16 @@ pub use io::{
     save_project, write_autosave,
 };
 pub use keyframes::{ClipKeyframes, Easing, Keyframe, KeyframeParam, KeyframeTrack};
-pub use marker::{Marker, MarkerColor, MarkerId};
+pub use marker::{Marker, MarkerColor, MarkerId, format_youtube_chapters};
 pub use media::{
     AudioStreamInfo, ColorInfo, ColorRange, ColorSpace, MediaAsset, MediaId, MediaPool,
     StreamIndex, VideoStreamInfo,
 };
-pub use project::{PROJECT_SCHEMA_VERSION, Project, SequenceSettings};
+pub use project::{AspectPreset, PROJECT_SCHEMA_VERSION, Project, SequenceSettings};
 pub use time::{Rational, TICKS_PER_SECOND, Time, rescale_i128};
 pub use timeline::{
     ActiveAudioClip, ActiveVideoLayer, ActiveVideoSource, Timeline, Track, TrackId, TrackKind,
     ValidationError, is_opaque_fullscreen_geometry,
 };
+pub use titles::{TitleAlign, TitleAnimation, TitleId, TitleOverlay, TitlePreset};
 pub use transition::{Transition, TransitionAlign, TransitionId, TransitionKind};

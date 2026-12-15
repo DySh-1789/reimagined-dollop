@@ -683,3 +683,89 @@ fn v023_export_fractional_fps_occlusion_image_and_linear_cpu_readback() {
     drop(dec);
     let _ = std::fs::remove_file(&out_mp4);
 }
+
+#[test]
+fn v060_audio_only_wav_export_and_ass_sidecar() {
+    let music = probe(&fixture("music_44k.wav")).unwrap();
+    let music_id = music.id;
+
+    let mut proj = Project::new("v060_wav_ass");
+    proj.settings.width = 1280;
+    proj.settings.height = 720;
+    proj.settings.fps = Rational::fps(30, 1);
+    proj.settings.sample_rate = 48_000;
+
+    let mut hist = History::new();
+    hist.execute(&mut proj, Box::new(ImportMedia::new(music)))
+        .unwrap();
+
+    let a1 = proj.timeline.audio_tracks[0].id;
+    let a_clip = Clip::new(
+        music_id,
+        StreamIndex(0),
+        Time::ZERO,
+        Time::ZERO,
+        Time::from_secs_f64(1.0),
+    );
+    hist.execute(&mut proj, Box::new(AddClips::new(vec![(a1, a_clip)])))
+        .unwrap();
+    proj.timeline.captions.push(CaptionCue {
+        id: CaptionId::new(),
+        start: Time::ZERO,
+        end: Time::from_secs_f64(1.0),
+        text: "Hello ASS".into(),
+    });
+
+    let dir = std::env::temp_dir().join(format!("kadr_v060_wav_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let out_wav = dir.join("mix.wav");
+    let mut settings = ExportSettings::from_project(&proj, out_wav.clone());
+    ExportPreset::AudioOnlyWav.apply(&mut settings);
+    settings.export_ass_sidecar = true;
+
+    let cancel = AtomicBool::new(false);
+    export_project_sync(&proj, &settings, &cancel, None).unwrap();
+
+    // Verify RIFF/WAVE 16-bit stereo PCM header & expected byte length
+    let bytes = std::fs::read(&out_wav).unwrap();
+    assert!(bytes.len() > 44);
+    assert_eq!(&bytes[0..4], b"RIFF");
+    assert_eq!(&bytes[8..12], b"WAVE");
+    assert_eq!(&bytes[12..16], b"fmt ");
+    assert_eq!(u16::from_le_bytes([bytes[20], bytes[21]]), 1); // PCM
+    assert_eq!(u16::from_le_bytes([bytes[22], bytes[23]]), 2); // Stereo
+    assert_eq!(
+        u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]),
+        48_000
+    );
+    assert_eq!(u16::from_le_bytes([bytes[34], bytes[35]]), 16); // 16-bit
+    assert_eq!(&bytes[36..40], b"data");
+    let data_bytes = u32::from_le_bytes([bytes[40], bytes[41], bytes[42], bytes[43]]) as usize;
+    assert_eq!(bytes.len(), 44 + data_bytes);
+    assert_eq!(data_bytes, 48_000 * 4);
+
+    // Verify audio is non-silent
+    let has_signal = bytes[44..]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .any(|c| i16::from_le_bytes(*c).abs() > 100);
+    assert!(
+        has_signal,
+        "expected non-silent PCM samples in exported WAV"
+    );
+
+    // Verify ASS sidecar was written atomically next to output
+    let ass_path = out_wav.with_extension("ass");
+    let ass_text = std::fs::read_to_string(&ass_path).unwrap();
+    assert!(
+        ass_text.contains("[Script Info]"),
+        "ASS header missing:\n{ass_text}"
+    );
+    assert!(
+        ass_text.contains("Hello ASS"),
+        "ASS cue text missing:\n{ass_text}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

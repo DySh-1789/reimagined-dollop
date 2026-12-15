@@ -6,6 +6,49 @@ use uuid::Uuid;
 
 pub const PROJECT_SCHEMA_VERSION: u32 = 1;
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AspectPreset {
+    Landscape1080p,
+    Landscape4K,
+    VerticalShorts,
+    Square1080,
+    Classic4x3,
+    Ultrawide21x9,
+}
+
+impl AspectPreset {
+    pub const ALL: [Self; 6] = [
+        Self::Landscape1080p,
+        Self::Landscape4K,
+        Self::VerticalShorts,
+        Self::Square1080,
+        Self::Classic4x3,
+        Self::Ultrawide21x9,
+    ];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Landscape1080p => "16:9 1080p (1920x1080)",
+            Self::Landscape4K => "16:9 4K (3840x2160)",
+            Self::VerticalShorts => "9:16 Vertical (1080x1920)",
+            Self::Square1080 => "1:1 Square (1080x1080)",
+            Self::Classic4x3 => "4:3 Classic (1440x1080)",
+            Self::Ultrawide21x9 => "21:9 Ultrawide (2560x1080)",
+        }
+    }
+
+    pub const fn dimensions(self) -> (u32, u32) {
+        match self {
+            Self::Landscape1080p => (1920, 1080),
+            Self::Landscape4K => (3840, 2160),
+            Self::VerticalShorts => (1080, 1920),
+            Self::Square1080 => (1080, 1080),
+            Self::Classic4x3 => (1440, 1080),
+            Self::Ultrawide21x9 => (2560, 1080),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SequenceSettings {
     pub width: u32,
@@ -37,9 +80,9 @@ pub struct Project {
 
 impl SequenceSettings {
     pub fn validate(&self) -> Result<(), String> {
-        if self.width < 2 || self.height < 2 {
+        if self.width < 16 || self.height < 16 {
             return Err(format!(
-                "invalid sequence dimensions {}x{} (must be >= 2x2)",
+                "invalid sequence dimensions {}x{} (must be >= 16x16)",
                 self.width, self.height
             ));
         }
@@ -75,6 +118,7 @@ impl Project {
                 ],
                 markers: Vec::new(),
                 captions: Vec::new(),
+                titles: Vec::new(),
             },
         }
     }
@@ -88,6 +132,30 @@ impl Project {
                 return Err(format!(
                     "media '{}' has invalid video fps {}/{}",
                     asset.name, v.fps.num, v.fps.den
+                ));
+            }
+        }
+        for title in &self.timeline.titles {
+            if title.start.0 < 0 || title.duration.0 <= 0 {
+                return Err(format!(
+                    "title {:?} has invalid timing (start={}, duration={})",
+                    title.id, title.start.0, title.duration.0
+                ));
+            }
+            if !(title.pos_x.is_finite()
+                && title.pos_y.is_finite()
+                && title.font_size.is_finite()
+                && title.outline_px.is_finite())
+            {
+                return Err(format!(
+                    "title {:?} contains non-finite float value",
+                    title.id
+                ));
+            }
+            if title.font_size <= 0.0 || title.outline_px < 0.0 {
+                return Err(format!(
+                    "title {:?} has invalid font_size ({}) or outline_px ({})",
+                    title.id, title.font_size, title.outline_px
                 ));
             }
         }
@@ -130,6 +198,42 @@ impl Project {
                                 && similarity.is_finite()
                                 && smoothness.is_finite()
                         }
+                        crate::clip::EffectKind::Crop {
+                            left,
+                            right,
+                            top,
+                            bottom,
+                        } => {
+                            left.is_finite()
+                                && right.is_finite()
+                                && top.is_finite()
+                                && bottom.is_finite()
+                        }
+                        crate::clip::EffectKind::Flip { .. } => true,
+                        crate::clip::EffectKind::HueShift { degrees } => degrees.is_finite(),
+                        crate::clip::EffectKind::Blur { radius } => radius.is_finite(),
+                        crate::clip::EffectKind::Sharpen { amount } => amount.is_finite(),
+                        crate::clip::EffectKind::ColorWheels { lift, gamma, gain } => {
+                            lift.iter().all(|c| c.is_finite())
+                                && gamma.iter().all(|c| c.is_finite())
+                                && gain.iter().all(|c| c.is_finite())
+                        }
+                        crate::clip::EffectKind::BlendMode { .. } => true,
+                        crate::clip::EffectKind::AudioEq {
+                            low_db,
+                            mid_db,
+                            high_db,
+                        } => low_db.is_finite() && mid_db.is_finite() && high_db.is_finite(),
+                        crate::clip::EffectKind::AudioDynamics {
+                            gate_threshold_db,
+                            comp_threshold_db,
+                            comp_ratio,
+                        } => {
+                            gate_threshold_db.is_finite()
+                                && comp_threshold_db.is_finite()
+                                && comp_ratio.is_finite()
+                        }
+                        crate::clip::EffectKind::AudioFades { .. } => true,
                     };
                     if !ok {
                         return Err(format!(

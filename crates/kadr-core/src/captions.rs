@@ -94,6 +94,16 @@ fn format_timestamp(t: Time, sep: char) -> String {
     format!("{hours:02}:{mins:02}:{secs:02}{sep}{ms:03}")
 }
 
+fn format_ass_timestamp(t: Time) -> String {
+    let total_cs = rescale_i128(t.0.max(0), 1, TICKS_PER_SECOND, 1, 100).max(0);
+    let cs = total_cs % 100;
+    let total_secs = total_cs / 100;
+    let secs = total_secs % 60;
+    let mins = (total_secs / 60) % 60;
+    let hours = total_secs / 3_600;
+    format!("{hours}:{mins:02}:{secs:02}.{cs:02}")
+}
+
 fn is_vtt_non_cue_header(first_line: &str) -> bool {
     let trimmed = first_line.trim_start();
     for kw in ["NOTE", "STYLE", "REGION", "WEBVTT"] {
@@ -195,6 +205,68 @@ pub fn format_vtt(cues: &[CaptionCue]) -> String {
             format_timestamp(cue.end, '.')
         );
         let _ = writeln!(out, "{}", cue.text);
+    }
+    out
+}
+
+fn escape_ass_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push_str("\\N");
+            }
+            '\n' => out.push_str("\\N"),
+            '{' => out.push('('),
+            '}' => out.push(')'),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Formats `CaptionCue` entries as SubStation Alpha v4+ (`.ass`) subtitle text.
+pub fn format_ass(cues: &[CaptionCue], width: u32, height: u32) -> String {
+    let play_res_x = width.max(2);
+    let play_res_y = height.max(2);
+    let font_size = (play_res_y / 20).max(16);
+    let margin_v = (play_res_y / 18).max(12);
+    let margin_lr = (play_res_x / 32).max(10);
+
+    let mut out = String::new();
+    let _ = writeln!(out, "[Script Info]");
+    let _ = writeln!(out, "Title: kadr Subtitles");
+    let _ = writeln!(out, "ScriptType: v4.00+");
+    let _ = writeln!(out, "PlayResX: {play_res_x}");
+    let _ = writeln!(out, "PlayResY: {play_res_y}");
+    let _ = writeln!(out, "WrapStyle: 0");
+    let _ = writeln!(out, "ScaledBorderAndShadow: yes");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "[V4+ Styles]");
+    let _ = writeln!(
+        out,
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding"
+    );
+    let _ = writeln!(
+        out,
+        "Style: Default,Arial,{font_size},&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,2,{margin_lr},{margin_lr},{margin_v},1"
+    );
+    let _ = writeln!(out);
+    let _ = writeln!(out, "[Events]");
+    let _ = writeln!(
+        out,
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"
+    );
+
+    for cue in cues {
+        let start = format_ass_timestamp(cue.start);
+        let end = format_ass_timestamp(cue.end);
+        let escaped = escape_ass_text(&cue.text);
+        let _ = writeln!(out, "Dialogue: 0,{start},{end},Default,,0,0,0,,{escaped}");
     }
     out
 }

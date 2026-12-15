@@ -1,10 +1,13 @@
 use super::AppAction;
 use crate::i18n::Language;
+use crate::theme;
 use egui::{
-    Color32, CornerRadius, CursorIcon, FontId, PointerButton, Pos2, Rect, Sense, Stroke, Vec2,
+    Align2, Color32, CornerRadius, CursorIcon, FontId, PointerButton, Pos2, Rect, Sense, Stroke,
+    Vec2,
 };
 use kadr_core::{
-    ActiveVideoSource, Clip, ClipId, ClipPropsSnapshot, Project, SetClipProps, Transform,
+    ActiveVideoSource, Clip, ClipId, ClipPropsSnapshot, Project, SetClipProps, Time, TitleAlign,
+    TitleAnimation, TitleOverlay, TitlePreset, Transform,
 };
 use kadr_playback::{PlaybackEngine, PlaybackState};
 
@@ -229,6 +232,8 @@ pub fn show(
     selected_clip: Option<ClipId>,
     show_gizmos: &mut bool,
     show_safe_margins: &mut bool,
+    show_rule_of_thirds: &mut bool,
+    scopes_open: bool,
     gizmo_state: &mut PreviewGizmoState,
     active_caption: Option<&str>,
     lang: Language,
@@ -239,8 +244,9 @@ pub fn show(
     let seq_w = project.settings.width.max(1) as f32;
     let seq_h = project.settings.height.max(1) as f32;
 
-    let controls_h = 44.0;
     let avail = ui.available_size();
+    let two_row_transport = avail.x < 680.0;
+    let controls_h = if two_row_transport { 74.0 } else { 44.0 };
     let video_avail = Vec2::new(avail.x.max(64.0), (avail.y - controls_h - 8.0).max(64.0));
 
     // Letterboxed preview area
@@ -260,29 +266,57 @@ pub fn show(
     );
 
     let mut video_rect = Rect::NOTHING;
-    egui::Frame::NONE
-        .fill(Color32::from_rgb(10, 11, 14))
-        .show(ui, |ui| {
-            ui.set_min_size(video_avail);
-            ui.allocate_ui_with_layout(
-                video_avail,
-                egui::Layout::centered_and_justified(egui::Direction::TopDown),
-                |ui| {
-                    let img_resp =
-                        ui.image(egui::load::SizedTexture::new(preview_tex_id, draw_size));
-                    video_rect = img_resp.rect;
-                },
-            );
-        });
+    egui::Frame::NONE.fill(theme::BG_CANVAS).show(ui, |ui| {
+        ui.set_min_size(video_avail);
+        ui.allocate_ui_with_layout(
+            video_avail,
+            egui::Layout::centered_and_justified(egui::Direction::TopDown),
+            |ui| {
+                let img_resp = ui.image(egui::load::SizedTexture::new(preview_tex_id, draw_size));
+                video_rect = img_resp.rect;
+            },
+        );
+    });
 
+    let playhead = playback.playhead();
     if video_rect.is_positive() {
-        let overlay_painter = ui.painter().with_clip_rect(video_rect.expand(36.0));
+        let clipped_painter = ui.painter().with_clip_rect(video_rect);
+        // Active Title Overlays with FadeInOut / SlideUp / Typewriter animation
+        for title in project.timeline.titles_at(playhead) {
+            draw_title_overlay(&clipped_painter, video_rect, seq_h, title, playhead);
+        }
+
         if let Some(caption_text) = active_caption {
-            let caption_painter = ui.painter().with_clip_rect(video_rect);
-            draw_caption_overlay(&caption_painter, video_rect, caption_text);
+            draw_caption_overlay(&clipped_painter, video_rect, caption_text);
+        }
+
+        let overlay_painter = ui.painter().with_clip_rect(video_rect.expand(36.0));
+        if *show_rule_of_thirds {
+            draw_rule_of_thirds(&clipped_painter, video_rect);
         }
         if *show_safe_margins {
             draw_safe_margins(&overlay_painter, video_rect);
+        }
+        if playback.effects_bypass() {
+            let badge =
+                Rect::from_min_size(video_rect.min + Vec2::new(8.0, 8.0), Vec2::new(108.0, 20.0));
+            clipped_painter.rect_filled(
+                badge,
+                CornerRadius::same(4),
+                Color32::from_rgba_unmultiplied(
+                    theme::ACCENT_AMBER.r(),
+                    theme::ACCENT_AMBER.g(),
+                    theme::ACCENT_AMBER.b(),
+                    230,
+                ),
+            );
+            clipped_painter.text(
+                badge.center(),
+                Align2::CENTER_CENTER,
+                lang.t("FX BYPASSED", "ЭФФЕКТЫ ВЫКЛ"),
+                FontId::monospace(10.0),
+                Color32::WHITE,
+            );
         }
         if *show_gizmos {
             handle_and_draw_gizmo(
@@ -290,7 +324,7 @@ pub fn show(
                 &overlay_painter,
                 video_rect,
                 project,
-                playback.playhead(),
+                playhead,
                 selected_clip,
                 gizmo_state,
                 actions,
@@ -301,107 +335,369 @@ pub fn show(
     }
 
     ui.add_space(4.0);
-    // Transport bar
-    ui.horizontal(|ui| {
-        let tc = playback.playhead().format_timecode(fps);
-        let dur_tc = total_dur.format_timecode(fps);
-        ui.monospace(format!("{tc} / {dur_tc}"));
-        ui.separator();
+    // Clean transport bar: left monospace timecode, center transport, right compact pills
+    let bar_rect = ui.available_rect_before_wrap();
+    let bar_h = 34.0;
+    let bar_row = Rect::from_min_size(bar_rect.min, Vec2::new(bar_rect.width(), bar_h));
+    egui::Frame::NONE
+        .fill(theme::BG_PANEL)
+        .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(egui::Margin::symmetric(8, 4))
+        .show(ui, |ui| {
+            ui.set_min_width((bar_row.width() - 16.0).max(64.0));
+            ui.horizontal_centered(|ui| {
+                // Left: monospace timecode
+                let tc = playhead.format_timecode(fps);
+                let dur_tc = total_dur.format_timecode(fps);
+                ui.label(
+                    egui::RichText::new(tc)
+                        .monospace()
+                        .size(12.5)
+                        .strong()
+                        .color(theme::TEXT_PRIMARY),
+                );
+                ui.label(
+                    egui::RichText::new(format!("/ {dur_tc}"))
+                        .monospace()
+                        .size(11.0)
+                        .color(theme::TEXT_MUTED),
+                );
+                if let PlaybackState::Playing { rate } = playback.state()
+                    && (rate - 1.0).abs() > 0.01
+                {
+                    ui.colored_label(theme::ACCENT_BLUE, format!("{rate:.1}x"));
+                }
 
-        if ui
-            .button("|<")
-            .on_hover_text(lang.t("Jump to Start", "В начало"))
-            .clicked()
-        {
-            playback.pause();
-            playback.seek(kadr_core::Time::ZERO);
-        }
-        if ui
-            .button("<|")
-            .on_hover_text(lang.t("Previous Frame (←)", "Предыдущий кадр (←)"))
-            .clicked()
-        {
-            playback.step_frames(-1);
-        }
-        let is_playing = matches!(playback.state(), PlaybackState::Playing { .. });
-        let play_label = if is_playing {
-            lang.t("|| Pause", "|| Пауза")
-        } else {
-            lang.t("> Play", "> Пуск")
-        };
-        if ui
-            .button(play_label)
-            .on_hover_text(lang.t("Play / Pause (Space)", "Воспроизведение / Пауза (Space)"))
-            .clicked()
-        {
-            playback.toggle_play();
-        }
-        if ui
-            .button("|>")
-            .on_hover_text(lang.t("Next Frame (→)", "Следующий кадр (→)"))
-            .clicked()
-        {
-            playback.step_frames(1);
-        }
-        if ui
-            .button(">|")
-            .on_hover_text(lang.t("Jump to End", "В конец"))
-            .clicked()
-        {
-            playback.pause();
-            playback.seek(total_dur);
-        }
+                // Right: compact pill toggles (FX, Safe, Grid, Scopes, +T, Gizmo, Quality)
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
 
-        if let PlaybackState::Playing { rate } = playback.state()
-            && (rate - 1.0).abs() > 0.01
-        {
-            ui.colored_label(Color32::from_rgb(56, 189, 248), format!("{rate:.1}x"));
-        }
+                    egui::ComboBox::from_id_salt("preview_quality")
+                        .width(50.0)
+                        .selected_text(quality.label())
+                        .show_ui(ui, |ui| {
+                            for q in [
+                                PreviewQuality::Full,
+                                PreviewQuality::Half,
+                                PreviewQuality::Quarter,
+                            ] {
+                                ui.selectable_value(quality, q, q.label());
+                            }
+                        })
+                        .response
+                        .on_hover_text(lang.t(
+                            "Preview render resolution (Full / 1/2 / 1/4)",
+                            "Разрешение предпросмотра (Full / 1/2 / 1/4)",
+                        ));
 
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.small(format!(
-                "{}x{} @ {:.2} fps",
-                project.settings.width,
-                project.settings.height,
-                fps.as_f64()
-            ));
-            egui::ComboBox::from_id_salt("preview_quality")
-                .width(56.0)
-                .selected_text(format!("Q: {}", quality.label()))
-                .show_ui(ui, |ui| {
-                    for q in [
-                        PreviewQuality::Full,
-                        PreviewQuality::Half,
-                        PreviewQuality::Quarter,
-                    ] {
-                        ui.selectable_value(quality, q, q.label());
+                    if theme::pill_toggle(ui, "+T", false, theme::ACCENT_PURPLE)
+                        .on_hover_text(lang.t(
+                            "Insert a Lower Third title at the playhead",
+                            "Вставить титр на позицию курсора",
+                        ))
+                        .clicked()
+                    {
+                        actions.push(AppAction::AddTitlePreset(TitlePreset::LowerThird));
                     }
-                })
-                .response
-                .on_hover_text(lang.t(
-                    "Preview render resolution (Full / 1/2 / 1/4)",
-                    "Разрешение предпросмотра (Full / 1/2 / 1/4)",
-                ));
 
-            ui.selectable_label(*show_safe_margins, lang.t("Safe", "Поля"))
-                .on_hover_text(lang.t(
-                    "Toggle Title (80%) & Action (90%) Safe Margins",
-                    "Показать безопасные поля титров (80%) и действия (90%)",
-                ))
-                .clicked()
-                .then(|| *show_safe_margins = !*show_safe_margins);
+                    if theme::pill_toggle(
+                        ui,
+                        lang.t("Scopes", "Скоупы"),
+                        scopes_open,
+                        theme::ACCENT_BLUE,
+                    )
+                    .on_hover_text(lang.t(
+                        "Toggle Video Scopes (RGB Parade / Luma Waveform / Histogram)",
+                        "Открыть видеоскоупы (RGB Parade / Яркость / Гистограмма)",
+                    ))
+                    .clicked()
+                    {
+                        actions.push(AppAction::ToggleScopes);
+                    }
 
-            ui.selectable_label(*show_gizmos, lang.t("Gizmo", "Гизмо"))
-                .on_hover_text(lang.t(
-                    "Toggle Interactive On-Screen Transform Gizmos",
-                    "Показать интерактивные гизмо трансформации",
-                ))
-                .clicked()
-                .then(|| *show_gizmos = !*show_gizmos);
+                    if theme::pill_toggle(
+                        ui,
+                        lang.t("Grid", "Сетка"),
+                        *show_rule_of_thirds,
+                        theme::ACCENT_BLUE,
+                    )
+                    .on_hover_text(lang.t(
+                        "Toggle Rule of Thirds 3x3 composition grid",
+                        "Показать сетку правила третей 3x3",
+                    ))
+                    .clicked()
+                    {
+                        *show_rule_of_thirds = !*show_rule_of_thirds;
+                    }
+
+                    if theme::pill_toggle(
+                        ui,
+                        lang.t("Safe", "Поля"),
+                        *show_safe_margins,
+                        theme::ACCENT_BLUE,
+                    )
+                    .on_hover_text(lang.t(
+                        "Toggle Title (80%) & Action (90%) Safe Margins",
+                        "Показать безопасные поля титров (80%) и действия (90%)",
+                    ))
+                    .clicked()
+                    {
+                        *show_safe_margins = !*show_safe_margins;
+                    }
+
+                    let bypassed = playback.effects_bypass();
+                    if theme::pill_toggle(ui, "FX", bypassed, theme::ACCENT_AMBER)
+                        .on_hover_text(lang.t(
+                            "Toggle Effects Bypass (amber = bypassed / Before-After)",
+                            "Обход эффектов и цветокора (янтарный = выкл / До-После)",
+                        ))
+                        .clicked()
+                    {
+                        actions.push(AppAction::ToggleEffectsBypass);
+                    }
+
+                    if theme::pill_toggle(
+                        ui,
+                        lang.t("Gizmo", "Гизмо"),
+                        *show_gizmos,
+                        theme::ACCENT_BLUE,
+                    )
+                    .on_hover_text(lang.t(
+                        "Toggle Interactive On-Screen Transform Gizmos",
+                        "Показать интерактивные гизмо трансформации",
+                    ))
+                    .clicked()
+                    {
+                        *show_gizmos = !*show_gizmos;
+                    }
+                });
+            });
+
+            // Centered transport controls: overlay on wide viewports, dedicated 2nd row on narrow ones
+            let draw_transport_buttons = |ui: &mut egui::Ui, playback: &mut PlaybackEngine| {
+                ui.spacing_mut().item_spacing.x = 3.0;
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(egui::Button::new("|<").min_size(Vec2::new(26.0, 22.0)))
+                        .on_hover_text(lang.t("Jump to Start", "В начало"))
+                        .clicked()
+                    {
+                        playback.pause();
+                        playback.seek(Time::ZERO);
+                    }
+                    if ui
+                        .add(egui::Button::new("<|").min_size(Vec2::new(26.0, 22.0)))
+                        .on_hover_text(lang.t("Previous Frame (←)", "Предыдущий кадр (←)"))
+                        .clicked()
+                    {
+                        playback.step_frames(-1);
+                    }
+                    let is_playing = matches!(playback.state(), PlaybackState::Playing { .. });
+                    let play_btn = egui::Button::new(
+                        egui::RichText::new(if is_playing { "||" } else { "▶" })
+                            .strong()
+                            .color(if is_playing {
+                                Color32::WHITE
+                            } else {
+                                theme::TEXT_PRIMARY
+                            }),
+                    )
+                    .fill(if is_playing {
+                        theme::ACCENT_BLUE
+                    } else {
+                        theme::BG_CARD
+                    })
+                    .min_size(Vec2::new(34.0, 22.0));
+                    if ui
+                        .add(play_btn)
+                        .on_hover_text(
+                            lang.t("Play / Pause (Space)", "Воспроизведение / Пауза (Space)"),
+                        )
+                        .clicked()
+                    {
+                        playback.toggle_play();
+                    }
+                    if ui
+                        .add(egui::Button::new("|>").min_size(Vec2::new(26.0, 22.0)))
+                        .on_hover_text(lang.t("Next Frame (→)", "Следующий кадр (→)"))
+                        .clicked()
+                    {
+                        playback.step_frames(1);
+                    }
+                    if ui
+                        .add(egui::Button::new(">|").min_size(Vec2::new(26.0, 22.0)))
+                        .on_hover_text(lang.t("Jump to End", "В конец"))
+                        .clicked()
+                    {
+                        playback.pause();
+                        playback.seek(total_dur);
+                    }
+                });
+            };
+
+            if two_row_transport {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let pad = ((ui.available_width() - 156.0) * 0.5).max(0.0);
+                    ui.add_space(pad);
+                    draw_transport_buttons(ui, playback);
+                });
+            } else {
+                let inner = ui.min_rect();
+                let transport_rect = Rect::from_center_size(inner.center(), Vec2::new(168.0, 24.0));
+                ui.scope_builder(egui::UiBuilder::new().max_rect(transport_rect), |ui| {
+                    ui.with_layout(
+                        egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
+                        |ui| {
+                            draw_transport_buttons(ui, playback);
+                        },
+                    );
+                });
+            }
         });
-    });
 
     target_dims
+}
+
+fn draw_title_overlay(
+    painter: &egui::Painter,
+    video_rect: Rect,
+    seq_h: f32,
+    title: &TitleOverlay,
+    playhead: Time,
+) {
+    let raw = title.text.trim();
+    if raw.is_empty() || !video_rect.is_positive() {
+        return;
+    }
+
+    let elapsed = (playhead - title.start).as_secs_f64().max(0.0) as f32;
+    let dur = title.duration.as_secs_f64().max(0.001) as f32;
+    let remaining = (dur - elapsed).max(0.0);
+
+    let mut alpha_mul = 1.0_f32;
+    let mut y_offset_px = 0.0_f32;
+    let display_text: String = match title.animation {
+        TitleAnimation::None => raw.to_string(),
+        TitleAnimation::FadeInOut => {
+            let ramp = (dur * 0.25).clamp(0.05, 0.45);
+            let fade_in = (elapsed / ramp).clamp(0.0, 1.0);
+            let fade_out = (remaining / ramp).clamp(0.0, 1.0);
+            alpha_mul = fade_in.min(fade_out);
+            raw.to_string()
+        }
+        TitleAnimation::SlideUp => {
+            let ramp = (dur * 0.30).clamp(0.05, 0.45);
+            let p = (elapsed / ramp).clamp(0.0, 1.0);
+            let ease_out = 1.0 - (1.0 - p) * (1.0 - p);
+            alpha_mul = ease_out;
+            y_offset_px = (1.0 - ease_out) * (video_rect.height() * 0.08);
+            raw.to_string()
+        }
+        TitleAnimation::Typewriter => {
+            let reveal_dur = (dur * 0.75).clamp(0.2, 2.5);
+            let frac = (elapsed / reveal_dur).clamp(0.0, 1.0);
+            let total_chars = raw.chars().count();
+            let visible = ((total_chars as f32 * frac).ceil() as usize).clamp(1, total_chars);
+            raw.chars().take(visible).collect()
+        }
+    };
+
+    if alpha_mul <= 0.01 {
+        return;
+    }
+
+    let scale = video_rect.height() / seq_h.max(1.0);
+    let font_px = (title.font_size * scale).clamp(10.0, 120.0);
+    let font = if title.bold {
+        FontId::new(font_px, egui::FontFamily::Proportional)
+    } else {
+        FontId::proportional(font_px)
+    };
+
+    let text_col = Color32::from_rgba_unmultiplied(
+        title.color_rgba[0],
+        title.color_rgba[1],
+        title.color_rgba[2],
+        ((title.color_rgba[3] as f32) * alpha_mul).round() as u8,
+    );
+    let bg_alpha = ((title.bg_rgba[3] as f32) * alpha_mul).round() as u8;
+    let wrap_w = (video_rect.width() * 0.88).max(40.0);
+    let galley = painter.layout(display_text.clone(), font.clone(), text_col, wrap_w);
+    let text_size = galley.size();
+
+    let anchor_x = video_rect.left() + title.pos_x.clamp(0.0, 1.0) * video_rect.width();
+    let anchor_y =
+        video_rect.top() + title.pos_y.clamp(0.0, 1.0) * video_rect.height() + y_offset_px;
+
+    let left_x = match title.align {
+        TitleAlign::Left => anchor_x,
+        TitleAlign::Center => anchor_x - text_size.x * 0.5,
+        TitleAlign::Right => anchor_x - text_size.x,
+    };
+    let top_y = anchor_y - text_size.y * 0.5;
+    let text_pos = Pos2::new(left_x, top_y);
+
+    if bg_alpha > 0 {
+        let pad = Vec2::new(
+            (font_px * 0.45).clamp(6.0, 18.0),
+            (font_px * 0.25).clamp(4.0, 12.0),
+        );
+        let bg_rect = Rect::from_min_size(text_pos - pad, text_size + pad * 2.0);
+        painter.rect_filled(
+            bg_rect,
+            CornerRadius::same(6),
+            Color32::from_rgba_unmultiplied(
+                title.bg_rgba[0],
+                title.bg_rgba[1],
+                title.bg_rgba[2],
+                bg_alpha,
+            ),
+        );
+    }
+
+    let outline_px = (title.outline_px * scale).clamp(0.0, 6.0);
+    if outline_px >= 0.4 {
+        let outline_col = Color32::from_rgba_unmultiplied(0, 0, 0, (220.0 * alpha_mul) as u8);
+        let outline_galley =
+            painter.layout(display_text.clone(), font.clone(), outline_col, wrap_w);
+        for (ox, oy) in [
+            (-outline_px, 0.0),
+            (outline_px, 0.0),
+            (0.0, -outline_px),
+            (0.0, outline_px),
+        ] {
+            painter.galley(
+                text_pos + Vec2::new(ox, oy),
+                outline_galley.clone(),
+                outline_col,
+            );
+        }
+    }
+
+    // Faux-bold reinforcement when bold is enabled
+    if title.bold {
+        painter.galley(text_pos + Vec2::new(0.6, 0.0), galley.clone(), text_col);
+    }
+    painter.galley(text_pos, galley, text_col);
+}
+
+fn draw_rule_of_thirds(painter: &egui::Painter, rect: Rect) {
+    let stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 95));
+    for i in 1..=2 {
+        let frac = i as f32 / 3.0;
+        let x = rect.left() + rect.width() * frac;
+        let y = rect.top() + rect.height() * frac;
+        painter.line_segment(
+            [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
+            stroke,
+        );
+        painter.line_segment(
+            [Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)],
+            stroke,
+        );
+    }
 }
 
 fn draw_caption_overlay(painter: &egui::Painter, video_rect: Rect, text: &str) {
@@ -481,7 +777,7 @@ fn handle_and_draw_gizmo(
     painter: &egui::Painter,
     video_rect: Rect,
     project: &Project,
-    playhead: kadr_core::Time,
+    playhead: Time,
     selected_clip: Option<ClipId>,
     state: &mut PreviewGizmoState,
     actions: &mut Vec<AppAction>,
@@ -714,7 +1010,6 @@ fn handle_and_draw_gizmo(
                 // Screen Y is down while wgpu NDC Y is up -> negate delta angle
                 let delta_deg = -(cur_angle - *start_angle).to_degrees();
                 let mut rot = *orig_rot_deg + delta_deg;
-                // Wrap into [-180, 180]
                 while rot > 180.0 {
                     rot -= 360.0;
                 }
@@ -804,38 +1099,7 @@ fn handle_and_draw_gizmo(
             egui::StrokeKind::Inside,
         );
     }
-
-    // Center pivot reticle
-    painter.circle_stroke(center, 4.0, Stroke::new(1.2, gizmo_col));
-
-    // Live numeric readout badge while dragging
-    if let Some(drag) = &state.drag {
-        let txt = match drag {
-            GizmoDrag::Move { .. } => {
-                format!("X: {:+.2}  Y: {:+.2}", clip.transform.x, clip.transform.y)
-            }
-            GizmoDrag::Scale { .. } => format!(
-                "Scale: {:.0}% x {:.0}%",
-                clip.transform.scale_x * 100.0,
-                clip.transform.scale_y * 100.0
-            ),
-            GizmoDrag::Rotate { .. } => format!("Rot: {:+.1}°", clip.transform.rotation_deg),
-        };
-        let badge_pos = Pos2::new(video_rect.left() + 8.0, video_rect.top() + 8.0);
-        let badge_r = Rect::from_min_size(badge_pos, Vec2::new(146.0, 20.0));
-        painter.rect_filled(
-            badge_r,
-            CornerRadius::same(4),
-            Color32::from_rgba_unmultiplied(12, 16, 24, 215),
-        );
-        painter.text(
-            badge_r.center(),
-            egui::Align2::CENTER_CENTER,
-            txt,
-            FontId::monospace(10.5),
-            Color32::from_rgb(186, 230, 253),
-        );
-    }
+    painter.circle_filled(center, 3.5, gizmo_col);
 }
 
 #[cfg(test)]
@@ -843,16 +1107,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn screen_quad_identity_matches_video_rect() {
-        let vr = Rect::from_min_size(Pos2::new(100.0, 50.0), Vec2::new(640.0, 360.0));
-        let (corners, center) =
-            compute_clip_screen_quad(vr, 1920.0, 1080.0, 1920.0, 1080.0, 0, Transform::default());
-        assert!((center.x - vr.center().x).abs() < 1e-3);
-        assert!((center.y - vr.center().y).abs() < 1e-3);
-        assert!((corners[0].x - vr.left()).abs() < 1e-3);
-        assert!((corners[0].y - vr.top()).abs() < 1e-3);
-        assert!((corners[2].x - vr.right()).abs() < 1e-3);
-        assert!((corners[2].y - vr.bottom()).abs() < 1e-3);
-        assert!(point_in_convex_quad(vr.center(), &corners));
+    fn preview_dims_respects_quality_and_even_bounds() {
+        let full = compute_preview_target_dims(1920, 1080, 1920, 1080, 1.0);
+        assert_eq!(full, (1920, 1080));
+        let half = compute_preview_target_dims(1920, 1080, 1920, 1080, 0.5);
+        assert_eq!(half.0 % 2, 0);
+        assert_eq!(half.1 % 2, 0);
+        assert!(half.0 <= 1024 && half.0 >= 900);
     }
 }

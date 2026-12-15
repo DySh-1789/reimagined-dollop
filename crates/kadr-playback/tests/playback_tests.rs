@@ -685,3 +685,99 @@ fn v023_release_caches_audio_epoch_sync_clip_props_proxy_and_shuttle() {
         "non-1x shuttle should skip audio chunk prefetching"
     );
 }
+
+#[test]
+fn v061_effects_bypass_repaints_resets_and_exposes_lower_layer() {
+    let red = probe(&fixture("clip_red_30fps.mp4")).unwrap();
+    let blue = probe(&fixture("clip_blue_30fps.mp4")).unwrap();
+    let red_id = red.id;
+    let blue_id = blue.id;
+    let red_dur = red.duration;
+    let blue_dur = blue.duration;
+
+    let mut proj = Project::new("v061_bypass");
+    proj.settings.width = 320;
+    proj.settings.height = 180;
+    let v1 = proj.timeline.video_tracks[0].id;
+    let v2 = proj.timeline.video_tracks[1].id;
+    proj.media.insert(red);
+    proj.media.insert(blue);
+
+    let mut v2_clip = Clip::new(red_id, StreamIndex(0), Time::ZERO, Time::ZERO, red_dur);
+    v2_clip.set_color_adjust(0.25, 1.3, 0.7);
+    v2_clip.set_effects_params(ClipEffectsParams {
+        crop_left: 0.25,
+        vignette: 0.5,
+        ..ClipEffectsParams::default()
+    });
+    let v1_clip = Clip::new(blue_id, StreamIndex(0), Time::ZERO, Time::ZERO, blue_dur);
+
+    let mut hist = History::new();
+    hist.execute(
+        &mut proj,
+        Box::new(AddClips::new(vec![(v1, v1_clip), (v2, v2_clip)])),
+    )
+    .unwrap();
+
+    let repaints = Arc::new(AtomicUsize::new(0));
+    let rep_cb = Arc::new({
+        let r = Arc::clone(&repaints);
+        move || {
+            r.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+
+    let mut engine = PlaybackEngine::new(proj, Box::new(NullSink::new(48_000)), rep_cb);
+    // Start with bypass enabled: V2 occludes V1 (crop is bypassed).
+    engine.set_effects_bypass(true);
+    engine.seek(Time::from_secs_f64(0.1));
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let (_, snap) = engine.tick_and_snapshot();
+        if let Some(ResolvedLayer::Single(c)) = snap.layers.last() {
+            assert_eq!(c.color_adjust, (0.0, 1.0, 1.0));
+            assert_eq!(c.effects, ClipEffectsParams::default());
+            assert_eq!(
+                snap.layers.len(),
+                1,
+                "bypassed fullscreen V2 should occlude V1"
+            );
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for V2 frame"
+        );
+        thread::sleep(Duration::from_millis(15));
+    }
+
+    // Toggle bypass OFF while paused -> must fire repaint immediately and reveal/decode V1
+    let before = repaints.load(Ordering::Relaxed);
+    engine.set_effects_bypass(false);
+    assert!(
+        repaints.load(Ordering::Relaxed) > before,
+        "toggling effects_bypass while paused must trigger repaint"
+    );
+
+    let (changed, _) = engine.tick_and_snapshot();
+    assert!(changed, "toggling effects_bypass must invalidate snapshot");
+
+    let deadline2 = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let (_, snap) = engine.tick_and_snapshot();
+        if snap.layers.len() == 2
+            && let Some(ResolvedLayer::Single(top)) = snap.layers.last()
+        {
+            assert!((top.color_adjust.0 - 0.25).abs() < 1e-4);
+            assert!((top.effects.crop_left - 0.25).abs() < 1e-4);
+            assert!((top.effects.vignette - 0.5).abs() < 1e-4);
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline2,
+            "disabling effects_bypass while paused must schedule & resolve lower V1 layer"
+        );
+        thread::sleep(Duration::from_millis(15));
+    }
+}

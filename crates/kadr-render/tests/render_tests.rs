@@ -1273,3 +1273,717 @@ fn chroma_key_disabled_no_despill_and_blue_key_preserves_neutral() {
         "expected warm white balance shift on gray, got {p_wb:?}"
     );
 }
+
+#[test]
+fn v060_crop_and_flip_hv_gpu() {
+    let Some(ctx) = require_gpu() else {
+        return;
+    };
+    let (w, h) = (64u32, 64u32);
+    let mut comp = Compositor::new(ctx.clone(), w, h);
+
+    // 4-quadrant frame: TL=Red, TR=Green, BL=Blue, BR=White
+    let mut quad_data = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let px: [u8; 4] = match (x < w / 2, y < h / 2) {
+                (true, true) => [255, 0, 0, 255],
+                (false, true) => [0, 255, 0, 255],
+                (true, false) => [0, 0, 255, 255],
+                (false, false) => [255, 255, 255, 255],
+            };
+            quad_data.extend_from_slice(&px);
+        }
+    }
+    let quad = VideoFrame {
+        frame_id: kadr_core::next_frame_id(),
+        width: w,
+        height: h,
+        pts: Time::ZERO,
+        format: PixelFormat::Rgba8,
+        color: ColorInfo::default(),
+        planes: vec![Plane {
+            data: quad_data,
+            stride: w * 4,
+        }],
+    };
+    let blue_bg = VideoFrame {
+        frame_id: kadr_core::next_frame_id(),
+        width: w,
+        height: h,
+        pts: Time::ZERO,
+        format: PixelFormat::Rgba8,
+        color: ColorInfo::default(),
+        planes: vec![Plane {
+            data: [0u8, 0, 255, 255].repeat((w * h) as usize),
+            stride: w * 4,
+        }],
+    };
+    let red_fg = VideoFrame {
+        frame_id: kadr_core::next_frame_id(),
+        width: w,
+        height: h,
+        pts: Time::ZERO,
+        format: PixelFormat::Rgba8,
+        color: ColorInfo::default(),
+        planes: vec![Plane {
+            data: [255u8, 0, 0, 255].repeat((w * h) as usize),
+            stride: w * 4,
+        }],
+    };
+
+    // 1. Crop left 50% of red_fg over blue_bg -> left side blue, right side red.
+    let (tex, _) = comp.render_to_preview(
+        w,
+        h,
+        &[
+            RenderLayer::Single(LayerClipInput {
+                frame: &blue_bg,
+                transform: Transform::default(),
+                base_rotation_deg: 0,
+                opacity: 1.0,
+                color_adjust: (0.0, 1.0, 1.0),
+                effects: ClipEffectsParams::default(),
+            }),
+            RenderLayer::Single(LayerClipInput {
+                frame: &red_fg,
+                transform: Transform::default(),
+                base_rotation_deg: 0,
+                opacity: 1.0,
+                color_adjust: (0.0, 1.0, 1.0),
+                effects: ClipEffectsParams {
+                    crop_left: 0.5,
+                    ..Default::default()
+                },
+            }),
+        ],
+    );
+    let px = readback_rgba8(&ctx, tex, w, h).unwrap();
+    let sample = |buf: &[u8], x: u32, y: u32| -> [u8; 4] {
+        let i = ((y * w + x) * 4) as usize;
+        [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+    };
+    let left_p = sample(&px, 16, 32);
+    let right_p = sample(&px, 48, 32);
+    assert!(
+        left_p[2] >= 245 && left_p[0] <= 10,
+        "crop_left=0.5 should reveal blue bg on left, got {left_p:?}"
+    );
+    assert!(
+        right_p[0] >= 245 && right_p[2] <= 10,
+        "crop_left=0.5 should keep red fg on right, got {right_p:?}"
+    );
+
+    // 2. Flip H + Flip V on 4-quadrant frame: TL becomes BR (White), BR becomes TL (Red).
+    let (tex, _) = comp.render_to_preview(
+        w,
+        h,
+        &[RenderLayer::Single(LayerClipInput {
+            frame: &quad,
+            transform: Transform::default(),
+            base_rotation_deg: 0,
+            opacity: 1.0,
+            color_adjust: (0.0, 1.0, 1.0),
+            effects: ClipEffectsParams {
+                flip_h: true,
+                flip_v: true,
+                ..Default::default()
+            },
+        })],
+    );
+    let px = readback_rgba8(&ctx, tex, w, h).unwrap();
+    let tl = sample(&px, 16, 16);
+    let br = sample(&px, 48, 48);
+    assert!(
+        tl[0] >= 245 && tl[1] >= 245 && tl[2] >= 245,
+        "flip_h+flip_v TL should be white, got {tl:?}"
+    );
+    assert!(
+        br[0] >= 245 && br[1] <= 10 && br[2] <= 10,
+        "flip_h+flip_v BR should be red, got {br:?}"
+    );
+}
+
+#[test]
+fn v060_hue_shift_blur_sharpen_and_color_wheels_gpu() {
+    let Some(ctx) = require_gpu() else {
+        return;
+    };
+    let (w, h) = (64u32, 64u32);
+    let mut comp = Compositor::new(ctx.clone(), w, h);
+
+    // 1. Hue shift +120 deg rotates pure red -> pure green.
+    let red = VideoFrame {
+        frame_id: kadr_core::next_frame_id(),
+        width: w,
+        height: h,
+        pts: Time::ZERO,
+        format: PixelFormat::Rgba8,
+        color: ColorInfo::default(),
+        planes: vec![Plane {
+            data: [255u8, 0, 0, 255].repeat((w * h) as usize),
+            stride: w * 4,
+        }],
+    };
+    let (tex, _) = comp.render_to_preview(
+        w,
+        h,
+        &[RenderLayer::Single(LayerClipInput {
+            frame: &red,
+            transform: Transform::default(),
+            base_rotation_deg: 0,
+            opacity: 1.0,
+            color_adjust: (0.0, 1.0, 1.0),
+            effects: ClipEffectsParams {
+                hue_shift_deg: 120.0,
+                ..Default::default()
+            },
+        })],
+    );
+    let px = readback_rgba8(&ctx, tex, w, h).unwrap();
+    let mid = ((h / 2) * w + (w / 2)) as usize * 4;
+    assert!(
+        px[mid + 1] >= 240 && px[mid] <= 15 && px[mid + 2] <= 15,
+        "hue_shift +120deg on red expected green, got {:?}",
+        &px[mid..mid + 4]
+    );
+
+    // 2. Blur softens a sharp vertical black/white edge; Sharpen boosts contrast near a soft edge.
+    let mut edge_data = Vec::with_capacity((w * h * 4) as usize);
+    for _y in 0..h {
+        for x in 0..w {
+            let v = if x < w / 2 { 0u8 } else { 255u8 };
+            edge_data.extend_from_slice(&[v, v, v, 255]);
+        }
+    }
+    let edge = VideoFrame {
+        frame_id: kadr_core::next_frame_id(),
+        width: w,
+        height: h,
+        pts: Time::ZERO,
+        format: PixelFormat::Rgba8,
+        color: ColorInfo::default(),
+        planes: vec![Plane {
+            data: edge_data,
+            stride: w * 4,
+        }],
+    };
+    let (tex, _) = comp.render_to_preview(
+        w,
+        h,
+        &[RenderLayer::Single(LayerClipInput {
+            frame: &edge,
+            transform: Transform::default(),
+            base_rotation_deg: 0,
+            opacity: 1.0,
+            color_adjust: (0.0, 1.0, 1.0),
+            effects: ClipEffectsParams {
+                blur_radius: 0.5,
+                ..Default::default()
+            },
+        })],
+    );
+    let px = readback_rgba8(&ctx, tex, w, h).unwrap();
+    // At x = 30 (just left of the x=32 step), blur must bleed white into the black side.
+    let blur_luma = px[((h / 2) * w + 30) as usize * 4];
+    assert!(
+        blur_luma > 25 && blur_luma < 230,
+        "expected blurred edge transition at x=30, got luma={blur_luma}"
+    );
+
+    // Soft step (100 -> 156 across x=32) with sharpen should push x=32 brighter than 156.
+    let mut soft_data = Vec::with_capacity((w * h * 4) as usize);
+    for _y in 0..h {
+        for x in 0..w {
+            let v = if x < w / 2 { 100u8 } else { 156u8 };
+            soft_data.extend_from_slice(&[v, v, v, 255]);
+        }
+    }
+    let soft_edge = VideoFrame {
+        frame_id: kadr_core::next_frame_id(),
+        width: w,
+        height: h,
+        pts: Time::ZERO,
+        format: PixelFormat::Rgba8,
+        color: ColorInfo::default(),
+        planes: vec![Plane {
+            data: soft_data,
+            stride: w * 4,
+        }],
+    };
+    let (tex, _) = comp.render_to_preview(
+        w,
+        h,
+        &[RenderLayer::Single(LayerClipInput {
+            frame: &soft_edge,
+            transform: Transform::default(),
+            base_rotation_deg: 0,
+            opacity: 1.0,
+            color_adjust: (0.0, 1.0, 1.0),
+            effects: ClipEffectsParams {
+                sharpen_amount: 1.5,
+                ..Default::default()
+            },
+        })],
+    );
+    let px = readback_rgba8(&ctx, tex, w, h).unwrap();
+    let sharp_right = px[((h / 2) * w + 32) as usize * 4];
+    let sharp_left = px[((h / 2) * w + 31) as usize * 4];
+    assert!(
+        sharp_right > 165 && sharp_left < 90,
+        "expected sharpen to increase edge contrast, got left={sharp_left}, right={sharp_right}"
+    );
+
+    // 3. 3-Way Color Wheels (Lift / Gamma / Gain) in linear light.
+    let gray = VideoFrame {
+        frame_id: kadr_core::next_frame_id(),
+        width: w,
+        height: h,
+        pts: Time::ZERO,
+        format: PixelFormat::Rgba8,
+        color: ColorInfo::default(),
+        planes: vec![Plane {
+            data: [128u8, 128, 128, 255].repeat((w * h) as usize),
+            stride: w * 4,
+        }],
+    };
+    let (tex, _) = comp.render_to_preview(
+        w,
+        h,
+        &[RenderLayer::Single(LayerClipInput {
+            frame: &gray,
+            transform: Transform::default(),
+            base_rotation_deg: 0,
+            opacity: 1.0,
+            color_adjust: (0.0, 1.0, 1.0),
+            effects: ClipEffectsParams {
+                lift: [0.15, 0.0, -0.5], // negative blue tests NaN-safe clamp to 0 before pow()
+                gamma: [1.5, 1.0, 0.8],
+                gain: [1.4, 1.0, 0.5],
+                ..Default::default()
+            },
+        })],
+    );
+    let px = readback_rgba8(&ctx, tex, w, h).unwrap();
+    let c = &px[mid..mid + 4];
+    assert!(
+        c[0] > 180 && (c[1] as i32 - 128).abs() <= 4 && c[2] <= 5,
+        "expected color wheels to boost R, preserve G, clamp B to 0 without NaN, got {c:?}"
+    );
+}
+
+#[test]
+fn v060_blend_modes_and_transitions_gpu() {
+    let Some(ctx) = require_gpu() else {
+        return;
+    };
+    let (w, h) = (64u32, 64u32);
+    let mut comp = Compositor::new(ctx.clone(), w, h);
+
+    let make_solid = |rgba: [u8; 4]| VideoFrame {
+        frame_id: kadr_core::next_frame_id(),
+        width: w,
+        height: h,
+        pts: Time::ZERO,
+        format: PixelFormat::Rgba8,
+        color: ColorInfo::default(),
+        planes: vec![Plane {
+            data: rgba.repeat((w * h) as usize),
+            stride: w * 4,
+        }],
+    };
+    let red = make_solid([255, 0, 0, 255]);
+    let blue = make_solid([0, 0, 255, 255]);
+    let gray = make_solid([188, 188, 188, 255]); // ~0.5 linear
+
+    // 1. BlendMode::Add: red + blue = magenta (255, 0, 255)
+    let (tex, _) = comp.render_to_preview(
+        w,
+        h,
+        &[
+            RenderLayer::Single(LayerClipInput {
+                frame: &red,
+                transform: Transform::default(),
+                base_rotation_deg: 0,
+                opacity: 1.0,
+                color_adjust: (0.0, 1.0, 1.0),
+                effects: ClipEffectsParams::default(),
+            }),
+            RenderLayer::Single(LayerClipInput {
+                frame: &blue,
+                transform: Transform::default(),
+                base_rotation_deg: 0,
+                opacity: 1.0,
+                color_adjust: (0.0, 1.0, 1.0),
+                effects: ClipEffectsParams {
+                    blend_mode: kadr_core::BlendMode::Add,
+                    ..Default::default()
+                },
+            }),
+        ],
+    );
+    let px = readback_rgba8(&ctx, tex, w, h).unwrap();
+    let mid = ((h / 2) * w + (w / 2)) as usize * 4;
+    assert!(
+        px[mid] >= 245 && px[mid + 1] <= 5 && px[mid + 2] >= 245,
+        "BlendMode::Add red+blue expected magenta, got {:?}",
+        &px[mid..mid + 4]
+    );
+
+    // 2. BlendMode::Multiply: red * gray(~0.5 linear) -> dimmed red (~188, 0, 0)
+    let (tex, _) = comp.render_to_preview(
+        w,
+        h,
+        &[
+            RenderLayer::Single(LayerClipInput {
+                frame: &red,
+                transform: Transform::default(),
+                base_rotation_deg: 0,
+                opacity: 1.0,
+                color_adjust: (0.0, 1.0, 1.0),
+                effects: ClipEffectsParams::default(),
+            }),
+            RenderLayer::Single(LayerClipInput {
+                frame: &gray,
+                transform: Transform::default(),
+                base_rotation_deg: 0,
+                opacity: 1.0,
+                color_adjust: (0.0, 1.0, 1.0),
+                effects: ClipEffectsParams {
+                    blend_mode: kadr_core::BlendMode::Multiply,
+                    ..Default::default()
+                },
+            }),
+        ],
+    );
+    let px = readback_rgba8(&ctx, tex, w, h).unwrap();
+    assert!(
+        (px[mid] as i32 - 188).abs() <= 8 && px[mid + 1] <= 5 && px[mid + 2] <= 5,
+        "BlendMode::Multiply red*gray expected (~188, 0, 0), got {:?}",
+        &px[mid..mid + 4]
+    );
+
+    // Smoke-test all remaining blend modes (Screen, Overlay, Darken, Lighten) for zero panics.
+    for mode in [
+        kadr_core::BlendMode::Screen,
+        kadr_core::BlendMode::Overlay,
+        kadr_core::BlendMode::Darken,
+        kadr_core::BlendMode::Lighten,
+    ] {
+        let _ = comp.render_to_preview(
+            w,
+            h,
+            &[
+                RenderLayer::Single(LayerClipInput {
+                    frame: &red,
+                    transform: Transform::default(),
+                    base_rotation_deg: 0,
+                    opacity: 1.0,
+                    color_adjust: (0.0, 1.0, 1.0),
+                    effects: ClipEffectsParams::default(),
+                }),
+                RenderLayer::Single(LayerClipInput {
+                    frame: &blue,
+                    transform: Transform::default(),
+                    base_rotation_deg: 0,
+                    opacity: 1.0,
+                    color_adjust: (0.0, 1.0, 1.0),
+                    effects: ClipEffectsParams {
+                        blend_mode: mode,
+                        ..Default::default()
+                    },
+                }),
+            ],
+        );
+    }
+
+    // 3. TransitionKind::WipeLeft at p=0.5: left half shows right clip (blue), right half shows left clip (red).
+    let (tex, _) = comp.render_to_preview(
+        w,
+        h,
+        &[RenderLayer::Transition {
+            left: LayerClipInput {
+                frame: &red,
+                transform: Transform::default(),
+                base_rotation_deg: 0,
+                opacity: 1.0,
+                color_adjust: (0.0, 1.0, 1.0),
+                effects: ClipEffectsParams::default(),
+            },
+            right: LayerClipInput {
+                frame: &blue,
+                transform: Transform::default(),
+                base_rotation_deg: 0,
+                opacity: 1.0,
+                color_adjust: (0.0, 1.0, 1.0),
+                effects: ClipEffectsParams::default(),
+            },
+            progress: 0.5,
+            kind: TransitionKind::WipeLeft,
+        }],
+    );
+    let px = readback_rgba8(&ctx, tex, w, h).unwrap();
+    let left_idx = ((h / 2) * w + 16) as usize * 4;
+    let right_idx = ((h / 2) * w + 48) as usize * 4;
+    assert!(
+        px[left_idx + 2] >= 245 && px[left_idx] <= 10,
+        "WipeLeft p=0.5 left side should be blue (right clip), got {:?}",
+        &px[left_idx..left_idx + 4]
+    );
+    assert!(
+        px[right_idx] >= 245 && px[right_idx + 2] <= 10,
+        "WipeLeft p=0.5 right side should be red (left clip), got {:?}",
+        &px[right_idx..right_idx + 4]
+    );
+
+    // 4. DipToBlack & DipToWhite midpoints + remaining transitions smoke test.
+    let (tex, _) = comp.render_to_preview(
+        w,
+        h,
+        &[RenderLayer::Transition {
+            left: LayerClipInput {
+                frame: &red,
+                transform: Transform::default(),
+                base_rotation_deg: 0,
+                opacity: 1.0,
+                color_adjust: (0.0, 1.0, 1.0),
+                effects: ClipEffectsParams::default(),
+            },
+            right: LayerClipInput {
+                frame: &blue,
+                transform: Transform::default(),
+                base_rotation_deg: 0,
+                opacity: 1.0,
+                color_adjust: (0.0, 1.0, 1.0),
+                effects: ClipEffectsParams::default(),
+            },
+            progress: 0.5,
+            kind: TransitionKind::DipToBlack,
+        }],
+    );
+    let px = readback_rgba8(&ctx, tex, w, h).unwrap();
+    assert!(
+        px[mid] <= 5 && px[mid + 1] <= 5 && px[mid + 2] <= 5,
+        "DipToBlack p=0.5 expected black, got {:?}",
+        &px[mid..mid + 4]
+    );
+
+    let (tex, _) = comp.render_to_preview(
+        w,
+        h,
+        &[RenderLayer::Transition {
+            left: LayerClipInput {
+                frame: &red,
+                transform: Transform::default(),
+                base_rotation_deg: 0,
+                opacity: 1.0,
+                color_adjust: (0.0, 1.0, 1.0),
+                effects: ClipEffectsParams::default(),
+            },
+            right: LayerClipInput {
+                frame: &blue,
+                transform: Transform::default(),
+                base_rotation_deg: 0,
+                opacity: 1.0,
+                color_adjust: (0.0, 1.0, 1.0),
+                effects: ClipEffectsParams::default(),
+            },
+            progress: 0.5,
+            kind: TransitionKind::DipToWhite,
+        }],
+    );
+    let px = readback_rgba8(&ctx, tex, w, h).unwrap();
+    assert!(
+        px[mid] >= 250 && px[mid + 1] >= 250 && px[mid + 2] >= 250,
+        "DipToWhite p=0.5 expected white, got {:?}",
+        &px[mid..mid + 4]
+    );
+
+    for kind in [
+        TransitionKind::WipeRight,
+        TransitionKind::WipeUp,
+        TransitionKind::WipeDown,
+        TransitionKind::ZoomIn,
+    ] {
+        let _ = comp.render_to_preview(
+            w,
+            h,
+            &[RenderLayer::Transition {
+                left: LayerClipInput {
+                    frame: &red,
+                    transform: Transform::default(),
+                    base_rotation_deg: 0,
+                    opacity: 1.0,
+                    color_adjust: (0.0, 1.0, 1.0),
+                    effects: ClipEffectsParams::default(),
+                },
+                right: LayerClipInput {
+                    frame: &blue,
+                    transform: Transform::default(),
+                    base_rotation_deg: 0,
+                    opacity: 1.0,
+                    color_adjust: (0.0, 1.0, 1.0),
+                    effects: ClipEffectsParams::default(),
+                },
+                progress: 0.5,
+                kind,
+            }],
+        );
+    }
+}
+
+#[test]
+fn v061_crop_flip_order_darken_discard_and_transition_boundaries_gpu() {
+    let Some(ctx) = require_gpu() else {
+        return;
+    };
+    let (w, h) = (64u32, 64u32);
+    let mut comp = Compositor::new(ctx.clone(), w, h);
+
+    let make_solid = |rgba: [u8; 4]| VideoFrame {
+        frame_id: kadr_core::next_frame_id(),
+        width: w,
+        height: h,
+        pts: Time::ZERO,
+        format: PixelFormat::Rgba8,
+        color: ColorInfo::default(),
+        planes: vec![Plane {
+            data: rgba.repeat((w * h) as usize),
+            stride: w * 4,
+        }],
+    };
+    let red = make_solid([255, 0, 0, 255]);
+    let blue = make_solid([0, 0, 255, 255]);
+    let sample = |buf: &[u8], x: u32, y: u32| -> [u8; 4] {
+        let i = ((y * w + x) * 4) as usize;
+        [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+    };
+
+    // 1. Crop left 50% + flip_h: crop must stay on screen-left half, revealing blue bg on left.
+    let (tex, _) = comp.render_to_preview(
+        w,
+        h,
+        &[
+            RenderLayer::Single(LayerClipInput {
+                frame: &blue,
+                transform: Transform::default(),
+                base_rotation_deg: 0,
+                opacity: 1.0,
+                color_adjust: (0.0, 1.0, 1.0),
+                effects: ClipEffectsParams::default(),
+            }),
+            RenderLayer::Single(LayerClipInput {
+                frame: &red,
+                transform: Transform::default(),
+                base_rotation_deg: 0,
+                opacity: 1.0,
+                color_adjust: (0.0, 1.0, 1.0),
+                effects: ClipEffectsParams {
+                    crop_left: 0.5,
+                    flip_h: true,
+                    ..Default::default()
+                },
+            }),
+        ],
+    );
+    let px = readback_rgba8(&ctx, tex, w, h).unwrap();
+    let left_p = sample(&px, 16, 32);
+    let right_p = sample(&px, 48, 32);
+    assert!(
+        left_p[2] >= 245 && left_p[0] <= 10,
+        "crop_left=0.5 + flip_h must still reveal blue bg on screen-left, got {left_p:?}"
+    );
+    assert!(
+        right_p[0] >= 245 && right_p[2] <= 10,
+        "crop_left=0.5 + flip_h must keep red fg on screen-right, got {right_p:?}"
+    );
+
+    // 2. Overlapping crop (crop_left + crop_right >= 1.0) + BlendMode::Darken must discard cleanly
+    //    and preserve the lower blue layer (never turning it black).
+    let (tex, _) = comp.render_to_preview(
+        w,
+        h,
+        &[
+            RenderLayer::Single(LayerClipInput {
+                frame: &blue,
+                transform: Transform::default(),
+                base_rotation_deg: 0,
+                opacity: 1.0,
+                color_adjust: (0.0, 1.0, 1.0),
+                effects: ClipEffectsParams::default(),
+            }),
+            RenderLayer::Single(LayerClipInput {
+                frame: &red,
+                transform: Transform::default(),
+                base_rotation_deg: 0,
+                opacity: 1.0,
+                color_adjust: (0.0, 1.0, 1.0),
+                effects: ClipEffectsParams {
+                    crop_left: 0.6,
+                    crop_right: 0.6,
+                    blend_mode: kadr_core::BlendMode::Darken,
+                    ..Default::default()
+                },
+            }),
+        ],
+    );
+    let px = readback_rgba8(&ctx, tex, w, h).unwrap();
+    let mid_p = sample(&px, 32, 32);
+    assert!(
+        mid_p[2] >= 245 && mid_p[0] <= 10,
+        "overlapping crop with Darken must discard cleanly and preserve blue bg, got {mid_p:?}"
+    );
+
+    // 3. All 8 TransitionKinds at progress = 0.0, 0.5, 1.0 (plus WipeLeft on flipped right clip).
+    for kind in TransitionKind::ALL {
+        for progress in [0.0_f32, 0.5, 1.0] {
+            let (tex, _) = comp.render_to_preview(
+                w,
+                h,
+                &[RenderLayer::Transition {
+                    left: LayerClipInput {
+                        frame: &red,
+                        transform: Transform::default(),
+                        base_rotation_deg: 0,
+                        opacity: 1.0,
+                        color_adjust: (0.0, 1.0, 1.0),
+                        effects: ClipEffectsParams::default(),
+                    },
+                    right: LayerClipInput {
+                        frame: &blue,
+                        transform: Transform::default(),
+                        base_rotation_deg: 0,
+                        opacity: 1.0,
+                        color_adjust: (0.0, 1.0, 1.0),
+                        effects: ClipEffectsParams {
+                            flip_h: kind == TransitionKind::WipeLeft,
+                            ..Default::default()
+                        },
+                    },
+                    progress,
+                    kind,
+                }],
+            );
+            let px = readback_rgba8(&ctx, tex, w, h).unwrap();
+            let c = sample(&px, 32, 32);
+            if progress == 0.0 {
+                assert!(
+                    c[0] >= 240 && c[2] <= 15,
+                    "{kind:?} at p=0.0 expected pure red left clip, got {c:?}"
+                );
+            } else if progress == 1.0 {
+                assert!(
+                    c[2] >= 240 && c[0] <= 15,
+                    "{kind:?} at p=1.0 expected pure blue right clip, got {c:?}"
+                );
+            } else if kind == TransitionKind::WipeLeft {
+                let lp = sample(&px, 16, 32);
+                let rp = sample(&px, 48, 32);
+                assert!(
+                    lp[2] >= 240 && rp[0] >= 240,
+                    "WipeLeft on flip_h right clip at p=0.5 must wipe left->right, got left={lp:?} right={rp:?}"
+                );
+            }
+        }
+    }
+}

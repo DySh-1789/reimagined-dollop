@@ -8,25 +8,29 @@ pub use state::CliOptions;
 
 use self::state::{
     DialogState, MediaUiCaches, PerformanceSettings, ProjectSession, RecoveryPrompt,
-    ScreenshotRunner, ViewportState,
+    ScreenshotRunner, UiPanelState, ViewportState,
 };
 use crate::dialogs::ai::AiDialogState;
+use crate::dialogs::command_palette::CommandPaletteState;
 use crate::dialogs::export::ExportDialogState;
 use crate::i18n::Language;
 use crate::media_workers::MediaWorkerPool;
 use crate::panels::{
     self, AppAction, EditTool, PoolTab,
+    inspector::InspectorTab,
     preview::{PreviewGizmoState, PreviewQuality},
+    scopes::ScopesState,
     timeline::TimelineViewState,
 };
-use crate::workspace::{CommandPaletteState, WorkspacePreset};
+use crate::theme;
+use crate::workspace::WorkspacePreset;
 use eframe::egui_wgpu;
-use egui::{Color32, ColorImage};
+use egui::ColorImage;
 use kadr_core::{
-    Clip, ClipId, Command, History, MemoryBudgetPreset, Project, Time, TrackId, TrackKind,
-    TransitionId, has_newer_autosave, load_project, remove_autosave,
+    Clip, ClipAttributesClipboard, ClipId, Command, History, MemoryBudgetPreset, Project, Time,
+    TitleId, TrackId, TrackKind, TransitionId, has_newer_autosave, load_project, remove_autosave,
 };
-use kadr_playback::{PlaybackEngine, ResolvedFrameSet};
+use kadr_playback::{PlaybackEngine, ResolvedFrameSet, ResolvedLayer};
 use kadr_render::{Compositor, CompositorPrecision, GpuContext, wgpu};
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -45,6 +49,7 @@ pub struct KadrApp {
     session: ProjectSession,
     perf: PerformanceSettings,
     viewport: ViewportState,
+    ui_panels: UiPanelState,
     media_caches: MediaUiCaches,
     dialogs: DialogState,
 
@@ -55,13 +60,15 @@ pub struct KadrApp {
     selected_clips: BTreeSet<ClipId>,
     primary_selected: Option<ClipId>,
     selected_transition: Option<(TrackId, TransitionId)>,
+    selected_title: Option<TitleId>,
     clipboard: Vec<(TrackKind, usize, Clip)>,
+    attr_clipboard: Option<ClipAttributesClipboard>,
     timeline_state: TimelineViewState,
 }
 
 impl KadrApp {
     pub fn new(cc: &eframe::CreationContext<'_>, cli: CliOptions) -> Self {
-        configure_dark_theme(&cc.egui_ctx);
+        theme::apply_kadr_theme(&cc.egui_ctx);
 
         let memory_preset = cc
             .storage
@@ -101,6 +108,11 @@ impl KadrApp {
         let show_safe_margins = cc
             .storage
             .and_then(|s| s.get_string("kadr_safe_margins"))
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        let show_rule_of_thirds = cc
+            .storage
+            .and_then(|s| s.get_string("kadr_rule_of_thirds"))
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
         let workspace = cc
@@ -215,6 +227,12 @@ impl KadrApp {
             None
         };
 
+        let initial_inspector_tab = match workspace {
+            WorkspacePreset::Color => InspectorTab::Color,
+            WorkspacePreset::Audio => InspectorTab::Audio,
+            WorkspacePreset::Edit | WorkspacePreset::TitlesAi => InspectorTab::Transform,
+        };
+
         let mut app = Self {
             project,
             history: History::new(),
@@ -238,6 +256,8 @@ impl KadrApp {
                 preview_quality,
                 show_gizmos,
                 show_safe_margins,
+                show_rule_of_thirds,
+                scopes: ScopesState::default(),
                 gizmo_state: PreviewGizmoState::default(),
                 last_rendered_hash: u64::MAX,
                 last_rendered_rev: u64::MAX,
@@ -248,6 +268,9 @@ impl KadrApp {
                     requested: false,
                     done: Arc::new(AtomicBool::new(false)),
                 }),
+            },
+            ui_panels: UiPanelState {
+                inspector_tab: initial_inspector_tab,
             },
             media_caches: MediaUiCaches::default(),
             dialogs: DialogState {
@@ -265,7 +288,9 @@ impl KadrApp {
             selected_clips: initial_selected,
             primary_selected: initial_primary,
             selected_transition: None,
+            selected_title: None,
             clipboard: Vec::new(),
+            attr_clipboard: None,
             timeline_state: TimelineViewState::default(),
         };
 
@@ -286,6 +311,25 @@ impl KadrApp {
             }
         }
         app
+    }
+
+    pub(super) fn set_workspace(&mut self, preset: WorkspacePreset) {
+        self.workspace = preset;
+        match preset {
+            WorkspacePreset::Edit => {
+                self.ui_panels.inspector_tab = InspectorTab::Transform;
+            }
+            WorkspacePreset::Color => {
+                self.viewport.scopes.open = true;
+                self.ui_panels.inspector_tab = InspectorTab::Color;
+            }
+            WorkspacePreset::Audio => {
+                self.ui_panels.inspector_tab = InspectorTab::Audio;
+            }
+            WorkspacePreset::TitlesAi => {
+                self.dialogs.ai_dialog.open = true;
+            }
+        }
     }
 
     fn primary_selected_clip(&self) -> Option<ClipId> {
@@ -332,6 +376,11 @@ impl KadrApp {
             .is_some_and(|cid| !self.selected_clips.contains(&cid))
         {
             self.primary_selected = self.selected_clips.iter().next().copied();
+        }
+        if let Some(tid) = self.selected_title
+            && !self.project.timeline.titles.iter().any(|t| t.id == tid)
+        {
+            self.selected_title = None;
         }
         self.mark_dirty();
         self.playback.sync_project(&self.project);
@@ -452,6 +501,28 @@ impl eframe::App for KadrApp {
         let resolved = self.update_playback_and_autosave(&ctx);
         self.ensure_preview_updated(&resolved);
 
+        // Update zero-allocation real-time video scopes from top decoded CPU frame when open
+        if self.viewport.scopes.open {
+            let top_frame = resolved.layers.last().map(|layer| match layer {
+                ResolvedLayer::Single(c) => c.frame.as_ref(),
+                ResolvedLayer::Transition {
+                    left,
+                    right,
+                    progress,
+                    ..
+                } => {
+                    if *progress >= 0.5 {
+                        right.frame.as_ref()
+                    } else {
+                        left.frame.as_ref()
+                    }
+                }
+            });
+            self.viewport
+                .scopes
+                .update_from_frame(resolved.content_hash, top_frame);
+        }
+
         let mut actions: Vec<AppAction> = Vec::new();
         self.show_top_toolbar(ui, &ctx, ui_locked, export_running, &mut actions);
         self.show_workspace_panels(ui, &ctx, ui_locked, &mut actions);
@@ -511,6 +582,15 @@ impl eframe::App for KadrApp {
             }
             .to_string(),
         );
+        storage.set_string(
+            "kadr_rule_of_thirds",
+            if self.viewport.show_rule_of_thirds {
+                "1"
+            } else {
+                "0"
+            }
+            .to_string(),
+        );
         storage.set_string("kadr_workspace", self.workspace.as_key().to_string());
         storage.set_string("kadr_language", self.lang.as_key().to_string());
     }
@@ -545,21 +625,4 @@ fn save_color_image_png(img: &ColorImage, path: &Path) {
     {
         tracing::error!("failed to save screenshot {}: {e}", path.display());
     }
-}
-
-fn configure_dark_theme(ctx: &egui::Context) {
-    ctx.global_style_mut(|style| {
-        let visuals = &mut style.visuals;
-        *visuals = egui::Visuals::dark();
-        visuals.panel_fill = Color32::from_rgb(20, 22, 27);
-        visuals.window_fill = Color32::from_rgb(24, 26, 32);
-        visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(28, 31, 38);
-        visuals.widgets.noninteractive.bg_stroke =
-            egui::Stroke::new(1.0, Color32::from_rgb(52, 58, 72));
-        visuals.widgets.inactive.bg_fill = Color32::from_rgb(38, 42, 52);
-        visuals.widgets.hovered.bg_fill = Color32::from_rgb(50, 56, 70);
-        visuals.widgets.active.bg_fill = Color32::from_rgb(56, 189, 248);
-        visuals.selection.bg_fill = Color32::from_rgb(37, 99, 235);
-        style.interaction.resize_grab_radius_side = 6.0;
-    });
 }

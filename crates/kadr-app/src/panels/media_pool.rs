@@ -128,7 +128,6 @@ fn show_media_grid(
                                 Rect::from_min_max(Pos2::new(u0, 0.0), Pos2::new(u1, 1.0)),
                                 Color32::WHITE,
                             );
-                            // Scrub position bar & timecode badge
                             let sx = thumb_rect.left() + frac * thumb_rect.width();
                             painter.line_segment(
                                 [
@@ -320,7 +319,6 @@ fn show_media_grid(
                 });
             }
 
-            // Right-click context menu on Media Pool card
             drag_resp.context_menu(|ui| {
                 if ui
                     .button(lang.t("Add to Timeline", "Добавить на таймлайн"))
@@ -390,44 +388,44 @@ fn show_transitions(ui: &mut egui::Ui, lang: Language) {
         "Перетащите переход на стык двух клипов на таймлайне:",
     ));
     ui.add_space(8.0);
-    let resp = egui::Frame::group(ui.style())
-        .fill(Color32::from_rgb(36, 40, 52))
-        .corner_radius(6.0)
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width() - 12.0);
-            ui.horizontal(|ui| {
-                ui.colored_label(Color32::from_rgb(56, 189, 248), "><");
-                ui.vertical(|ui| {
-                    ui.strong(lang.t("Cross Dissolve", "Наплыв (Cross Dissolve)"));
-                    ui.small(lang.t(
-                        "Smooth linear-light A/B blend (requires clip handles)",
-                        "Плавное смешивание A/B (нужны запасы клипов)",
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        for kind in TransitionKind::ALL {
+            let resp = egui::Frame::group(ui.style())
+                .fill(Color32::from_rgb(36, 40, 52))
+                .corner_radius(6.0)
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width() - 12.0);
+                    ui.horizontal(|ui| {
+                        ui.colored_label(Color32::from_rgb(56, 189, 248), "><");
+                        ui.strong(kind.name());
+                    });
+                })
+                .response;
+
+            let drag_resp = ui.interact(
+                resp.rect,
+                ui.make_persistent_id(("transition_card", kind)),
+                Sense::drag(),
+            );
+            if drag_resp.drag_started() {
+                drag_resp.dnd_set_drag_payload(DragTransitionPayload(kind));
+            }
+            if drag_resp.dragged() {
+                egui::Tooltip::always_open(
+                    ui.ctx().clone(),
+                    ui.layer_id(),
+                    ui.make_persistent_id("tr_drag_tip"),
+                    egui::PopupAnchor::Pointer,
+                )
+                .show(|ui| {
+                    ui.label(format!(
+                        "{}: {}",
+                        lang.t("Drop onto cut", "Отпустите на стыке"),
+                        kind.name()
                     ));
                 });
-            });
-        })
-        .response;
-
-    let drag_resp = ui.interact(
-        resp.rect,
-        ui.make_persistent_id("transition_cross_dissolve"),
-        Sense::drag(),
-    );
-    if drag_resp.drag_started() {
-        drag_resp.dnd_set_drag_payload(DragTransitionPayload(TransitionKind::CrossDissolve));
-    }
-    if drag_resp.dragged() {
-        egui::Tooltip::always_open(
-            ui.ctx().clone(),
-            ui.layer_id(),
-            ui.make_persistent_id("tr_drag_tip"),
-            egui::PopupAnchor::Pointer,
-        )
-        .show(|ui| {
-            ui.label(lang.t(
-                "Drop onto cut between two adjacent clips",
-                "Отпустите на стыке между двумя клипами",
-            ));
-        });
-    }
+            }
+            ui.add_space(4.0);
+        }
+    });
 }

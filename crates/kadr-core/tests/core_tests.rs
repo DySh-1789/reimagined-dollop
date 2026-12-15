@@ -1631,6 +1631,7 @@ fn v033_clip_effects_params_and_command_undo_redo() {
         chroma_key_rgb: [0.0, 0.9, 0.1],
         chroma_key_similarity: 0.3,
         chroma_key_smoothness: 0.12,
+        ..ClipEffectsParams::default()
     };
     assert!(!custom.is_default());
 
@@ -1924,4 +1925,802 @@ fn v034_keyframe_edge_cases_left_trim_and_captions_binary_search() {
         Some("Second")
     );
     assert!(proj.timeline.caption_at(Time::from_millis(6_000)).is_none());
+}
+
+#[test]
+fn v060_blend_modes_color_presets_and_extended_effects() {
+    assert_eq!(BlendMode::ALL.len(), 7);
+    for (idx, mode) in BlendMode::ALL.into_iter().enumerate() {
+        assert_eq!(mode.to_u32(), idx as u32);
+        assert!(!mode.name().is_empty());
+    }
+
+    assert_eq!(ColorPreset::ALL.len(), 10);
+    let (none_adj, none_fx) = ColorPreset::None.to_grade();
+    assert_eq!(none_adj, (0.0, 1.0, 1.0));
+    assert!(none_fx.is_default());
+    for preset in ColorPreset::ALL {
+        assert!(!preset.name().is_empty());
+        let ((b, c, s), fx) = preset.to_grade();
+        assert!(b.is_finite() && c.is_finite() && s.is_finite());
+        assert!(fx.temperature.is_finite() && fx.tint.is_finite() && fx.vignette.is_finite());
+        assert!(fx.lift.iter().all(|v| v.is_finite()));
+        assert!(fx.gamma.iter().all(|v| v.is_finite()));
+        assert!(fx.gain.iter().all(|v| v.is_finite()));
+        if preset != ColorPreset::None {
+            assert!(!fx.is_default() || (b, c, s) != (0.0, 1.0, 1.0));
+        }
+    }
+
+    let mut proj = Project::new("v060_fx");
+    let mut hist = History::new();
+    let asset = sample_video_audio_asset("fx_clip", 10.0);
+    hist.execute(&mut proj, Box::new(ImportMedia::new(asset.clone())))
+        .unwrap();
+    let (vid, _, _) = setup_linked_pair(&mut proj, &mut hist, &asset, 0.0, 0.0, 5.0);
+    let v1 = proj.timeline.video_tracks[0].id;
+
+    // Seed ColorAdjust and Audio DSP first; SetClipEffects must preserve both
+    hist.execute(
+        &mut proj,
+        Box::new(SetClipProps::new(
+            vid,
+            ClipPropsSnapshot {
+                transform: Transform::default(),
+                opacity: 1.0,
+                audio: ClipAudio::default(),
+                color_adjust: (0.1, 1.15, 0.95),
+            },
+            None,
+        )),
+    )
+    .unwrap();
+
+    let dsp = ClipAudioDsp {
+        low_db: 3.0,
+        mid_db: -1.5,
+        high_db: 2.0,
+        gate_threshold_db: -42.0,
+        comp_threshold_db: -18.0,
+        comp_ratio: 4.0,
+        fade_in: Time::from_millis(250),
+        fade_out: Time::from_millis(500),
+    };
+    assert!(dsp.has_eq() && dsp.has_dynamics() && dsp.has_fades() && !dsp.is_default());
+    let before_dsp = proj.clone();
+    hist.execute(&mut proj, Box::new(SetClipAudioDsp::new(v1, vid, dsp)))
+        .unwrap();
+    let after_dsp = proj.clone();
+    assert_eq!(proj.timeline.find_clip(vid).unwrap().1.audio_dsp(), dsp);
+    assert!(hist.undo(&mut proj));
+    assert_eq!(proj, before_dsp);
+    assert!(hist.redo(&mut proj).unwrap());
+    assert_eq!(proj, after_dsp);
+
+    let full_fx = ClipEffectsParams {
+        vignette: 0.3,
+        temperature: 0.2,
+        tint: -0.1,
+        chroma_key_enabled: true,
+        chroma_key_rgb: [0.0, 1.0, 0.0],
+        chroma_key_similarity: 0.25,
+        chroma_key_smoothness: 0.1,
+        crop_left: 0.05,
+        crop_right: 0.05,
+        crop_top: 0.1,
+        crop_bottom: 0.1,
+        flip_h: true,
+        flip_v: false,
+        hue_shift_deg: 24.0,
+        blur_radius: 4.5,
+        sharpen_amount: 0.6,
+        lift: [-0.05, 0.0, 0.05],
+        gamma: [1.05, 1.0, 0.95],
+        gain: [1.1, 1.0, 0.9],
+        blend_mode: BlendMode::Overlay,
+    };
+    assert!(full_fx.has_crop());
+    assert!(!full_fx.is_default());
+
+    let before_fx = proj.clone();
+    hist.execute(&mut proj, Box::new(SetClipEffects::new(vid, full_fx)))
+        .unwrap();
+    let after_fx = proj.clone();
+
+    let clip = proj.timeline.find_clip(vid).unwrap().1;
+    assert_eq!(clip.effects_params(), full_fx);
+    assert_eq!(clip.color_adjust(), (0.1, 1.15, 0.95));
+    assert_eq!(clip.audio_dsp(), dsp);
+    assert!(proj.validate().is_ok());
+
+    assert!(hist.undo(&mut proj));
+    assert_eq!(proj, before_fx);
+    assert!(hist.redo(&mut proj).unwrap());
+    assert_eq!(proj, after_fx);
+
+    // PasteClipAttributes selective copy + undo/redo
+    let (vid2, _, _) = setup_linked_pair(&mut proj, &mut hist, &asset, 5.0, 0.0, 4.0);
+    let clipboard = ClipAttributesClipboard::from_clip(proj.timeline.find_clip(vid).unwrap().1);
+    let before_paste = proj.clone();
+    hist.execute(
+        &mut proj,
+        Box::new(PasteClipAttributes::new(
+            vec![(v1, vid2)],
+            clipboard,
+            false,
+            true,
+            false,
+            true,
+        )),
+    )
+    .unwrap();
+    let after_paste = proj.clone();
+    let c2 = proj.timeline.find_clip(vid2).unwrap().1;
+    assert_eq!(c2.effects_params(), full_fx);
+    assert_eq!(c2.color_adjust(), (0.1, 1.15, 0.95));
+    assert_eq!(c2.audio_dsp(), dsp);
+    assert!(hist.undo(&mut proj));
+    assert_eq!(proj, before_paste);
+    assert!(hist.redo(&mut proj).unwrap());
+    assert_eq!(proj, after_paste);
+}
+
+#[test]
+fn v060_transitions_titles_freeze_frame_settings_history_ass_and_chapters() {
+    assert_eq!(TransitionKind::ALL.len(), 8);
+    for (idx, kind) in TransitionKind::ALL.into_iter().enumerate() {
+        assert_eq!(kind.to_u32(), idx as u32);
+        assert!(!kind.name().is_empty());
+    }
+
+    assert_eq!(AspectPreset::ALL.len(), 6);
+    assert_eq!(AspectPreset::Landscape1080p.dimensions(), (1920, 1080));
+    assert_eq!(AspectPreset::Landscape4K.dimensions(), (3840, 2160));
+    assert_eq!(AspectPreset::VerticalShorts.dimensions(), (1080, 1920));
+    assert_eq!(AspectPreset::Square1080.dimensions(), (1080, 1080));
+    assert_eq!(AspectPreset::Classic4x3.dimensions(), (1440, 1080));
+    assert_eq!(AspectPreset::Ultrawide21x9.dimensions(), (2560, 1080));
+
+    let mut proj = Project::new("v060_suite");
+    let mut hist = History::new();
+    let asset = sample_video_audio_asset("main", 10.0);
+    hist.execute(&mut proj, Box::new(ImportMedia::new(asset.clone())))
+        .unwrap();
+    let v1 = proj.timeline.video_tracks[0].id;
+
+    let c1 = Clip::new(
+        asset.id,
+        StreamIndex(0),
+        Time::ZERO,
+        Time::from_secs_f64(1.0),
+        Time::from_secs_f64(3.0),
+    );
+    let c2 = Clip::new(
+        asset.id,
+        StreamIndex(0),
+        Time::from_secs_f64(3.0),
+        Time::from_secs_f64(2.0),
+        Time::from_secs_f64(3.0),
+    );
+    let c1_id = c1.id;
+    let c2_id = c2.id;
+    hist.execute(&mut proj, Box::new(AddClips::new(vec![(v1, c1), (v1, c2)])))
+        .unwrap();
+
+    // Transition + SetTransitionKind
+    hist.execute(
+        &mut proj,
+        Box::new(AddTransition::new(
+            v1,
+            c1_id,
+            c2_id,
+            TransitionKind::CrossDissolve,
+            Time::from_secs_f64(0.5),
+        )),
+    )
+    .unwrap();
+    let tr_id = proj.timeline.video_tracks[0].transitions[0].id;
+    let before_kind = proj.clone();
+    hist.execute(
+        &mut proj,
+        Box::new(SetTransitionKind::new(v1, tr_id, TransitionKind::ZoomIn)),
+    )
+    .unwrap();
+    let after_kind = proj.clone();
+    assert_eq!(
+        proj.timeline.video_tracks[0].transitions[0].kind,
+        TransitionKind::ZoomIn
+    );
+    assert!(hist.undo(&mut proj));
+    assert_eq!(proj, before_kind);
+    assert!(hist.redo(&mut proj).unwrap());
+    assert_eq!(proj, after_kind);
+
+    // Titles: TitlePreset + AddTitle / UpdateTitle / RemoveTitle + titles_at
+    assert_eq!(TitlePreset::ALL.len(), 4);
+    assert_eq!(TitleAlign::ALL.len(), 3);
+    assert_eq!(TitleAnimation::ALL.len(), 4);
+    let mut title = TitlePreset::LowerThird.build(
+        Time::from_secs_f64(1.0),
+        Time::from_secs_f64(2.5),
+        "Intro Title",
+    );
+    let title_id = title.id;
+    assert_eq!(title.end(), Time::from_secs_f64(3.5));
+    assert!(title.is_active_at(Time::from_secs_f64(2.0)));
+    assert!(!title.is_active_at(Time::from_secs_f64(3.5)));
+
+    let before_title = proj.clone();
+    hist.execute(&mut proj, Box::new(AddTitle::new(title.clone())))
+        .unwrap();
+    assert_eq!(proj.timeline.titles_at(Time::from_secs_f64(2.0)).len(), 1);
+    assert!(proj.timeline.titles_at(Time::from_secs_f64(4.0)).is_empty());
+
+    title.text = "Updated Title".into();
+    title.animation = TitleAnimation::Typewriter;
+    hist.execute(&mut proj, Box::new(UpdateTitle::new(title.clone())))
+        .unwrap();
+    assert_eq!(proj.timeline.titles[0].text, "Updated Title");
+
+    hist.execute(&mut proj, Box::new(RemoveTitle::new(title_id)))
+        .unwrap();
+    assert!(proj.timeline.titles.is_empty());
+    assert!(hist.undo(&mut proj));
+    assert_eq!(proj.timeline.titles.len(), 1);
+    assert!(hist.undo(&mut proj));
+    assert_eq!(proj.timeline.titles[0].text, "Intro Title");
+    assert!(hist.undo(&mut proj));
+    assert_eq!(proj, before_title);
+
+    // InsertFreezeFrame + shift subsequent clips + exact undo/redo
+    let before_freeze = proj.clone();
+    hist.execute(
+        &mut proj,
+        Box::new(InsertFreezeFrame::new(
+            v1,
+            c1_id,
+            Time::from_secs_f64(1.5),
+            Time::from_secs_f64(2.0),
+        )),
+    )
+    .unwrap();
+    let after_freeze = proj.clone();
+    assert!(proj.validate().is_ok());
+    assert_eq!(proj.timeline.video_tracks[0].clips.len(), 4);
+    assert_eq!(
+        proj.timeline.video_tracks[0].clips[1].timeline_start,
+        Time::from_secs_f64(1.5)
+    );
+    assert_eq!(
+        proj.timeline.video_tracks[0].clips[1].duration,
+        Time::from_secs_f64(2.0)
+    );
+    assert_eq!(
+        proj.timeline.video_tracks[0].clips[2].timeline_start,
+        Time::from_secs_f64(3.5)
+    );
+    assert_eq!(
+        proj.timeline.video_tracks[0].clips[3].timeline_start,
+        Time::from_secs_f64(5.0)
+    );
+    assert!(hist.undo(&mut proj));
+    assert_eq!(proj, before_freeze);
+    assert!(hist.redo(&mut proj).unwrap());
+    assert_eq!(proj, after_freeze);
+
+    // SetSequenceSettings + undo/redo
+    let (w, h) = AspectPreset::VerticalShorts.dimensions();
+    let new_settings = SequenceSettings {
+        width: w,
+        height: h,
+        fps: Rational::fps(60, 1),
+        sample_rate: 48_000,
+    };
+    let before_settings = proj.clone();
+    hist.execute(
+        &mut proj,
+        Box::new(SetSequenceSettings::new(new_settings.clone())),
+    )
+    .unwrap();
+    assert_eq!(proj.settings, new_settings);
+    assert!(hist.undo(&mut proj));
+    assert_eq!(proj, before_settings);
+
+    // History::undo_labels / redo_labels
+    let undo_labels = hist.undo_labels();
+    let redo_labels = hist.redo_labels();
+    assert_eq!(undo_labels.first().copied(), hist.undo_label());
+    assert_eq!(redo_labels.first().copied(), hist.redo_label());
+    assert_eq!(redo_labels, vec!["Change Sequence Settings"]);
+    assert!(undo_labels.contains(&"Insert Freeze Frame"));
+
+    // format_ass
+    let cues = vec![
+        CaptionCue::new(
+            Time::from_millis(1_250),
+            Time::from_millis(3_500),
+            "Line 1\nLine 2",
+        ),
+        CaptionCue::new(
+            Time::from_millis(3_661_000),
+            Time::from_millis(3_665_500),
+            "Hour cue",
+        ),
+    ];
+    let ass = format_ass(&cues, 1920, 1080);
+    assert!(ass.contains("[Script Info]"));
+    assert!(ass.contains("ScriptType: v4.00+"));
+    assert!(ass.contains("PlayResX: 1920"));
+    assert!(ass.contains("PlayResY: 1080"));
+    assert!(ass.contains("[V4+ Styles]"));
+    assert!(ass.contains("[Events]"));
+    assert!(ass.contains("Dialogue: 0,0:00:01.25,0:00:03.50,Default,,0,0,0,,Line 1\\NLine 2"));
+    assert!(ass.contains("Dialogue: 0,1:01:01.00,1:01:05.50,Default,,0,0,0,,Hour cue"));
+
+    // format_youtube_chapters
+    proj.timeline.markers.push(Marker::timeline(
+        Time::from_secs_f64(3723.0),
+        "Outro",
+        MarkerColor::Red,
+    ));
+    proj.timeline
+        .markers
+        .push(Marker::timeline(Time::ZERO, "Intro", MarkerColor::Cyan));
+    proj.timeline.markers.push(Marker::timeline(
+        Time::from_secs_f64(75.0),
+        "Main Topic",
+        MarkerColor::Green,
+    ));
+    let chapters = format_youtube_chapters(&proj.timeline);
+    assert_eq!(chapters, "00:00 Intro\n01:15 Main Topic\n1:02:03 Outro");
+}
+
+#[test]
+fn v061_edge_cases_freeze_frame_sanitization_ass_chapters_titles_and_settings() {
+    let mut proj = Project::new("v061_edge_cases");
+    let mut hist = History::new();
+    let asset = sample_video_audio_asset("edge_src", 10.0);
+    hist.execute(&mut proj, Box::new(ImportMedia::new(asset.clone())))
+        .unwrap();
+    let v1 = proj.timeline.video_tracks[0].id;
+
+    // 1. InsertFreezeFrame boundary & error checks, speed != 1/1 rounding, markers, transitions, undo/redo
+    let mut half_speed_clip = Clip::new(
+        asset.id,
+        StreamIndex(0),
+        Time::ZERO,
+        Time::from_secs_f64(9.0),
+        Time::from_secs_f64(2.0),
+    );
+    half_speed_clip.speed = Rational::new(1, 2);
+    let c1_id = half_speed_clip.id;
+
+    let c2 = Clip::new(
+        asset.id,
+        StreamIndex(0),
+        Time::from_secs_f64(2.0),
+        Time::from_secs_f64(2.0),
+        Time::from_secs_f64(3.0),
+    );
+    let c2_id = c2.id;
+    hist.execute(
+        &mut proj,
+        Box::new(AddClips::new(vec![(v1, half_speed_clip), (v1, c2)])),
+    )
+    .unwrap();
+
+    // Invalid split times at exact boundaries and non-positive hold duration
+    assert!(matches!(
+        hist.execute(
+            &mut proj,
+            Box::new(InsertFreezeFrame::new(
+                v1,
+                c1_id,
+                Time::ZERO,
+                Time::from_secs_f64(1.0),
+            )),
+        ),
+        Err(EditError::InvalidSplitTime)
+    ));
+    assert!(matches!(
+        hist.execute(
+            &mut proj,
+            Box::new(InsertFreezeFrame::new(
+                v1,
+                c1_id,
+                Time::from_secs_f64(2.0),
+                Time::from_secs_f64(1.0),
+            )),
+        ),
+        Err(EditError::InvalidSplitTime)
+    ));
+    assert!(matches!(
+        hist.execute(
+            &mut proj,
+            Box::new(InsertFreezeFrame::new(
+                v1,
+                c1_id,
+                Time::from_secs_f64(1.0),
+                Time::ZERO,
+            )),
+        ),
+        Err(EditError::InvalidEdit(_))
+    ));
+
+    // Attach markers before & after split point on half-speed clip
+    hist.execute(
+        &mut proj,
+        Box::new(AddMarker::new(Marker::on_clip(
+            c1_id,
+            Time::from_secs_f64(9.2),
+            "Before Split",
+            MarkerColor::Cyan,
+        ))),
+    )
+    .unwrap();
+    hist.execute(
+        &mut proj,
+        Box::new(AddMarker::new(Marker::on_clip(
+            c1_id,
+            Time::from_secs_f64(9.8),
+            "After Split",
+            MarkerColor::Yellow,
+        ))),
+    )
+    .unwrap();
+
+    // Odd-tick split on speed=1/2 clip ending at exact asset.duration (rounding edge case)
+    let odd_split = Time::from_ticks(Time::from_secs_f64(1.0).ticks() + 1);
+    let before_freeze_c1 = proj.clone();
+    hist.execute(
+        &mut proj,
+        Box::new(InsertFreezeFrame::new(
+            v1,
+            c1_id,
+            odd_split,
+            Time::from_secs_f64(1.5),
+        )),
+    )
+    .unwrap();
+    let after_freeze_c1 = proj.clone();
+    assert!(proj.validate().is_ok());
+    assert_eq!(proj.timeline.video_tracks[0].clips.len(), 4);
+    assert_eq!(
+        proj.timeline.video_tracks[0].clips[3].timeline_start,
+        Time::from_secs_f64(3.5)
+    );
+    let right_id = proj.timeline.video_tracks[0].clips[2].id;
+    assert!(
+        proj.timeline
+            .markers
+            .iter()
+            .any(|m| m.label == "Before Split" && m.clip_id == Some(c1_id))
+    );
+    assert!(
+        proj.timeline
+            .markers
+            .iter()
+            .any(|m| m.label == "After Split" && m.clip_id == Some(right_id))
+    );
+    assert!(hist.undo(&mut proj));
+    assert_eq!(proj, before_freeze_c1);
+    assert!(hist.redo(&mut proj).unwrap());
+    assert_eq!(proj, after_freeze_c1);
+
+    // Freeze frame on the last clip of the track (no trailing clips)
+    let before_freeze_last = proj.clone();
+    hist.execute(
+        &mut proj,
+        Box::new(InsertFreezeFrame::new(
+            v1,
+            c2_id,
+            Time::from_secs_f64(5.0),
+            Time::from_secs_f64(1.0),
+        )),
+    )
+    .unwrap();
+    let after_freeze_last = proj.clone();
+    assert!(proj.validate().is_ok());
+    assert!(hist.undo(&mut proj));
+    assert_eq!(proj, before_freeze_last);
+    assert!(hist.redo(&mut proj).unwrap());
+    assert_eq!(proj, after_freeze_last);
+
+    // 2. NaN/Inf checks in ClipEffectsParams::is_default, ClipAudioDsp::is_default, SetClipEffects,
+    //    SetClipAudioDsp, PasteClipAttributes + preservation & deterministic redo
+    let nan_crop = ClipEffectsParams {
+        crop_left: f32::NAN,
+        ..ClipEffectsParams::default()
+    };
+    assert!(!nan_crop.is_default());
+    let nan_chroma = ClipEffectsParams {
+        chroma_key_similarity: f32::NAN,
+        ..ClipEffectsParams::default()
+    };
+    assert!(!nan_chroma.is_default());
+    let nan_dsp_check = ClipAudioDsp {
+        low_db: f32::NAN,
+        ..ClipAudioDsp::default()
+    };
+    assert!(!nan_dsp_check.is_default());
+
+    hist.execute(
+        &mut proj,
+        Box::new(SetClipProps::new(
+            c1_id,
+            ClipPropsSnapshot {
+                transform: Transform::default(),
+                opacity: 1.0,
+                audio: ClipAudio::default(),
+                color_adjust: (0.15, 1.2, 0.9),
+            },
+            None,
+        )),
+    )
+    .unwrap();
+
+    let dirty_dsp = ClipAudioDsp {
+        low_db: f32::NAN,
+        mid_db: 99.0,
+        high_db: f32::NEG_INFINITY,
+        gate_threshold_db: -200.0,
+        comp_threshold_db: 12.0,
+        comp_ratio: f32::INFINITY,
+        fade_in: Time::from_millis(-500),
+        fade_out: Time::from_millis(300),
+    };
+    let before_dirty_dsp = proj.clone();
+    hist.execute(
+        &mut proj,
+        Box::new(SetClipAudioDsp::new(v1, c1_id, dirty_dsp)),
+    )
+    .unwrap();
+    let after_dirty_dsp = proj.clone();
+    assert!(proj.validate().is_ok());
+    assert!(hist.undo(&mut proj));
+    assert_eq!(proj, before_dirty_dsp);
+    assert!(hist.redo(&mut proj).unwrap());
+    assert_eq!(proj, after_dirty_dsp);
+
+    let dirty_fx = ClipEffectsParams {
+        vignette: f32::NAN,
+        temperature: 5.0,
+        tint: f32::NEG_INFINITY,
+        crop_left: -1.0,
+        crop_right: f32::INFINITY,
+        blur_radius: 120.0,
+        gamma: [f32::NAN, 0.0, 9.0],
+        ..ClipEffectsParams::default()
+    };
+    let before_dirty_fx = proj.clone();
+    hist.execute(&mut proj, Box::new(SetClipEffects::new(c1_id, dirty_fx)))
+        .unwrap();
+    let after_dirty_fx = proj.clone();
+    assert!(proj.validate().is_ok());
+    let c1_after = proj.timeline.find_clip(c1_id).unwrap().1;
+    assert_eq!(c1_after.color_adjust(), (0.15, 1.2, 0.9));
+    assert!(c1_after.audio_dsp().has_eq() && c1_after.audio_dsp().has_fades());
+    assert!((c1_after.effects_params().temperature - 1.0).abs() < 1e-6);
+    assert!((c1_after.effects_params().blur_radius - 64.0).abs() < 1e-6);
+    assert!(hist.undo(&mut proj));
+    assert_eq!(proj, before_dirty_fx);
+    assert!(hist.redo(&mut proj).unwrap());
+    assert_eq!(proj, after_dirty_fx);
+
+    // PasteClipAttributes with NaN/Inf in clipboard must sanitize & stay valid + deterministic redo
+    let dirty_clipboard = ClipAttributesClipboard {
+        transform: Transform {
+            x: f32::NAN,
+            y: f32::INFINITY,
+            scale_x: 1.5,
+            scale_y: f32::NEG_INFINITY,
+            rotation_deg: 15.0,
+        },
+        opacity: f32::NAN,
+        color_adjust: (f32::NAN, 1.3, f32::INFINITY),
+        effects: dirty_fx,
+        keyframes: ClipKeyframes::default(),
+        audio: ClipAudio {
+            gain_db: f32::NAN,
+            pan: 4.0,
+        },
+        audio_dsp: dirty_dsp,
+    };
+    let before_paste = proj.clone();
+    hist.execute(
+        &mut proj,
+        Box::new(PasteClipAttributes::new(
+            vec![(v1, c2_id)],
+            dirty_clipboard,
+            true,
+            true,
+            true,
+            true,
+        )),
+    )
+    .unwrap();
+    let after_paste = proj.clone();
+    assert!(proj.validate().is_ok());
+    assert!(hist.undo(&mut proj));
+    assert_eq!(proj, before_paste);
+    assert!(hist.redo(&mut proj).unwrap());
+    assert_eq!(proj, after_paste);
+
+    // 3. format_ass: escaping \r\n, \r, \n, {, } and centiseconds rounding without .100
+    let ass_cues = [CaptionCue::new(
+        Time::from_millis(996),
+        Time::from_millis(59_999),
+        "Hello {music}\r\nLine 2\rLine 3",
+    )];
+    let ass = format_ass(&ass_cues, 1920, 1080);
+    let dialogue_line = ass
+        .lines()
+        .find(|l| l.starts_with("Dialogue:"))
+        .expect("missing ASS Dialogue line");
+    assert!(dialogue_line.contains("0:00:01.00,0:01:00.00"));
+    assert!(!dialogue_line.contains(".100"));
+    assert!(!dialogue_line.contains('{'));
+    assert!(!dialogue_line.contains('}'));
+    assert!(dialogue_line.ends_with("Hello (music)\\NLine 2\\NLine 3"));
+
+    // 4. format_youtube_chapters: empty, empty label, multiline label, clip_id.is_some()
+    let empty_tl = Timeline::default();
+    assert_eq!(format_youtube_chapters(&empty_tl), "");
+
+    let mut ch_tl = Timeline {
+        video_tracks: vec![Track::new("V1", TrackKind::Video)],
+        ..Timeline::default()
+    };
+    let mut sped_clip = Clip::new(
+        asset.id,
+        StreamIndex(0),
+        Time::from_secs_f64(10.0),
+        Time::from_secs_f64(2.0),
+        Time::from_secs_f64(4.0),
+    );
+    sped_clip.speed = Rational::new(2, 1);
+    let sped_id = sped_clip.id;
+    ch_tl.video_tracks[0].clips.push(sped_clip);
+    // Clip marker at source 6.0s -> timeline 10.0 + (6.0 - 2.0) / 2 = 12.0s
+    ch_tl.markers.push(Marker::on_clip(
+        sped_id,
+        Time::from_secs_f64(6.0),
+        "Clip\nMarker",
+        MarkerColor::Green,
+    ));
+    // Out-of-range clip marker (source 1.0s < source_in 2.0s) must be skipped
+    ch_tl.markers.push(Marker::on_clip(
+        sped_id,
+        Time::from_secs_f64(1.0),
+        "Trimmed Out",
+        MarkerColor::Red,
+    ));
+    // Empty label falls back to "Chapter"
+    ch_tl
+        .markers
+        .push(Marker::timeline(Time::ZERO, "   ", MarkerColor::Cyan));
+    assert_eq!(
+        format_youtube_chapters(&ch_tl),
+        "00:00 Chapter\n00:12 Clip Marker"
+    );
+
+    // 5. AddTitle / UpdateTitle / RemoveTitle validation + deterministic undo/redo with equal starts
+    let mut bad_title = TitlePreset::CenterTitle.build(Time::ZERO, Time::ZERO, "Zero dur");
+    assert!(
+        hist.execute(&mut proj, Box::new(AddTitle::new(bad_title.clone())))
+            .is_err()
+    );
+    bad_title.duration = Time::from_secs_f64(1.0);
+    bad_title.start = Time::from_secs_f64(-1.0);
+    assert!(
+        hist.execute(&mut proj, Box::new(AddTitle::new(bad_title.clone())))
+            .is_err()
+    );
+    bad_title.start = Time::ZERO;
+    bad_title.font_size = 0.0;
+    assert!(
+        hist.execute(&mut proj, Box::new(AddTitle::new(bad_title.clone())))
+            .is_err()
+    );
+    bad_title.font_size = 32.0;
+    bad_title.outline_px = -1.0;
+    assert!(
+        hist.execute(&mut proj, Box::new(AddTitle::new(bad_title.clone())))
+            .is_err()
+    );
+    bad_title.outline_px = f32::NAN;
+    assert!(
+        hist.execute(&mut proj, Box::new(AddTitle::new(bad_title)))
+            .is_err()
+    );
+
+    let t_a =
+        TitlePreset::LowerThird.build(Time::from_secs_f64(1.0), Time::from_secs_f64(2.0), "A");
+    let t_b = TitlePreset::CornerTag.build(Time::from_secs_f64(1.0), Time::from_secs_f64(2.0), "B");
+    let t_a_id = t_a.id;
+    hist.execute(&mut proj, Box::new(AddTitle::new(t_a.clone())))
+        .unwrap();
+    hist.execute(&mut proj, Box::new(AddTitle::new(t_b)))
+        .unwrap();
+
+    let before_update_tie = proj.clone();
+    let mut t_a_moved = t_a;
+    t_a_moved.start = Time::from_secs_f64(3.0);
+    hist.execute(&mut proj, Box::new(UpdateTitle::new(t_a_moved)))
+        .unwrap();
+    let after_update_tie = proj.clone();
+    assert!(hist.undo(&mut proj));
+    assert_eq!(proj, before_update_tie);
+    assert!(hist.redo(&mut proj).unwrap());
+    assert_eq!(proj, after_update_tie);
+    assert!(hist.undo(&mut proj));
+    assert_eq!(proj, before_update_tie);
+
+    let before_remove_tie = proj.clone();
+    hist.execute(&mut proj, Box::new(RemoveTitle::new(t_a_id)))
+        .unwrap();
+    let after_remove_tie = proj.clone();
+    assert!(hist.undo(&mut proj));
+    assert_eq!(proj, before_remove_tie);
+    assert!(hist.redo(&mut proj).unwrap());
+    assert_eq!(proj, after_remove_tie);
+
+    // 6. SetSequenceSettings validation (width >= 16, height >= 16, fps > 0, sample_rate > 0)
+    for bad_settings in [
+        SequenceSettings {
+            width: 15,
+            height: 1080,
+            fps: Rational::fps(30, 1),
+            sample_rate: 48_000,
+        },
+        SequenceSettings {
+            width: 1920,
+            height: 15,
+            fps: Rational::fps(30, 1),
+            sample_rate: 48_000,
+        },
+        SequenceSettings {
+            width: 1920,
+            height: 1080,
+            fps: Rational { num: 0, den: 1 },
+            sample_rate: 48_000,
+        },
+        SequenceSettings {
+            width: 1920,
+            height: 1080,
+            fps: Rational { num: 30, den: 0 },
+            sample_rate: 48_000,
+        },
+        SequenceSettings {
+            width: 1920,
+            height: 1080,
+            fps: Rational::fps(30, 1),
+            sample_rate: 0,
+        },
+    ] {
+        assert!(
+            hist.execute(&mut proj, Box::new(SetSequenceSettings::new(bad_settings)))
+                .is_err()
+        );
+    }
+
+    let min_valid_settings = SequenceSettings {
+        width: 16,
+        height: 16,
+        fps: Rational::fps(24, 1),
+        sample_rate: 44_100,
+    };
+    let before_min = proj.clone();
+    hist.execute(
+        &mut proj,
+        Box::new(SetSequenceSettings::new(min_valid_settings.clone())),
+    )
+    .unwrap();
+    let after_min = proj.clone();
+    assert_eq!(proj.settings, min_valid_settings);
+    assert!(proj.validate().is_ok());
+    assert!(hist.undo(&mut proj));
+    assert_eq!(proj, before_min);
+    assert!(hist.redo(&mut proj).unwrap());
+    assert_eq!(proj, after_min);
 }

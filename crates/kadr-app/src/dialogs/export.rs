@@ -1,4 +1,4 @@
-use kadr_core::Project;
+use kadr_core::{Project, format_youtube_chapters};
 use kadr_export::{
     ExportHandle, ExportPreset, ExportProgress, ExportSettings, spawn_export_with_repaint,
 };
@@ -28,6 +28,7 @@ pub enum ExportDialogEvent {
     /// stop background media/proxy workers before invoking [`ExportDialogState::start_export`].
     RequestStart,
     Finished(Option<String>),
+    Status(String),
 }
 
 pub struct ExportDialogState {
@@ -77,6 +78,20 @@ impl ExportDialogState {
         if self.is_running() {
             return;
         }
+        let expected_ext = if self.settings.audio_only_wav {
+            "wav"
+        } else {
+            "mp4"
+        };
+        let ext_matches = self
+            .settings
+            .output_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case(expected_ext));
+        if !ext_matches && !self.settings.output_path.as_os_str().is_empty() {
+            self.settings.output_path.set_extension(expected_ext);
+        }
         let mut cfg = self.settings.clone();
         let mut pref = vec![self.selected_encoder.clone()];
         for e in &self.settings.encoder_preference {
@@ -107,6 +122,7 @@ impl ExportDialogState {
 
 pub fn show(
     ctx: &egui::Context,
+    project: &Project,
     state: &mut Option<ExportDialogState>,
     lang: crate::i18n::Language,
 ) -> ExportDialogEvent {
@@ -179,12 +195,17 @@ pub fn show(
     }
 
     let mut close_requested = false;
-    egui::Window::new(lang.t("Export Video (MP4)", "Экспорт видео (MP4)"))
+    let win_title = if dlg.settings.audio_only_wav {
+        lang.t("Export Audio (WAV)", "Экспорт аудио (WAV)")
+    } else {
+        lang.t("Export Video (MP4)", "Экспорт видео (MP4)")
+    };
+    egui::Window::new(win_title)
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .show(ctx, |ui| {
-            ui.set_min_width(430.0);
+            ui.set_min_width(450.0);
             ui.weak(lang.t(
                 "Final export always renders from original full-resolution source files.",
                 "Финальный экспорт всегда использует оригинальные исходные файлы.",
@@ -197,93 +218,147 @@ pub fn show(
                     .show(ui, |ui| {
                         ui.label(lang.t("Preset:", "Пресет:"));
                         egui::ComboBox::from_id_salt("export_preset")
-                            .selected_text(dlg.settings.preset.label())
+                            .width(260.0)
+                            .selected_text(dlg.settings.preset.name())
                             .show_ui(ui, |ui| {
-                                for p in [
-                                    ExportPreset::P1080_30,
-                                    ExportPreset::P1080_60,
-                                    ExportPreset::Uhd4k30,
-                                    ExportPreset::Vertical1080x1920,
-                                    ExportPreset::Custom,
-                                ] {
+                                for &p in ExportPreset::ALL {
                                     if ui
-                                        .selectable_label(dlg.settings.preset == p, p.label())
+                                        .selectable_label(dlg.settings.preset == p, p.name())
                                         .clicked()
                                     {
-                                        dlg.settings.apply_preset(p);
+                                        if p == ExportPreset::Custom {
+                                            dlg.settings.preset = ExportPreset::Custom;
+                                            dlg.settings.audio_only_wav = false;
+                                        } else {
+                                            p.apply(&mut dlg.settings);
+                                        }
+                                        if dlg.settings.audio_only_wav {
+                                            dlg.settings.output_path.set_extension("wav");
+                                        } else {
+                                            dlg.settings.output_path.set_extension("mp4");
+                                        }
                                     }
                                 }
                             });
                         ui.end_row();
 
-                        ui.label(lang.t("Resolution:", "Разрешение:"));
+                        if !dlg.settings.audio_only_wav {
+                            ui.label(lang.t("Resolution:", "Разрешение:"));
+                            ui.horizontal(|ui| {
+                                let mut w = dlg.settings.width as i32;
+                                let mut h = dlg.settings.height as i32;
+                                if ui
+                                    .add(egui::DragValue::new(&mut w).range(64..=7680))
+                                    .changed()
+                                {
+                                    dlg.settings.width = (w as u32) & !1;
+                                    dlg.settings.preset = ExportPreset::Custom;
+                                }
+                                ui.label("x");
+                                if ui
+                                    .add(egui::DragValue::new(&mut h).range(64..=4320))
+                                    .changed()
+                                {
+                                    dlg.settings.height = (h as u32) & !1;
+                                    dlg.settings.preset = ExportPreset::Custom;
+                                }
+                            });
+                            ui.end_row();
+
+                            ui.label(lang.t("Encoder:", "Кодировщик:"));
+                            egui::ComboBox::from_id_salt("export_encoder")
+                                .selected_text(&dlg.selected_encoder)
+                                .show_ui(ui, |ui| {
+                                    for enc in &dlg.available_encoders {
+                                        ui.selectable_value(
+                                            &mut dlg.selected_encoder,
+                                            enc.clone(),
+                                            enc,
+                                        );
+                                    }
+                                });
+                            ui.end_row();
+
+                            ui.label(lang.t("Quality (CRF):", "Качество (CRF):"));
+                            let mut crf = dlg.settings.crf as i32;
+                            if ui.add(egui::Slider::new(&mut crf, 12..=32)).changed() {
+                                dlg.settings.crf = crf as u8;
+                            }
+                            ui.end_row();
+
+                            ui.label(lang.t("GPU Target:", "GPU режим:"));
+                            ui.checkbox(
+                                &mut dlg.settings.compact_vram,
+                                lang.t(
+                                    "8-bit sRGB compositing (lower VRAM for iGPU)",
+                                    "8-бит sRGB композитинг (меньше VRAM для iGPU)",
+                                ),
+                            );
+                            ui.end_row();
+
+                            ui.label(lang.t("HW Decode:", "HW декодер:"));
+                            ui.checkbox(
+                                &mut dlg.settings.hw_decode,
+                                lang.t(
+                                    "Hardware video decoding (D3D11VA / VAAPI / CUDA / VideoToolbox)",
+                                    "Аппаратное декодирование (D3D11VA / VAAPI / CUDA / VideoToolbox)",
+                                ),
+                            );
+                            ui.end_row();
+                        }
+
+                        ui.label(lang.t("Subtitles:", "Субтитры:"));
                         ui.horizontal(|ui| {
-                            let mut w = dlg.settings.width as i32;
-                            let mut h = dlg.settings.height as i32;
-                            if ui
-                                .add(egui::DragValue::new(&mut w).range(64..=7680))
-                                .changed()
-                            {
-                                dlg.settings.width = (w as u32) & !1;
-                                dlg.settings.preset = ExportPreset::Custom;
-                            }
-                            ui.label("x");
-                            if ui
-                                .add(egui::DragValue::new(&mut h).range(64..=4320))
-                                .changed()
-                            {
-                                dlg.settings.height = (h as u32) & !1;
-                                dlg.settings.preset = ExportPreset::Custom;
-                            }
+                            ui.checkbox(
+                                &mut dlg.settings.export_srt_sidecar,
+                                lang.t("Export .srt", "Экспорт .srt"),
+                            );
+                            ui.checkbox(
+                                &mut dlg.settings.export_ass_sidecar,
+                                lang.t("Export .ass", "Экспорт .ass"),
+                            );
                         });
                         ui.end_row();
 
-                        ui.label(lang.t("Encoder:", "Кодировщик:"));
-                        egui::ComboBox::from_id_salt("export_encoder")
-                            .selected_text(&dlg.selected_encoder)
-                            .show_ui(ui, |ui| {
-                                for enc in &dlg.available_encoders {
-                                    ui.selectable_value(
-                                        &mut dlg.selected_encoder,
-                                        enc.clone(),
-                                        enc,
+                        ui.label(lang.t("Chapters:", "Главы:"));
+                        ui.horizontal(|ui| {
+                            if ui
+                                .button(lang.t(
+                                    "Copy YouTube Chapters",
+                                    "Копировать главы YouTube",
+                                ))
+                                .on_hover_text(lang.t(
+                                    "Copies timeline markers formatted as YouTube chapters to clipboard",
+                                    "Копирует маркеры таймлайна в формате глав YouTube в буфер обмена",
+                                ))
+                                .clicked()
+                            {
+                                let chapters = format_youtube_chapters(&project.timeline);
+                                if chapters.trim().is_empty() {
+                                    event = ExportDialogEvent::Status(
+                                        lang.t(
+                                            "No timeline markers to export as YouTube chapters",
+                                            "Нет маркеров на таймлайне для глав YouTube",
+                                        )
+                                        .to_string(),
+                                    );
+                                } else {
+                                    ui.ctx().copy_text(chapters);
+                                    event = ExportDialogEvent::Status(
+                                        lang.t(
+                                            "YouTube chapters copied to clipboard",
+                                            "Главы YouTube скопированы в буфер обмена",
+                                        )
+                                        .to_string(),
                                     );
                                 }
-                            });
-                        ui.end_row();
-
-                        ui.label(lang.t("Quality (CRF):", "Качество (CRF):"));
-                        let mut crf = dlg.settings.crf as i32;
-                        if ui.add(egui::Slider::new(&mut crf, 12..=32)).changed() {
-                            dlg.settings.crf = crf as u8;
-                        }
-                        ui.end_row();
-
-                        ui.label(lang.t("GPU Target:", "GPU режим:"));
-                        ui.checkbox(
-                            &mut dlg.settings.compact_vram,
-                            lang.t(
-                                "8-bit sRGB compositing (lower VRAM for iGPU)",
-                                "8-бит sRGB композитинг (меньше VRAM для iGPU)",
-                            ),
-                        );
-                        ui.end_row();
-
-                        ui.label(lang.t("HW Decode:", "HW декодер:"));
-                        ui.checkbox(
-                            &mut dlg.settings.hw_decode,
-                            lang.t(
-                                "Hardware video decoding (D3D11VA / VAAPI / CUDA / VideoToolbox)",
-                                "Аппаратное декодирование (D3D11VA / VAAPI / CUDA / VideoToolbox)",
-                            ),
-                        );
-                        ui.end_row();
-
-                        ui.label(lang.t("Subtitles:", "Субтитры:"));
-                        ui.checkbox(
-                            &mut dlg.settings.export_srt_sidecar,
-                            lang.t("Export .srt subtitles", "Экспортировать субтитры (.srt)"),
-                        );
+                            }
+                            ui.weak(format!(
+                                "({} {})",
+                                project.timeline.markers.len(),
+                                lang.t("markers", "марк.")
+                            ));
+                        });
                         ui.end_row();
 
                         ui.label(lang.t("Output File:", "Выходной файл:"));
@@ -293,13 +368,21 @@ pub fn show(
                             if ui.text_edit_singleline(&mut path_str).changed() {
                                 dlg.settings.output_path = PathBuf::from(path_str);
                             }
-                            if ui.button(lang.t("Browse...", "Обзор...")).clicked()
-                                && let Some(p) = rfd::FileDialog::new()
-                                    .add_filter("MP4 Video", &["mp4"])
-                                    .set_file_name("export.mp4")
-                                    .save_file()
-                            {
-                                dlg.settings.output_path = p;
+                            if ui.button(lang.t("Browse...", "Обзор...")).clicked() {
+                                let picked = if dlg.settings.audio_only_wav {
+                                    rfd::FileDialog::new()
+                                        .add_filter("WAV Audio", &["wav"])
+                                        .set_file_name("export.wav")
+                                        .save_file()
+                                } else {
+                                    rfd::FileDialog::new()
+                                        .add_filter("MP4 Video", &["mp4"])
+                                        .set_file_name("export.mp4")
+                                        .save_file()
+                                };
+                                if let Some(p) = picked {
+                                    dlg.settings.output_path = p;
+                                }
                             }
                         });
                         ui.end_row();

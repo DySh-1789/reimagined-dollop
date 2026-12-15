@@ -1,12 +1,14 @@
 pub mod inspector;
 pub mod media_pool;
 pub mod preview;
+pub mod scopes;
 pub mod timeline;
 pub mod vu_meter;
 
 use crate::i18n::Language;
 use kadr_core::{
-    ClipEffectsParams, ClipId, Command, Easing, KeyframeParam, MarkerId, MediaId, Time, TrackId,
+    AspectPreset, ClipAudioDsp, ClipEffectsParams, ClipId, ColorPreset, Command, Easing,
+    KeyframeParam, MarkerId, MediaId, Rational, Time, TitleId, TitleOverlay, TitlePreset, TrackId,
     TransitionId, TransitionKind,
 };
 use kadr_media::ProxyResolution;
@@ -96,6 +98,36 @@ pub enum AppAction {
         clip_id: ClipId,
         effects: ClipEffectsParams,
     },
+    SetClipAudioDsp {
+        track_id: TrackId,
+        clip_id: ClipId,
+        dsp: ClipAudioDsp,
+    },
+    SetClipSpeed {
+        clip_id: ClipId,
+        speed: Rational,
+    },
+    ApplyColorPreset(ColorPreset),
+    ApplyAspectPreset(AspectPreset),
+    CopyClipAttributes,
+    PasteClipAttributes,
+    InsertFreezeFrame {
+        track_id: TrackId,
+        clip_id: ClipId,
+    },
+    SetTransitionKind {
+        track_id: TrackId,
+        transition_id: TransitionId,
+        kind: TransitionKind,
+    },
+    SelectTitle(Option<TitleId>),
+    AddTitlePreset(TitlePreset),
+    UpdateTitle(TitleOverlay),
+    RemoveTitle(TitleId),
+    ToggleScopes,
+    ToggleEffectsBypass,
+    #[allow(dead_code)]
+    CopyYouTubeChapters,
     SeekTo(Time),
     SelectClip(Option<ClipId>),
     SelectClips(Vec<ClipId>),

@@ -65,16 +65,56 @@ pub(super) fn hash_clip_visuals(mut hash: u64, c: &ResolvedClip) -> u64 {
     hash = hash.rotate_left(7) ^ f32_canonical_bits(c.color_adjust.0);
     hash = hash.rotate_left(7) ^ f32_canonical_bits(c.color_adjust.1);
     hash = hash.rotate_left(7) ^ f32_canonical_bits(c.color_adjust.2);
-    let e = &c.effects;
-    hash = hash.rotate_left(7) ^ f32_canonical_bits(e.vignette);
-    hash = hash.rotate_left(7) ^ f32_canonical_bits(e.temperature);
-    hash = hash.rotate_left(7) ^ f32_canonical_bits(e.tint);
-    hash = hash.rotate_left(7) ^ (u8::from(e.chroma_key_enabled) as u64);
-    hash = hash.rotate_left(7) ^ f32_canonical_bits(e.chroma_key_rgb[0]);
-    hash = hash.rotate_left(7) ^ f32_canonical_bits(e.chroma_key_rgb[1]);
-    hash = hash.rotate_left(7) ^ f32_canonical_bits(e.chroma_key_rgb[2]);
-    hash = hash.rotate_left(7) ^ f32_canonical_bits(e.chroma_key_similarity);
-    hash = hash.rotate_left(7) ^ f32_canonical_bits(e.chroma_key_smoothness);
+    let ClipEffectsParams {
+        vignette,
+        temperature,
+        tint,
+        chroma_key_enabled,
+        chroma_key_rgb,
+        chroma_key_similarity,
+        chroma_key_smoothness,
+        crop_left,
+        crop_right,
+        crop_top,
+        crop_bottom,
+        flip_h,
+        flip_v,
+        hue_shift_deg,
+        blur_radius,
+        sharpen_amount,
+        lift,
+        gamma,
+        gain,
+        blend_mode,
+    } = c.effects;
+    hash = hash.rotate_left(7) ^ f32_canonical_bits(vignette);
+    hash = hash.rotate_left(7) ^ f32_canonical_bits(temperature);
+    hash = hash.rotate_left(7) ^ f32_canonical_bits(tint);
+    hash = hash.rotate_left(7) ^ (u8::from(chroma_key_enabled) as u64);
+    hash = hash.rotate_left(7) ^ f32_canonical_bits(chroma_key_rgb[0]);
+    hash = hash.rotate_left(7) ^ f32_canonical_bits(chroma_key_rgb[1]);
+    hash = hash.rotate_left(7) ^ f32_canonical_bits(chroma_key_rgb[2]);
+    hash = hash.rotate_left(7) ^ f32_canonical_bits(chroma_key_similarity);
+    hash = hash.rotate_left(7) ^ f32_canonical_bits(chroma_key_smoothness);
+    hash = hash.rotate_left(7) ^ f32_canonical_bits(crop_left);
+    hash = hash.rotate_left(7) ^ f32_canonical_bits(crop_right);
+    hash = hash.rotate_left(7) ^ f32_canonical_bits(crop_top);
+    hash = hash.rotate_left(7) ^ f32_canonical_bits(crop_bottom);
+    hash = hash.rotate_left(7) ^ (u8::from(flip_h) as u64);
+    hash = hash.rotate_left(7) ^ (u8::from(flip_v) as u64);
+    hash = hash.rotate_left(7) ^ f32_canonical_bits(hue_shift_deg);
+    hash = hash.rotate_left(7) ^ f32_canonical_bits(blur_radius);
+    hash = hash.rotate_left(7) ^ f32_canonical_bits(sharpen_amount);
+    hash = hash.rotate_left(7) ^ f32_canonical_bits(lift[0]);
+    hash = hash.rotate_left(7) ^ f32_canonical_bits(lift[1]);
+    hash = hash.rotate_left(7) ^ f32_canonical_bits(lift[2]);
+    hash = hash.rotate_left(7) ^ f32_canonical_bits(gamma[0]);
+    hash = hash.rotate_left(7) ^ f32_canonical_bits(gamma[1]);
+    hash = hash.rotate_left(7) ^ f32_canonical_bits(gamma[2]);
+    hash = hash.rotate_left(7) ^ f32_canonical_bits(gain[0]);
+    hash = hash.rotate_left(7) ^ f32_canonical_bits(gain[1]);
+    hash = hash.rotate_left(7) ^ f32_canonical_bits(gain[2]);
+    hash = hash.rotate_left(7) ^ (blend_mode.to_u32() as u64);
     hash
 }
 
@@ -155,6 +195,7 @@ pub struct PlaybackEngine {
     preferred_hw_backend: HwDecodeBackend,
     use_proxies: bool,
     proxy_paths: HashMap<MediaId, PathBuf>,
+    effects_bypass: Arc<AtomicBool>,
     project_gen: u64,
 
     project: Arc<RwLock<Arc<Project>>>,
@@ -166,7 +207,7 @@ pub struct PlaybackEngine {
     image_cache_gen: Arc<AtomicU64>,
     loading_images: Arc<Mutex<HashMap<MediaId, u64>>>,
     failed_images: Arc<Mutex<HashSet<MediaId>>>,
-    cached_snapshot: Option<(Time, u64, u64, u64, ResolvedFrameSet)>,
+    cached_snapshot: Option<(Time, u64, u64, u64, bool, ResolvedFrameSet)>,
     /// Bounded LRU of active video decoder workers (`budget.max_active_video_workers`).
     workers: HashMap<MediaId, (VideoDecoderWorker, Instant)>,
     /// Lightweight PTS indexes retained for timeline video assets even after an idle worker is evicted.
@@ -288,6 +329,7 @@ impl PlaybackEngine {
             preferred_hw_backend: probe_preferred_hw_backend(),
             use_proxies: false,
             proxy_paths: HashMap::new(),
+            effects_bypass: Arc::new(AtomicBool::new(false)),
             project_gen: 0,
             project: project_arc,
             missing_media: HashSet::new(),
@@ -428,6 +470,16 @@ impl PlaybackEngine {
 
     pub fn audio_meter(&self) -> Arc<AudioMeterState> {
         self.sink.meter()
+    }
+
+    pub fn set_effects_bypass(&self, bypass: bool) {
+        if self.effects_bypass.swap(bypass, Ordering::AcqRel) != bypass {
+            (self.repaint)();
+        }
+    }
+
+    pub fn effects_bypass(&self) -> bool {
+        self.effects_bypass.load(Ordering::Acquire)
     }
 
     pub fn hw_decode_enabled(&self) -> bool {
@@ -865,17 +917,29 @@ impl PlaybackEngine {
 
         let v_gen = self.video_cache_gen.load(Ordering::Acquire);
         let i_gen = self.image_cache_gen.load(Ordering::Acquire);
-        if let Some((cached_ph, cached_pg, cached_vg, cached_ig, cached_set)) =
+        let bypass = self.effects_bypass();
+        let bypass_disabled = self
+            .cached_snapshot
+            .as_ref()
+            .is_some_and(|(_, _, _, _, cached_bypass, _)| *cached_bypass && !bypass);
+        if let Some((cached_ph, cached_pg, cached_vg, cached_ig, cached_bypass, cached_set)) =
             &self.cached_snapshot
             && *cached_ph == self.playhead
             && *cached_pg == self.project_gen
             && *cached_vg == v_gen
             && *cached_ig == i_gen
+            && *cached_bypass == bypass
         {
             return (changed, cached_set.clone());
         }
+        if bypass_disabled && !self.caches_released {
+            self.schedule_decodes(
+                self.playhead,
+                matches!(self.state, PlaybackState::Playing { .. }),
+            );
+        }
 
-        let resolved = self.snapshot_layers();
+        let resolved = self.snapshot_layers_with_bypass(bypass);
         if resolved.content_hash != self.last_resolved_hash {
             self.last_resolved_hash = resolved.content_hash;
             changed = true;
@@ -885,6 +949,7 @@ impl PlaybackEngine {
             self.project_gen,
             v_gen,
             i_gen,
+            bypass,
             resolved.clone(),
         ));
         (changed, resolved)
@@ -964,9 +1029,47 @@ mod tests {
                 vignette: -0.0,
                 temperature: -0.0,
                 tint: -0.0,
-                ..ClipEffectsParams::default()
+                crop_left: -0.0,
+                crop_right: -0.0,
+                crop_top: -0.0,
+                crop_bottom: -0.0,
+                hue_shift_deg: -0.0,
+                blur_radius: -0.0,
+                sharpen_amount: -0.0,
+                lift: [-0.0, -0.0, -0.0],
+                ..Default::default()
             },
         };
         assert_eq!(hash_clip_visuals(42, &pos), hash_clip_visuals(42, &neg));
+    }
+
+    #[test]
+    fn hash_clip_visuals_canonicalizes_nan_and_tracks_all_effects() {
+        let frame = Arc::new(VideoFrame {
+            frame_id: 2,
+            width: 16,
+            height: 16,
+            pts: Time::ZERO,
+            format: PixelFormat::Rgba8,
+            color: ColorInfo::default(),
+            planes: Vec::new(),
+        });
+        let base = ResolvedClip {
+            frame: Arc::clone(&frame),
+            transform: Transform::default(),
+            base_rotation_deg: 0,
+            opacity: 1.0,
+            color_adjust: (0.0, 1.0, 1.0),
+            effects: ClipEffectsParams::default(),
+        };
+        let mut nan_a = base.clone();
+        nan_a.effects.vignette = f32::from_bits(0x7fc0_0001);
+        let mut nan_b = base.clone();
+        nan_b.effects.vignette = -f32::NAN;
+        assert_eq!(hash_clip_visuals(7, &nan_a), hash_clip_visuals(7, &nan_b));
+
+        let mut modified = base.clone();
+        modified.effects.blur_radius = 2.5;
+        assert_ne!(hash_clip_visuals(7, &base), hash_clip_visuals(7, &modified));
     }
 }

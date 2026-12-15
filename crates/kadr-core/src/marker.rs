@@ -1,6 +1,8 @@
 use crate::clip::ClipId;
-use crate::time::Time;
+use crate::time::{TICKS_PER_SECOND, Time};
+use crate::timeline::Timeline;
 use serde::{Deserialize, Serialize};
+use std::fmt::Write;
 use uuid::Uuid;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -106,4 +108,29 @@ impl Marker {
             clip_id: Some(clip_id),
         }
     }
+}
+
+/// Sorts timeline markers chronologically and formats them as YouTube chapter timestamps
+/// (`MM:SS Label` for under 1 hour, `H:MM:SS Label` for 1 hour and above).
+pub fn format_youtube_chapters(timeline: &Timeline) -> String {
+    let resolved = timeline.resolved_markers();
+    let mut out = String::new();
+    for (idx, (t, marker)) in resolved.into_iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        let total_secs = t.0.max(0) / TICKS_PER_SECOND;
+        let secs = total_secs % 60;
+        let mins = (total_secs / 60) % 60;
+        let hours = total_secs / 3_600;
+        let single_line = marker.label.replace(['\r', '\n'], " ");
+        let label = single_line.trim();
+        let display_label = if label.is_empty() { "Chapter" } else { label };
+        if hours > 0 {
+            let _ = write!(out, "{hours}:{mins:02}:{secs:02} {display_label}");
+        } else {
+            let _ = write!(out, "{mins:02}:{secs:02} {display_label}");
+        }
+    }
+    out
 }

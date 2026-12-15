@@ -1,7 +1,9 @@
 use crate::dialogs::ai::AiDialogState;
+use crate::dialogs::command_palette::CommandPaletteState;
 use crate::dialogs::export::ExportDialogState;
+use crate::panels::inspector::InspectorTab;
 use crate::panels::preview::{PreviewGizmoState, PreviewQuality};
-use crate::workspace::CommandPaletteState;
+use crate::panels::scopes::ScopesState;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use egui::TextureHandle;
 use kadr_audio::WaveformCache;
@@ -88,7 +90,7 @@ pub(super) struct PerformanceSettings {
     pub(super) use_proxies: bool,
 }
 
-/// GPU preview viewport state, overlays, render cache invalidation, status toast, and screenshots.
+/// GPU preview viewport state, overlays, scopes, render cache invalidation, status toast, and screenshots.
 pub(super) struct ViewportState {
     pub(super) preview_tex_id: egui::TextureId,
     pub(super) preview_dims: (u32, u32),
@@ -96,11 +98,19 @@ pub(super) struct ViewportState {
     pub(super) preview_quality: PreviewQuality,
     pub(super) show_gizmos: bool,
     pub(super) show_safe_margins: bool,
+    pub(super) show_rule_of_thirds: bool,
+    pub(super) scopes: ScopesState,
     pub(super) gizmo_state: PreviewGizmoState,
     pub(super) last_rendered_hash: u64,
     pub(super) last_rendered_rev: u64,
     pub(super) status_msg: Option<(String, Instant)>,
     pub(super) screenshot: Option<ScreenshotRunner>,
+}
+
+/// Persistent UI panel selection state (Inspector active tab).
+#[derive(Default)]
+pub(super) struct UiPanelState {
+    pub(super) inspector_tab: InspectorTab,
 }
 
 /// UI-side media caches: GPU thumbnails, scrub strips, proxy statuses, waveforms, and missing set.

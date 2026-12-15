@@ -3,19 +3,24 @@ mod clip;
 mod keyframe;
 mod marker;
 mod ripple;
+mod title;
 mod track;
 mod transition;
 
 pub use caption::{AddCaption, RemoveCaption, ReplaceCaptions, UpdateCaption};
 pub use clip::{
-    AddClips, ClipMove, ClipPropsSnapshot, ImportMedia, LinkClips, MoveClips, RelocateMedia,
-    RemoveClips, SetClipProps, SplitAt, TrimClip, TrimEdge, UnlinkClips,
+    AddClips, ClipMove, ClipPropsSnapshot, ImportMedia, InsertFreezeFrame, LinkClips, MoveClips,
+    RelocateMedia, RemoveClips, SetClipProps, SplitAt, TrimClip, TrimEdge, UnlinkClips,
 };
-pub use keyframe::{ClearKeyframes, RemoveKeyframe, SetClipEffects, SetKeyframe};
+pub use keyframe::{
+    ClearKeyframes, ClipAttributesClipboard, PasteClipAttributes, RemoveKeyframe, SetClipAudioDsp,
+    SetClipEffects, SetKeyframe,
+};
 pub use marker::{AddMarker, RemoveMarker, UpdateMarker};
 pub use ripple::{RippleDelete, RippleTrim, RollingEdit, SlideClip, SlipClip};
-pub use track::{AddTrack, RemoveTrack, SetTrackFlags};
-pub use transition::{AddTransition, RemoveTransition, SetTransitionDuration};
+pub use title::{AddTitle, RemoveTitle, UpdateTitle};
+pub use track::{AddTrack, RemoveTrack, SetSequenceSettings, SetTrackFlags};
+pub use transition::{AddTransition, RemoveTransition, SetTransitionDuration, SetTransitionKind};
 
 use crate::captions::CaptionId;
 use crate::clip::ClipId;
@@ -23,6 +28,7 @@ use crate::marker::{Marker, MarkerId};
 use crate::media::MediaId;
 use crate::project::Project;
 use crate::timeline::{Timeline, Track, TrackId, ValidationError};
+use crate::titles::TitleId;
 use crate::transition::TransitionId;
 use std::collections::{BTreeSet, VecDeque};
 use thiserror::Error;
@@ -43,6 +49,8 @@ pub enum EditError {
     MarkerNotFound(MarkerId),
     #[error("caption {0:?} not found")]
     CaptionNotFound(CaptionId),
+    #[error("title {0:?} not found")]
+    TitleNotFound(TitleId),
     #[error("media asset {0:?} not found")]
     MediaNotFound(MediaId),
     #[error("cannot remove the last track of this kind")]
@@ -177,6 +185,14 @@ impl History {
 
     pub fn redo_label(&self) -> Option<&str> {
         self.redo_stack.last().map(|c| c.label())
+    }
+
+    pub fn undo_labels(&self) -> Vec<&str> {
+        self.undo_stack.iter().rev().map(|c| c.label()).collect()
+    }
+
+    pub fn redo_labels(&self) -> Vec<&str> {
+        self.redo_stack.iter().rev().map(|c| c.label()).collect()
     }
 
     pub fn execute(

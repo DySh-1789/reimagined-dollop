@@ -1,9 +1,11 @@
 use crate::i18n::Language;
 use crossbeam_channel::{Receiver, bounded};
 use egui::Color32;
+use kadr_audio::{LoudnessStats, SilenceConfig, detect_silences, measure_loudness};
 use kadr_core::{
-    CaptionCue, CaptionId, ClipId, Project, format_srt, format_vtt, parse_srt, parse_vtt,
+    CaptionCue, CaptionId, ClipId, Project, Time, format_srt, format_vtt, parse_srt, parse_vtt,
 };
+use kadr_media::{decode_audio_full, slice_stereo_range};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, Stdio};
@@ -116,11 +118,68 @@ impl AiDevice {
     }
 }
 
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum LoudnessTarget {
+    #[default]
+    YouTube,
+    Podcast,
+    Broadcast,
+}
+
+impl LoudnessTarget {
+    pub const ALL: [Self; 3] = [Self::YouTube, Self::Podcast, Self::Broadcast];
+
+    pub const fn lufs(self) -> f32 {
+        match self {
+            Self::YouTube => -14.0,
+            Self::Podcast => -16.0,
+            Self::Broadcast => -23.0,
+        }
+    }
+
+    pub const fn label(self, lang: Language) -> &'static str {
+        match self {
+            Self::YouTube => lang.t("-14 LUFS (YouTube / Web)", "-14 LUFS (YouTube / Веб)"),
+            Self::Podcast => lang.t("-16 LUFS (Podcast)", "-16 LUFS (Подкаст)"),
+            Self::Broadcast => lang.t("-23 LUFS (Broadcast EBU)", "-23 LUFS (Вещание EBU)"),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum AiDialogAction {
     ReplaceCaptions(Vec<CaptionCue>),
     RemoveCaption(CaptionId),
+    ApplyClipGain {
+        clip_id: ClipId,
+        gain_db: f32,
+    },
+    CutSilences {
+        clip_id: ClipId,
+        intervals: Vec<(Time, Time)>,
+    },
     Status(String),
+}
+
+enum AudioJobResult {
+    Loudness {
+        clip_id: ClipId,
+        target_lufs: f32,
+        stats: LoudnessStats,
+    },
+    Silences {
+        clip_id: ClipId,
+        intervals: Vec<(Time, Time)>,
+    },
+}
+
+struct ClipAudioTarget {
+    clip_id: ClipId,
+    path: PathBuf,
+    stream_index: usize,
+    source_in: Time,
+    source_end: Time,
+    sample_rate: u32,
 }
 
 pub struct AiDialogState {
@@ -132,11 +191,18 @@ pub struct AiDialogState {
     pub whisper_model_path: String,
     pub bg_model: BgRemovalModel,
     pub bg_model_path: String,
+    pub loudness_target: LoudnessTarget,
+    pub last_loudness: Option<(ClipId, LoudnessStats)>,
+    pub silence_cfg: SilenceConfig,
+    pub detected_silences: Option<(ClipId, Vec<(Time, Time)>)>,
     pub last_status: Option<String>,
     pub last_error: Option<String>,
     cancel_flag: Arc<AtomicBool>,
+    audio_cancel_flag: Arc<AtomicBool>,
     result_rx: Option<Receiver<Result<Vec<CaptionCue>, String>>>,
     worker_handle: Option<std::thread::JoinHandle<()>>,
+    audio_rx: Option<Receiver<Result<AudioJobResult, String>>>,
+    audio_handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Default for AiDialogState {
@@ -156,11 +222,18 @@ impl AiDialogState {
             whisper_model_path: String::new(),
             bg_model: BgRemovalModel::default(),
             bg_model_path: String::new(),
+            loudness_target: LoudnessTarget::default(),
+            last_loudness: None,
+            silence_cfg: SilenceConfig::default(),
+            detected_silences: None,
             last_status: None,
             last_error: None,
             cancel_flag: Arc::new(AtomicBool::new(false)),
+            audio_cancel_flag: Arc::new(AtomicBool::new(false)),
             result_rx: None,
             worker_handle: None,
+            audio_rx: None,
+            audio_handle: None,
         }
     }
 
@@ -170,7 +243,11 @@ impl AiDialogState {
             .is_some_and(|h| !h.is_finished())
     }
 
-    pub fn cancel_and_join(&mut self) {
+    pub fn is_audio_running(&self) -> bool {
+        self.audio_handle.as_ref().is_some_and(|h| !h.is_finished())
+    }
+
+    pub fn cancel_whisper_and_join(&mut self) {
         self.cancel_flag.store(true, Ordering::Release);
         self.result_rx = None;
         if let Some(handle) = self.worker_handle.take() {
@@ -178,9 +255,24 @@ impl AiDialogState {
         }
     }
 
+    pub fn cancel_audio_and_join(&mut self) {
+        self.audio_cancel_flag.store(true, Ordering::Release);
+        self.audio_rx = None;
+        if let Some(handle) = self.audio_handle.take() {
+            let _ = handle.join();
+        }
+    }
+
+    pub fn cancel_and_join(&mut self) {
+        self.cancel_whisper_and_join();
+        self.cancel_audio_and_join();
+    }
+
     pub fn reset_for_project(&mut self) {
         self.cancel_and_join();
         self.open = false;
+        self.last_loudness = None;
+        self.detected_silences = None;
         self.last_status = None;
         self.last_error = None;
     }
@@ -233,13 +325,81 @@ impl AiDialogState {
                 }
             }
         }
+
+        // Poll background Smart Audio worker (loudness / silence detection)
+        let mut audio_res: Option<Result<AudioJobResult, String>> = None;
+        if let Some(rx) = &self.audio_rx
+            && let Ok(res) = rx.try_recv()
+        {
+            audio_res = Some(res);
+        }
+        if audio_res.is_none()
+            && self
+                .audio_handle
+                .as_ref()
+                .is_some_and(std::thread::JoinHandle::is_finished)
+        {
+            if let Some(handle) = self.audio_handle.take() {
+                let _ = handle.join();
+            }
+            if let Some(rx) = self.audio_rx.take()
+                && let Ok(res) = rx.try_recv()
+            {
+                audio_res = Some(res);
+            }
+        }
+        if let Some(res) = audio_res {
+            self.audio_rx = None;
+            if let Some(handle) = self.audio_handle.take() {
+                let _ = handle.join();
+            }
+            match res {
+                Ok(AudioJobResult::Loudness {
+                    clip_id,
+                    target_lufs,
+                    stats,
+                }) => {
+                    self.last_loudness = Some((clip_id, stats));
+                    self.last_error = None;
+                    let gain_db = stats.suggested_gain_db.clamp(-24.0, 24.0);
+                    let msg = format!(
+                        "{}: {:.1} LUFS -> {target_lufs:.0} LUFS ({gain_db:+.1} dB)",
+                        lang.t("Normalized loudness", "Громкость нормализована"),
+                        stats.integrated_lufs
+                    );
+                    self.last_status = Some(msg.clone());
+                    actions.push(AiDialogAction::ApplyClipGain { clip_id, gain_db });
+                    actions.push(AiDialogAction::Status(msg));
+                }
+                Ok(AudioJobResult::Silences { clip_id, intervals }) => {
+                    let count = intervals.len();
+                    let total_secs: f64 = intervals
+                        .iter()
+                        .map(|(s, e)| (*e - *s).as_secs_f64().max(0.0))
+                        .sum();
+                    self.detected_silences = Some((clip_id, intervals));
+                    self.last_error = None;
+                    let msg = format!(
+                        "{}: {count} ({total_secs:.2}s)",
+                        lang.t("Detected silence intervals", "Найдено пауз тишины")
+                    );
+                    self.last_status = Some(msg.clone());
+                    actions.push(AiDialogAction::Status(msg));
+                }
+                Err(err) => {
+                    self.last_status = None;
+                    self.last_error = Some(err.clone());
+                    actions.push(AiDialogAction::Status(err));
+                }
+            }
+        }
     }
 
     fn start_whisper(&mut self, ctx: egui::Context, media_path: PathBuf, lang: Language) {
         if self.is_running() {
             return;
         }
-        self.cancel_and_join();
+        self.cancel_whisper_and_join();
 
         let bin_path = self.whisper_bin_path.trim().to_string();
         if bin_path.is_empty() {
@@ -316,6 +476,145 @@ impl AiDialogState {
         }
     }
 
+    fn start_audio_loudness(
+        &mut self,
+        ctx: egui::Context,
+        target: ClipAudioTarget,
+        target_lufs: f32,
+        lang: Language,
+    ) {
+        if self.is_audio_running() {
+            return;
+        }
+        self.cancel_audio_and_join();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.audio_cancel_flag = Arc::clone(&cancel);
+        let (tx, rx) = bounded(1);
+        self.audio_rx = Some(rx);
+        self.last_error = None;
+        self.last_status = Some(
+            lang.t("Measuring loudness...", "Измерение громкости (LUFS)...")
+                .to_string(),
+        );
+        let spawn_res = std::thread::Builder::new()
+            .name("kadr-audio-loudness".to_string())
+            .spawn(move || {
+                if cancel.load(Ordering::Acquire) {
+                    return;
+                }
+                let res = decode_audio_full(&target.path, target.stream_index, target.sample_rate)
+                    .map_err(|e| {
+                        format!(
+                            "{}: {e}",
+                            lang.t("Audio decode failed", "Ошибка декодирования аудио")
+                        )
+                    })
+                    .and_then(|stereo| {
+                        if cancel.load(Ordering::Acquire) {
+                            return Err(lang.t("Cancelled", "Отменено").to_string());
+                        }
+                        let clipped = slice_stereo_range(
+                            &stereo,
+                            target.sample_rate,
+                            target.source_in,
+                            target.source_end,
+                        );
+                        let stats = measure_loudness(&clipped, target.sample_rate, target_lufs);
+                        Ok(AudioJobResult::Loudness {
+                            clip_id: target.clip_id,
+                            target_lufs,
+                            stats,
+                        })
+                    });
+                if !cancel.load(Ordering::Acquire) {
+                    let _ = tx.send(res);
+                    ctx.request_repaint();
+                }
+            });
+        match spawn_res {
+            Ok(h) => self.audio_handle = Some(h),
+            Err(e) => {
+                self.audio_rx = None;
+                self.last_error = Some(format!(
+                    "{}: {e}",
+                    lang.t(
+                        "Failed to spawn audio thread",
+                        "Не удалось запустить аудио-поток"
+                    )
+                ));
+            }
+        }
+    }
+
+    fn start_audio_silence(
+        &mut self,
+        ctx: egui::Context,
+        target: ClipAudioTarget,
+        cfg: SilenceConfig,
+        lang: Language,
+    ) {
+        if self.is_audio_running() {
+            return;
+        }
+        self.cancel_audio_and_join();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.audio_cancel_flag = Arc::clone(&cancel);
+        let (tx, rx) = bounded(1);
+        self.audio_rx = Some(rx);
+        self.last_error = None;
+        self.last_status = Some(
+            lang.t("Detecting silences...", "Поиск пауз тишины...")
+                .to_string(),
+        );
+        let spawn_res = std::thread::Builder::new()
+            .name("kadr-audio-silence".to_string())
+            .spawn(move || {
+                if cancel.load(Ordering::Acquire) {
+                    return;
+                }
+                let res = decode_audio_full(&target.path, target.stream_index, target.sample_rate)
+                    .map_err(|e| {
+                        format!(
+                            "{}: {e}",
+                            lang.t("Audio decode failed", "Ошибка декодирования аудио")
+                        )
+                    })
+                    .and_then(|stereo| {
+                        if cancel.load(Ordering::Acquire) {
+                            return Err(lang.t("Cancelled", "Отменено").to_string());
+                        }
+                        let clipped = slice_stereo_range(
+                            &stereo,
+                            target.sample_rate,
+                            target.source_in,
+                            target.source_end,
+                        );
+                        let intervals = detect_silences(&clipped, target.sample_rate, cfg);
+                        Ok(AudioJobResult::Silences {
+                            clip_id: target.clip_id,
+                            intervals,
+                        })
+                    });
+                if !cancel.load(Ordering::Acquire) {
+                    let _ = tx.send(res);
+                    ctx.request_repaint();
+                }
+            });
+        match spawn_res {
+            Ok(h) => self.audio_handle = Some(h),
+            Err(e) => {
+                self.audio_rx = None;
+                self.last_error = Some(format!(
+                    "{}: {e}",
+                    lang.t(
+                        "Failed to spawn audio thread",
+                        "Не удалось запустить аудио-поток"
+                    )
+                ));
+            }
+        }
+    }
+
     pub fn show(
         &mut self,
         ctx: &egui::Context,
@@ -327,7 +626,8 @@ impl AiDialogState {
         self.poll_worker(lang, &mut actions);
 
         let is_running = self.is_running();
-        if is_running {
+        let audio_running = self.is_audio_running();
+        if is_running || audio_running {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
 
@@ -338,352 +638,506 @@ impl AiDialogState {
         let mut window_open = self.open;
         let mut trigger_whisper = false;
         let mut trigger_cancel = false;
+        let mut trigger_loudness = false;
+        let mut trigger_silence = false;
 
         egui::Window::new(lang.t("AI Studio & Captions", "AI-модели и субтитры"))
             .open(&mut window_open)
             .collapsible(false)
             .resizable(true)
-            .default_width(520.0)
+            .default_width(540.0)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
-                ui.set_min_width(480.0);
-                ui.weak(lang.t(
-                    "Local AI presets tuned for low-spec PCs (no cloud upload required).",
-                    "Локальные AI-пресеты для слабых ПК (без загрузки в облако).",
-                ));
-                ui.add_space(6.0);
+                ui.set_min_width(500.0);
+                egui::ScrollArea::vertical()
+                    .max_height(600.0)
+                    .show(ui, |ui| {
+                        ui.weak(lang.t(
+                            "Local AI & Smart Audio tools tuned for low-spec PCs (no cloud upload).",
+                            "Локальные AI и Smart Audio инструменты для слабых ПК (без облака).",
+                        ));
+                        ui.add_space(6.0);
 
-                // --- Whisper Subtitles Section ---
-                ui.strong(lang.t(
-                    "Auto Subtitles (whisper.cpp CLI)",
-                    "Автосубтитры (whisper.cpp CLI)",
-                ));
-                ui.add_space(4.0);
-                ui.add_enabled_ui(!is_running, |ui| {
-                    egui::Grid::new("ai_whisper_grid")
-                        .num_columns(2)
-                        .spacing([10.0, 6.0])
-                        .show(ui, |ui| {
-                            ui.label(lang.t("Whisper Model:", "Модель Whisper:"));
-                            egui::ComboBox::from_id_salt("ai_whisper_model")
-                                .selected_text(self.whisper_model.label(lang))
-                                .width(260.0)
-                                .show_ui(ui, |ui| {
-                                    for m in WhisperModel::ALL {
-                                        ui.selectable_value(
-                                            &mut self.whisper_model,
-                                            m,
-                                            m.label(lang),
+                        // --- Smart Audio Tools Section (v0.6.0) ---
+                        ui.strong(lang.t(
+                            "Smart Audio Tools (Selected Clip)",
+                            "Умное аудио (выбранный клип)",
+                        ));
+                        ui.add_space(4.0);
+                        let audio_target = resolve_selected_audio_target(project, primary_selected);
+                        if audio_target.is_none() {
+                            ui.weak(lang.t(
+                                "Select a clip with audio on the timeline to run loudness normalization or silence removal.",
+                                "Выберите клип со звуком на таймлайне для нормализации громкости или удаления тишины.",
+                            ));
+                        }
+                        ui.add_enabled_ui(!audio_running && audio_target.is_some(), |ui| {
+                            egui::Grid::new("ai_smart_audio_grid")
+                                .num_columns(2)
+                                .spacing([10.0, 6.0])
+                                .show(ui, |ui| {
+                                    ui.label(lang.t("Target Loudness:", "Целевая громкость:"));
+                                    ui.horizontal(|ui| {
+                                        egui::ComboBox::from_id_salt("ai_lufs_target")
+                                            .selected_text(self.loudness_target.label(lang))
+                                            .width(200.0)
+                                            .show_ui(ui, |ui| {
+                                                for t in LoudnessTarget::ALL {
+                                                    ui.selectable_value(
+                                                        &mut self.loudness_target,
+                                                        t,
+                                                        t.label(lang),
+                                                    );
+                                                }
+                                            });
+                                        if ui
+                                            .button(lang.t(
+                                                "Auto-Normalize",
+                                                "Нормализовать",
+                                            ))
+                                            .clicked()
+                                        {
+                                            trigger_loudness = true;
+                                        }
+                                    });
+                                    ui.end_row();
+
+                                    ui.label(lang.t("Silence Threshold:", "Порог тишины:"));
+                                    ui.add(
+                                        egui::Slider::new(
+                                            &mut self.silence_cfg.threshold_db,
+                                            -60.0..=-10.0,
+                                        )
+                                        .suffix(" dB"),
+                                    );
+                                    ui.end_row();
+
+                                    ui.label(lang.t("Min Silence:", "Мин. пауза:"));
+                                    ui.add(
+                                        egui::Slider::new(
+                                            &mut self.silence_cfg.min_duration_secs,
+                                            0.1..=3.0,
+                                        )
+                                        .suffix(" s"),
+                                    );
+                                    ui.end_row();
+
+                                    ui.label(lang.t("Cut Padding:", "Отступ:"));
+                                    ui.add(
+                                        egui::Slider::new(
+                                            &mut self.silence_cfg.padding_secs,
+                                            0.0..=0.5,
+                                        )
+                                        .suffix(" s"),
+                                    );
+                                    ui.end_row();
+                                });
+
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                if audio_running {
+                                    ui.spinner();
+                                    ui.label(lang.t("Analyzing audio...", "Анализ аудио..."));
+                                } else {
+                                    if ui
+                                        .button(lang.t(
+                                            "Auto-Detect Silences",
+                                            "Найти паузы тишины",
+                                        ))
+                                        .clicked()
+                                    {
+                                        trigger_silence = true;
+                                    }
+                                    if let Some((cid, ref intervals)) = self.detected_silences
+                                        && primary_selected == Some(cid)
+                                        && project.timeline.find_clip(cid).is_some()
+                                        && !intervals.is_empty()
+                                        && ui
+                                            .button(format!(
+                                                "{} ({})",
+                                                lang.t("Cut Silences", "Вырезать тишину"),
+                                                intervals.len()
+                                            ))
+                                            .clicked()
+                                    {
+                                        actions.push(AiDialogAction::CutSilences {
+                                            clip_id: cid,
+                                            intervals: intervals.clone(),
+                                        });
+                                        self.detected_silences = None;
+                                    }
+                                }
+                            });
+                        });
+
+                        if let Some((_, stats)) = self.last_loudness {
+                            ui.small(format!(
+                                "LUFS: {:.1} | True Peak: {:.1} dBTP | Gain: {:+.1} dB",
+                                stats.integrated_lufs,
+                                stats.true_peak_dbtp,
+                                stats.suggested_gain_db
+                            ));
+                        }
+
+                        ui.separator();
+
+                        // --- Whisper Subtitles Section ---
+                        ui.strong(lang.t(
+                            "Auto Subtitles (whisper.cpp CLI)",
+                            "Автосубтитры (whisper.cpp CLI)",
+                        ));
+                        ui.add_space(4.0);
+                        ui.add_enabled_ui(!is_running, |ui| {
+                            egui::Grid::new("ai_whisper_grid")
+                                .num_columns(2)
+                                .spacing([10.0, 6.0])
+                                .show(ui, |ui| {
+                                    ui.label(lang.t("Whisper Model:", "Модель Whisper:"));
+                                    egui::ComboBox::from_id_salt("ai_whisper_model")
+                                        .selected_text(self.whisper_model.label(lang))
+                                        .width(260.0)
+                                        .show_ui(ui, |ui| {
+                                            for m in WhisperModel::ALL {
+                                                ui.selectable_value(
+                                                    &mut self.whisper_model,
+                                                    m,
+                                                    m.label(lang),
+                                                );
+                                            }
+                                        });
+                                    ui.end_row();
+
+                                    ui.label(lang.t("Language:", "Язык:"));
+                                    ui.horizontal(|ui| {
+                                        egui::ComboBox::from_id_salt("ai_whisper_lang")
+                                            .selected_text(self.whisper_lang.label(lang))
+                                            .width(140.0)
+                                            .show_ui(ui, |ui| {
+                                                for wl in WhisperLanguage::ALL {
+                                                    ui.selectable_value(
+                                                        &mut self.whisper_lang,
+                                                        wl,
+                                                        wl.label(lang),
+                                                    );
+                                                }
+                                            });
+                                        ui.add_space(8.0);
+                                        ui.label(lang.t("Device:", "Устройство:"));
+                                        egui::ComboBox::from_id_salt("ai_device")
+                                            .selected_text(self.device.label(lang))
+                                            .width(84.0)
+                                            .show_ui(ui, |ui| {
+                                                for dev in AiDevice::ALL {
+                                                    ui.selectable_value(
+                                                        &mut self.device,
+                                                        dev,
+                                                        dev.label(lang),
+                                                    );
+                                                }
+                                            });
+                                    });
+                                    ui.end_row();
+
+                                    ui.label("whisper-cli:");
+                                    ui.horizontal(|ui| {
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut self.whisper_bin_path)
+                                                .desired_width(210.0)
+                                                .hint_text("whisper-cli"),
                                         );
+                                        if ui.button(lang.t("Detect", "Найти")).clicked() {
+                                            self.whisper_bin_path = detect_whisper_binary();
+                                        }
+                                        if ui.button(lang.t("Browse...", "Обзор...")).clicked()
+                                            && let Some(p) = rfd::FileDialog::new().pick_file()
+                                        {
+                                            self.whisper_bin_path =
+                                                p.to_string_lossy().into_owned();
+                                        }
+                                    });
+                                    ui.end_row();
+
+                                    ui.label(lang.t("Model File:", "Файл модели:"));
+                                    ui.horizontal(|ui| {
+                                        ui.add(
+                                            egui::TextEdit::singleline(
+                                                &mut self.whisper_model_path,
+                                            )
+                                            .desired_width(270.0)
+                                            .hint_text(self.whisper_model.suggested_filename()),
+                                        );
+                                        if ui.button(lang.t("Browse...", "Обзор...")).clicked()
+                                            && let Some(p) = rfd::FileDialog::new()
+                                                .add_filter("Whisper Model", &["bin", "gguf"])
+                                                .pick_file()
+                                        {
+                                            self.whisper_model_path =
+                                                p.to_string_lossy().into_owned();
+                                        }
+                                    });
+                                    ui.end_row();
+                                });
+                        });
+
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            if is_running {
+                                ui.spinner();
+                                ui.label(lang.t("Transcribing...", "Распознавание..."));
+                                if ui.button(lang.t("Cancel", "Отмена")).clicked() {
+                                    trigger_cancel = true;
+                                }
+                            } else if ui
+                                .button(lang.t(
+                                    "Generate Subtitles (Whisper)",
+                                    "Сгенерировать субтитры (Whisper)",
+                                ))
+                                .clicked()
+                            {
+                                trigger_whisper = true;
+                            }
+                        });
+
+                        if let Some(err) = &self.last_error {
+                            ui.add_space(4.0);
+                            ui.colored_label(Color32::from_rgb(248, 113, 113), err);
+                        } else if let Some(st) = &self.last_status {
+                            ui.add_space(4.0);
+                            ui.colored_label(Color32::from_rgb(56, 189, 248), st);
+                        }
+
+                        ui.separator();
+
+                        // --- Background Removal Preset Section ---
+                        ui.strong(lang.t("Background Removal", "Удаление фона"));
+                        ui.add_space(4.0);
+                        egui::Grid::new("ai_bg_grid")
+                            .num_columns(2)
+                            .spacing([10.0, 6.0])
+                            .show(ui, |ui| {
+                                ui.label(lang.t("Model Preset:", "Пресет модели:"));
+                                egui::ComboBox::from_id_salt("ai_bg_model")
+                                    .selected_text(self.bg_model.label(lang))
+                                    .width(260.0)
+                                    .show_ui(ui, |ui| {
+                                        for m in BgRemovalModel::ALL {
+                                            ui.selectable_value(
+                                                &mut self.bg_model,
+                                                m,
+                                                m.label(lang),
+                                            );
+                                        }
+                                    });
+                                ui.end_row();
+
+                                if self.bg_model != BgRemovalModel::None {
+                                    ui.label(lang.t("ONNX / CLI Path:", "Путь ONNX / CLI:"));
+                                    ui.horizontal(|ui| {
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut self.bg_model_path)
+                                                .desired_width(270.0)
+                                                .hint_text(lang.t(
+                                                    "Path to .onnx model or CLI runner",
+                                                    "Путь к .onnx модели или CLI",
+                                                )),
+                                        );
+                                        if ui.button(lang.t("Browse...", "Обзор...")).clicked()
+                                            && let Some(p) = rfd::FileDialog::new()
+                                                .add_filter(
+                                                    "ONNX / Executable",
+                                                    &["onnx", "exe", "bin"],
+                                                )
+                                                .pick_file()
+                                        {
+                                            self.bg_model_path =
+                                                p.to_string_lossy().into_owned();
+                                        }
+                                    });
+                                    ui.end_row();
+                                }
+                            });
+
+                        ui.separator();
+
+                        // --- Subtitles Import / Export & List ---
+                        ui.horizontal(|ui| {
+                            ui.strong(format!(
+                                "{} ({})",
+                                lang.t("Project Subtitles", "Субтитры проекта"),
+                                project.timeline.captions.len()
+                            ));
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .add_enabled(
+                                            !project.timeline.captions.is_empty(),
+                                            egui::Button::new(lang.t("Clear", "Очистить")),
+                                        )
+                                        .clicked()
+                                    {
+                                        let msg = lang
+                                            .t("Subtitles cleared", "Субтитры очищены")
+                                            .to_string();
+                                        self.last_error = None;
+                                        self.last_status = Some(msg.clone());
+                                        actions.push(AiDialogAction::ReplaceCaptions(Vec::new()));
+                                        actions.push(AiDialogAction::Status(msg));
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            !project.timeline.captions.is_empty(),
+                                            egui::Button::new(lang.t("Export VTT", "Экспорт VTT")),
+                                        )
+                                        .clicked()
+                                        && let Some(path) = rfd::FileDialog::new()
+                                            .add_filter("WebVTT", &["vtt"])
+                                            .set_file_name("subtitles.vtt")
+                                            .save_file()
+                                    {
+                                        let vtt = format_vtt(&project.timeline.captions);
+                                        match std::fs::write(&path, vtt) {
+                                            Ok(()) => {
+                                                let msg = format!(
+                                                    "{}: {}",
+                                                    lang.t("Exported VTT", "Экспортирован VTT"),
+                                                    path.display()
+                                                );
+                                                self.last_error = None;
+                                                self.last_status = Some(msg.clone());
+                                                actions.push(AiDialogAction::Status(msg));
+                                            }
+                                            Err(e) => {
+                                                self.last_error = Some(format!(
+                                                    "{}: {e}",
+                                                    lang.t("Export failed", "Ошибка экспорта")
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            !project.timeline.captions.is_empty(),
+                                            egui::Button::new(lang.t("Export SRT", "Экспорт SRT")),
+                                        )
+                                        .clicked()
+                                        && let Some(path) = rfd::FileDialog::new()
+                                            .add_filter("SubRip SRT", &["srt"])
+                                            .set_file_name("subtitles.srt")
+                                            .save_file()
+                                    {
+                                        let srt = format_srt(&project.timeline.captions);
+                                        match std::fs::write(&path, srt) {
+                                            Ok(()) => {
+                                                let msg = format!(
+                                                    "{}: {}",
+                                                    lang.t("Exported SRT", "Экспортирован SRT"),
+                                                    path.display()
+                                                );
+                                                self.last_error = None;
+                                                self.last_status = Some(msg.clone());
+                                                actions.push(AiDialogAction::Status(msg));
+                                            }
+                                            Err(e) => {
+                                                self.last_error = Some(format!(
+                                                    "{}: {e}",
+                                                    lang.t("Export failed", "Ошибка экспорта")
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    if ui
+                                        .button(lang.t("Import SRT/VTT", "Импорт SRT/VTT"))
+                                        .clicked()
+                                        && let Some(path) = rfd::FileDialog::new()
+                                            .add_filter("Subtitles", &["srt", "vtt"])
+                                            .pick_file()
+                                    {
+                                        match std::fs::read_to_string(&path) {
+                                            Ok(content) => {
+                                                let is_vtt = path
+                                                    .extension()
+                                                    .and_then(|e| e.to_str())
+                                                    .is_some_and(|e| {
+                                                        e.eq_ignore_ascii_case("vtt")
+                                                    });
+                                                let cues = if is_vtt {
+                                                    parse_vtt(&content)
+                                                } else {
+                                                    parse_srt(&content)
+                                                };
+                                                let msg = format!(
+                                                    "{}: {}",
+                                                    lang.t(
+                                                        "Imported cues",
+                                                        "Импортировано реплик"
+                                                    ),
+                                                    cues.len()
+                                                );
+                                                self.last_error = None;
+                                                self.last_status = Some(msg.clone());
+                                                actions.push(AiDialogAction::ReplaceCaptions(cues));
+                                                actions.push(AiDialogAction::Status(msg));
+                                            }
+                                            Err(e) => {
+                                                self.last_error = Some(format!(
+                                                    "{}: {e}",
+                                                    lang.t(
+                                                        "Failed to read file",
+                                                        "Не удалось прочитать файл"
+                                                    )
+                                                ));
+                                            }
+                                        }
+                                    }
+                                },
+                            );
+                        });
+
+                        ui.add_space(4.0);
+                        if project.timeline.captions.is_empty() {
+                            ui.weak(lang.t(
+                                "No subtitles yet. Import an .srt/.vtt file or run Whisper above.",
+                                "Субтитров пока нет. Импортируйте .srt/.vtt или запустите Whisper выше.",
+                            ));
+                        } else {
+                            let fps = project.settings.fps;
+                            egui::ScrollArea::vertical()
+                                .id_salt("ai_captions_list")
+                                .max_height(140.0)
+                                .show(ui, |ui| {
+                                    for (idx, cue) in project.timeline.captions.iter().enumerate() {
+                                        ui.horizontal(|ui| {
+                                            ui.monospace(format!(
+                                                "{:>2}. {} - {}",
+                                                idx + 1,
+                                                cue.start.format_timecode(fps),
+                                                cue.end.format_timecode(fps)
+                                            ));
+                                            let preview_text = cue.text.replace('\n', " ");
+                                            ui.label(preview_text);
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    if ui
+                                                        .small_button("x")
+                                                        .on_hover_text(lang.t(
+                                                            "Remove subtitle cue",
+                                                            "Удалить субтитр",
+                                                        ))
+                                                        .clicked()
+                                                    {
+                                                        actions.push(
+                                                            AiDialogAction::RemoveCaption(cue.id),
+                                                        );
+                                                    }
+                                                },
+                                            );
+                                        });
                                     }
                                 });
-                            ui.end_row();
-
-                            ui.label(lang.t("Language:", "Язык:"));
-                            ui.horizontal(|ui| {
-                                egui::ComboBox::from_id_salt("ai_whisper_lang")
-                                    .selected_text(self.whisper_lang.label(lang))
-                                    .width(140.0)
-                                    .show_ui(ui, |ui| {
-                                        for wl in WhisperLanguage::ALL {
-                                            ui.selectable_value(
-                                                &mut self.whisper_lang,
-                                                wl,
-                                                wl.label(lang),
-                                            );
-                                        }
-                                    });
-                                ui.add_space(8.0);
-                                ui.label(lang.t("Device:", "Устройство:"));
-                                egui::ComboBox::from_id_salt("ai_device")
-                                    .selected_text(self.device.label(lang))
-                                    .width(84.0)
-                                    .show_ui(ui, |ui| {
-                                        for dev in AiDevice::ALL {
-                                            ui.selectable_value(
-                                                &mut self.device,
-                                                dev,
-                                                dev.label(lang),
-                                            );
-                                        }
-                                    });
-                            });
-                            ui.end_row();
-
-                            ui.label("whisper-cli:");
-                            ui.horizontal(|ui| {
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.whisper_bin_path)
-                                        .desired_width(210.0)
-                                        .hint_text("whisper-cli"),
-                                );
-                                if ui.button(lang.t("Detect", "Найти")).clicked() {
-                                    self.whisper_bin_path = detect_whisper_binary();
-                                }
-                                if ui.button(lang.t("Browse...", "Обзор...")).clicked()
-                                    && let Some(p) = rfd::FileDialog::new().pick_file()
-                                {
-                                    self.whisper_bin_path = p.to_string_lossy().into_owned();
-                                }
-                            });
-                            ui.end_row();
-
-                            ui.label(lang.t("Model File:", "Файл модели:"));
-                            ui.horizontal(|ui| {
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.whisper_model_path)
-                                        .desired_width(270.0)
-                                        .hint_text(self.whisper_model.suggested_filename()),
-                                );
-                                if ui.button(lang.t("Browse...", "Обзор...")).clicked()
-                                    && let Some(p) = rfd::FileDialog::new()
-                                        .add_filter("Whisper Model", &["bin", "gguf"])
-                                        .pick_file()
-                                {
-                                    self.whisper_model_path = p.to_string_lossy().into_owned();
-                                }
-                            });
-                            ui.end_row();
-                        });
-                });
-
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    if is_running {
-                        ui.spinner();
-                        ui.label(lang.t("Transcribing...", "Распознавание..."));
-                        if ui.button(lang.t("Cancel", "Отмена")).clicked() {
-                            trigger_cancel = true;
-                        }
-                    } else if ui
-                        .button(lang.t(
-                            "Generate Subtitles (Whisper)",
-                            "Сгенерировать субтитры (Whisper)",
-                        ))
-                        .clicked()
-                    {
-                        trigger_whisper = true;
-                    }
-                });
-
-                if let Some(err) = &self.last_error {
-                    ui.add_space(4.0);
-                    ui.colored_label(Color32::from_rgb(248, 113, 113), err);
-                } else if let Some(st) = &self.last_status {
-                    ui.add_space(4.0);
-                    ui.colored_label(Color32::from_rgb(56, 189, 248), st);
-                }
-
-                ui.separator();
-
-                // --- Background Removal Preset Section ---
-                ui.strong(lang.t("Background Removal", "Удаление фона"));
-                ui.add_space(4.0);
-                egui::Grid::new("ai_bg_grid")
-                    .num_columns(2)
-                    .spacing([10.0, 6.0])
-                    .show(ui, |ui| {
-                        ui.label(lang.t("Model Preset:", "Пресет модели:"));
-                        egui::ComboBox::from_id_salt("ai_bg_model")
-                            .selected_text(self.bg_model.label(lang))
-                            .width(260.0)
-                            .show_ui(ui, |ui| {
-                                for m in BgRemovalModel::ALL {
-                                    ui.selectable_value(&mut self.bg_model, m, m.label(lang));
-                                }
-                            });
-                        ui.end_row();
-
-                        if self.bg_model != BgRemovalModel::None {
-                            ui.label(lang.t("ONNX / CLI Path:", "Путь ONNX / CLI:"));
-                            ui.horizontal(|ui| {
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.bg_model_path)
-                                        .desired_width(270.0)
-                                        .hint_text(lang.t(
-                                            "Path to .onnx model or CLI runner",
-                                            "Путь к .onnx модели или CLI",
-                                        )),
-                                );
-                                if ui.button(lang.t("Browse...", "Обзор...")).clicked()
-                                    && let Some(p) = rfd::FileDialog::new()
-                                        .add_filter("ONNX / Executable", &["onnx", "exe", "bin"])
-                                        .pick_file()
-                                {
-                                    self.bg_model_path = p.to_string_lossy().into_owned();
-                                }
-                            });
-                            ui.end_row();
                         }
                     });
-
-                ui.separator();
-
-                // --- Subtitles Import / Export & List ---
-                ui.horizontal(|ui| {
-                    ui.strong(format!(
-                        "{} ({})",
-                        lang.t("Project Subtitles", "Субтитры проекта"),
-                        project.timeline.captions.len()
-                    ));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add_enabled(
-                                !project.timeline.captions.is_empty(),
-                                egui::Button::new(lang.t("Clear", "Очистить")),
-                            )
-                            .clicked()
-                        {
-                            let msg = lang.t("Subtitles cleared", "Субтитры очищены").to_string();
-                            self.last_error = None;
-                            self.last_status = Some(msg.clone());
-                            actions.push(AiDialogAction::ReplaceCaptions(Vec::new()));
-                            actions.push(AiDialogAction::Status(msg));
-                        }
-                        if ui
-                            .add_enabled(
-                                !project.timeline.captions.is_empty(),
-                                egui::Button::new(lang.t("Export VTT", "Экспорт VTT")),
-                            )
-                            .clicked()
-                            && let Some(path) = rfd::FileDialog::new()
-                                .add_filter("WebVTT", &["vtt"])
-                                .set_file_name("subtitles.vtt")
-                                .save_file()
-                        {
-                            let vtt = format_vtt(&project.timeline.captions);
-                            match std::fs::write(&path, vtt) {
-                                Ok(()) => {
-                                    let msg = format!(
-                                        "{}: {}",
-                                        lang.t("Exported VTT", "Экспортирован VTT"),
-                                        path.display()
-                                    );
-                                    self.last_error = None;
-                                    self.last_status = Some(msg.clone());
-                                    actions.push(AiDialogAction::Status(msg));
-                                }
-                                Err(e) => {
-                                    self.last_error = Some(format!(
-                                        "{}: {e}",
-                                        lang.t("Export failed", "Ошибка экспорта")
-                                    ));
-                                }
-                            }
-                        }
-                        if ui
-                            .add_enabled(
-                                !project.timeline.captions.is_empty(),
-                                egui::Button::new(lang.t("Export SRT", "Экспорт SRT")),
-                            )
-                            .clicked()
-                            && let Some(path) = rfd::FileDialog::new()
-                                .add_filter("SubRip SRT", &["srt"])
-                                .set_file_name("subtitles.srt")
-                                .save_file()
-                        {
-                            let srt = format_srt(&project.timeline.captions);
-                            match std::fs::write(&path, srt) {
-                                Ok(()) => {
-                                    let msg = format!(
-                                        "{}: {}",
-                                        lang.t("Exported SRT", "Экспортирован SRT"),
-                                        path.display()
-                                    );
-                                    self.last_error = None;
-                                    self.last_status = Some(msg.clone());
-                                    actions.push(AiDialogAction::Status(msg));
-                                }
-                                Err(e) => {
-                                    self.last_error = Some(format!(
-                                        "{}: {e}",
-                                        lang.t("Export failed", "Ошибка экспорта")
-                                    ));
-                                }
-                            }
-                        }
-                        if ui
-                            .button(lang.t("Import SRT/VTT", "Импорт SRT/VTT"))
-                            .clicked()
-                            && let Some(path) = rfd::FileDialog::new()
-                                .add_filter("Subtitles", &["srt", "vtt"])
-                                .pick_file()
-                        {
-                            match std::fs::read_to_string(&path) {
-                                Ok(content) => {
-                                    let is_vtt = path
-                                        .extension()
-                                        .and_then(|e| e.to_str())
-                                        .is_some_and(|e| e.eq_ignore_ascii_case("vtt"));
-                                    let cues = if is_vtt {
-                                        parse_vtt(&content)
-                                    } else {
-                                        parse_srt(&content)
-                                    };
-                                    let msg = format!(
-                                        "{}: {}",
-                                        lang.t("Imported cues", "Импортировано реплик"),
-                                        cues.len()
-                                    );
-                                    self.last_error = None;
-                                    self.last_status = Some(msg.clone());
-                                    actions.push(AiDialogAction::ReplaceCaptions(cues));
-                                    actions.push(AiDialogAction::Status(msg));
-                                }
-                                Err(e) => {
-                                    self.last_error = Some(format!(
-                                        "{}: {e}",
-                                        lang.t("Failed to read file", "Не удалось прочитать файл")
-                                    ));
-                                }
-                            }
-                        }
-                    });
-                });
-
-                ui.add_space(4.0);
-                if project.timeline.captions.is_empty() {
-                    ui.weak(lang.t(
-                        "No subtitles yet. Import an .srt/.vtt file or run Whisper above.",
-                        "Субтитров пока нет. Импортируйте .srt/.vtt или запустите Whisper выше.",
-                    ));
-                } else {
-                    let fps = project.settings.fps;
-                    egui::ScrollArea::vertical()
-                        .id_salt("ai_captions_list")
-                        .max_height(160.0)
-                        .show(ui, |ui| {
-                            for (idx, cue) in project.timeline.captions.iter().enumerate() {
-                                ui.horizontal(|ui| {
-                                    ui.monospace(format!(
-                                        "{:>2}. {} - {}",
-                                        idx + 1,
-                                        cue.start.format_timecode(fps),
-                                        cue.end.format_timecode(fps)
-                                    ));
-                                    let preview_text = cue.text.replace('\n', " ");
-                                    ui.label(preview_text);
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            if ui
-                                                .small_button("x")
-                                                .on_hover_text(
-                                                    lang.t(
-                                                        "Remove subtitle cue",
-                                                        "Удалить субтитр",
-                                                    ),
-                                                )
-                                                .clicked()
-                                            {
-                                                actions.push(AiDialogAction::RemoveCaption(cue.id));
-                                            }
-                                        },
-                                    );
-                                });
-                            }
-                        });
-                }
             });
 
         self.open = window_open;
@@ -694,6 +1148,18 @@ impl AiDialogState {
                 lang.t("Cancelling whisper-cli...", "Отмена whisper-cli...")
                     .to_string(),
             );
+        }
+
+        if trigger_loudness
+            && let Some(target) = resolve_selected_audio_target(project, primary_selected)
+        {
+            self.start_audio_loudness(ctx.clone(), target, self.loudness_target.lufs(), lang);
+        }
+
+        if trigger_silence
+            && let Some(target) = resolve_selected_audio_target(project, primary_selected)
+        {
+            self.start_audio_silence(ctx.clone(), target, self.silence_cfg, lang);
         }
 
         if trigger_whisper {
@@ -712,6 +1178,24 @@ impl AiDialogState {
 
         actions
     }
+}
+
+fn resolve_selected_audio_target(
+    project: &Project,
+    primary_selected: Option<ClipId>,
+) -> Option<ClipAudioTarget> {
+    let cid = primary_selected?;
+    let (_, clip) = project.timeline.find_clip(cid)?;
+    let asset = project.media.get(clip.source)?;
+    let audio = asset.audio.as_ref()?;
+    Some(ClipAudioTarget {
+        clip_id: cid,
+        path: asset.path.clone(),
+        stream_index: audio.stream_index.0,
+        source_in: clip.source_in,
+        source_end: clip.source_end(),
+        sample_rate: project.settings.sample_rate.max(8_000),
+    })
 }
 
 fn resolve_source_media_path(
@@ -848,8 +1332,6 @@ fn run_whisper_cli(
             )
         )
     })?;
-    // Declared before `child` so `child` drops (kills & waits, releasing file handles)
-    // before `temp_dir` is removed on Windows/Unix.
     let _temp_guard = TempDirGuard(temp_dir.clone());
     let out_base = temp_dir.join("out");
     let srt_path = temp_dir.join("out.srt");

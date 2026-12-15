@@ -1,5 +1,7 @@
 use super::TimelineCtx;
-use super::context_menu::{show_clip_context_menu, show_track_header_context_menu};
+use super::context_menu::{
+    show_clip_context_menu, show_track_header_context_menu, show_transition_context_menu,
+};
 use super::drag::{DragClipInfo, handle_clip_body_drag, handle_rolling_drag, handle_trim_drag};
 use super::state::{
     ActiveTimelineDrag, DIVIDER_H, HEADER_W, HSCROLL_H, HSCROLL_ROW_H, HScrollDrag, TRACK_GAP,
@@ -8,38 +10,104 @@ use super::state::{
 };
 use crate::i18n::Language;
 use crate::panels::{AppAction, EditTool};
+use crate::theme;
 use egui::{
     Color32, CornerRadius, CursorIcon, FontId, PointerButton, Pos2, Rect, Sense, Stroke, Vec2,
 };
 use kadr_core::{Clip, ClipId, Project, SetTrackFlags, Time, Track, TrackId, TrackKind, TrimEdge};
 
-/// Renders the scrollable V/A track rows with headers and returns the collected `TrackSlot`s
-/// alongside the scroll area's inner clipping rectangle.
+const TITLE_ROW_H: f32 = 24.0;
+
+pub(super) struct TrackRowsLayout {
+    pub(super) track_slots: Vec<TrackSlot>,
+    pub(super) titles_lane: Option<Rect>,
+    pub(super) captions_lane: Option<Rect>,
+    pub(super) tracks_clip_rect: Rect,
+}
+
+fn paint_header_stripe(ui: &egui::Ui, rect: Rect, color: Color32) {
+    let stripe = Rect::from_min_max(
+        rect.min,
+        Pos2::new((rect.left() + 3.0).min(rect.right()), rect.bottom()),
+    );
+    ui.painter()
+        .rect_filled(stripe, CornerRadius::same(1), color);
+}
+
+/// Renders the scrollable V/A track rows (plus optional Titles & Captions strips) with 3px colored
+/// left header stripes and returns the collected layout rects.
 pub(super) fn build_track_rows(
     ui: &mut egui::Ui,
     project: &Project,
     canvas_w: f32,
     lang: Language,
     actions: &mut Vec<AppAction>,
-) -> (Vec<TrackSlot>, Rect) {
+) -> TrackRowsLayout {
     let mut track_slots: Vec<TrackSlot> = Vec::new();
+    let mut titles_lane: Option<Rect> = None;
+    let mut captions_lane: Option<Rect> = None;
     let tracks_max_h = (ui.available_height() - HSCROLL_ROW_H - 2.0).max(16.0);
     let tracks_area = egui::ScrollArea::vertical()
         .min_scrolled_height(16.0)
         .max_height(tracks_max_h)
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            // Optional compact Titles strip at top when timeline has title overlays (purple 3px stripe)
+            if !project.timeline.titles.is_empty() {
+                ui.horizontal(|ui| {
+                    let hdr_resp = ui
+                        .allocate_ui(Vec2::new(HEADER_W - 6.0, TITLE_ROW_H), |ui| {
+                            ui.horizontal_centered(|ui| {
+                                ui.add_space(6.0);
+                                ui.colored_label(
+                                    theme::ACCENT_PURPLE,
+                                    lang.t("T1 Titles", "T1 Титры"),
+                                );
+                            });
+                        })
+                        .response;
+                    paint_header_stripe(ui, hdr_resp.rect, theme::ACCENT_PURPLE);
+                    let (lane_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(canvas_w, TITLE_ROW_H), Sense::hover());
+                    titles_lane = Some(lane_rect);
+                });
+                ui.add_space(TRACK_GAP);
+            }
+
+            // Optional compact Captions strip when timeline has subtitles (amber 3px stripe)
+            if !project.timeline.captions.is_empty() {
+                ui.horizontal(|ui| {
+                    let hdr_resp = ui
+                        .allocate_ui(Vec2::new(HEADER_W - 6.0, TITLE_ROW_H), |ui| {
+                            ui.horizontal_centered(|ui| {
+                                ui.add_space(6.0);
+                                ui.colored_label(
+                                    theme::ACCENT_AMBER,
+                                    lang.t("CC Captions", "CC Субтитры"),
+                                );
+                            });
+                        })
+                        .response;
+                    paint_header_stripe(ui, hdr_resp.rect, theme::ACCENT_AMBER);
+                    let (lane_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(canvas_w, TITLE_ROW_H), Sense::hover());
+                    captions_lane = Some(lane_rect);
+                });
+                ui.add_space(TRACK_GAP);
+            }
+
             let mut build_row = |ui: &mut egui::Ui, trk: &Track| {
                 ui.horizontal(|ui| {
+                    let stripe_col = if trk.kind == TrackKind::Video {
+                        theme::ACCENT_BLUE
+                    } else {
+                        theme::ACCENT_EMERALD
+                    };
                     let hdr_resp = ui
                         .allocate_ui(Vec2::new(HEADER_W - 6.0, TRACK_H), |ui| {
                             ui.horizontal(|ui| {
-                                let col = if trk.kind == TrackKind::Video {
-                                    Color32::from_rgb(96, 165, 250)
-                                } else {
-                                    Color32::from_rgb(52, 211, 153)
-                                };
-                                ui.colored_label(col, &trk.name);
+                                ui.add_space(6.0);
+                                ui.colored_label(stripe_col, &trk.name);
                                 if ui
                                     .selectable_label(trk.muted, "M")
                                     .on_hover_text(lang.t("Mute", "Выключить звук/видео"))
@@ -70,6 +138,7 @@ pub(super) fn build_track_rows(
                             });
                         })
                         .response;
+                    paint_header_stripe(ui, hdr_resp.rect, stripe_col);
 
                     let hdr_menu = ui.interact(
                         hdr_resp.rect,
@@ -104,7 +173,12 @@ pub(super) fn build_track_rows(
             }
         });
 
-    (track_slots, tracks_area.inner_rect)
+    TrackRowsLayout {
+        track_slots,
+        titles_lane,
+        captions_lane,
+        tracks_clip_rect: tracks_area.inner_rect,
+    }
 }
 
 fn compute_clip_display_geometry(
@@ -356,6 +430,47 @@ fn paint_clip_visuals(
         },
     );
 
+    // Compact top-right clip badges: FX (effects/color), ◆ (keyframes), EQ (audio DSP)
+    if clip_rect.width() >= 48.0 {
+        let (cb, cc, cs) = clip.color_adjust();
+        let has_color = cb.abs() > 1e-4 || (cc - 1.0).abs() > 1e-4 || (cs - 1.0).abs() > 1e-4;
+        let has_fx = has_color || !clip.effects_params().is_default();
+        let has_kf = !clip.keyframes.is_empty();
+        let has_eq = !clip.audio_dsp().is_default();
+        let mut badge_right = clip_rect.right() - 3.0;
+        let badge_top = clip_rect.top() + 1.5;
+        let badge_h = 11.0;
+        let mut draw_badge = |text: &str, width: f32, bg: Color32, fg: Color32| {
+            let left = badge_right - width;
+            if left > clip_rect.left() + 28.0 {
+                let r = Rect::from_min_size(Pos2::new(left, badge_top), Vec2::new(width, badge_h));
+                clip_painter.rect_filled(r, CornerRadius::same(2), bg);
+                clip_painter.text(
+                    r.center(),
+                    egui::Align2::CENTER_CENTER,
+                    text,
+                    FontId::monospace(8.5),
+                    fg,
+                );
+                badge_right = left - 2.0;
+            }
+        };
+        if has_eq {
+            draw_badge("EQ", 17.0, theme::ACCENT_EMERALD, Color32::WHITE);
+        }
+        if has_kf {
+            draw_badge(
+                "◆",
+                12.0,
+                theme::ACCENT_AMBER,
+                Color32::from_rgb(16, 17, 20),
+            );
+        }
+        if has_fx {
+            draw_badge("FX", 17.0, theme::ACCENT_BLUE, Color32::WHITE);
+        }
+    }
+
     // Clip-attached markers (small colored diamond on top header)
     for m in &project.timeline.markers {
         if m.clip_id == Some(clip.id)
@@ -588,7 +703,7 @@ fn interact_clip(
             }
         }
 
-        show_clip_context_menu(&b_resp, clip, trk.kind, ctx, actions);
+        show_clip_context_menu(&b_resp, clip, slot.id, trk.kind, ctx, actions);
 
         let info = DragClipInfo {
             clip,
@@ -600,10 +715,13 @@ fn interact_clip(
     interacted
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn paint_and_interact_tracks(
     ui: &mut egui::Ui,
     painter: &egui::Painter,
     track_slots: &[TrackSlot],
+    titles_lane: Option<Rect>,
+    captions_lane: Option<Rect>,
     ctx: &TimelineCtx<'_>,
     state: &mut TimelineViewState,
     actions: &mut Vec<AppAction>,
@@ -612,6 +730,123 @@ pub(super) fn paint_and_interact_tracks(
     let vis_t1 = Time::from_secs_f64(state.x_to_secs(ctx.canvas_right, ctx.canvas_left));
     let mut rendered_clip_rects: Vec<(ClipId, Rect)> = Vec::new();
     let mut any_clip_interacted = false;
+
+    // Paint Titles strip if present
+    if let Some(lane_rect) = titles_lane {
+        painter.rect_filled(lane_rect, 3.0, Color32::from_rgb(28, 24, 36));
+        for title in &ctx.project.timeline.titles {
+            let x0 = state.time_to_x(title.start, ctx.canvas_left);
+            let x1 = state.time_to_x(title.end(), ctx.canvas_left);
+            let pill = Rect::from_min_max(
+                Pos2::new(x0, lane_rect.top() + 2.0),
+                Pos2::new(x1.max(x0 + 18.0), lane_rect.bottom() - 2.0),
+            );
+            let vis = pill.intersect(ctx.visible_canvas_rect);
+            if !vis.is_positive() {
+                continue;
+            }
+            let selected = ctx.selected_title == Some(title.id);
+            let fill = if selected {
+                Color32::from_rgb(190, 24, 93)
+            } else {
+                Color32::from_rgb(112, 26, 75)
+            };
+            painter.rect_filled(pill, CornerRadius::same(3), fill);
+            painter.rect_stroke(
+                pill,
+                CornerRadius::same(3),
+                Stroke::new(
+                    if selected { 1.8 } else { 1.0 },
+                    if selected {
+                        Color32::from_rgb(251, 207, 232)
+                    } else {
+                        Color32::from_rgb(244, 114, 182)
+                    },
+                ),
+                egui::StrokeKind::Inside,
+            );
+            let first_line = title.text.lines().next().unwrap_or("Title");
+            let clip_painter = painter.with_clip_rect(vis);
+            clip_painter.text(
+                Pos2::new(pill.left() + 5.0, pill.center().y),
+                egui::Align2::LEFT_CENTER,
+                format!("T  {first_line}"),
+                FontId::proportional(10.5),
+                Color32::from_rgb(253, 242, 248),
+            );
+            if ctx.enabled {
+                let resp = ui.interact(
+                    vis,
+                    ui.make_persistent_id(("title_pill", title.id)),
+                    Sense::click(),
+                );
+                if resp.clicked_by(PointerButton::Primary) {
+                    any_clip_interacted = true;
+                    actions.push(AppAction::SelectTitle(Some(title.id)));
+                }
+                if resp.hovered() {
+                    any_clip_interacted = true;
+                }
+                let title_id = title.id;
+                let lang = ctx.lang;
+                resp.context_menu(|ui| {
+                    if ui
+                        .button(lang.t("Edit in Inspector", "Редактировать в инспекторе"))
+                        .clicked()
+                    {
+                        actions.push(AppAction::SelectTitle(Some(title_id)));
+                        ui.close();
+                    }
+                    if ui.button(lang.t("Remove Title", "Удалить титр")).clicked() {
+                        actions.push(AppAction::RemoveTitle(title_id));
+                        ui.close();
+                    }
+                });
+            }
+        }
+    }
+
+    // Paint Captions strip if present (amber pills)
+    if let Some(lane_rect) = captions_lane {
+        painter.rect_filled(lane_rect, 3.0, Color32::from_rgb(32, 28, 20));
+        for cue in &ctx.project.timeline.captions {
+            let x0 = state.time_to_x(cue.start, ctx.canvas_left);
+            let x1 = state.time_to_x(cue.end, ctx.canvas_left);
+            let pill = Rect::from_min_max(
+                Pos2::new(x0, lane_rect.top() + 2.0),
+                Pos2::new(x1.max(x0 + 14.0), lane_rect.bottom() - 2.0),
+            );
+            let vis = pill.intersect(ctx.visible_canvas_rect);
+            if !vis.is_positive() {
+                continue;
+            }
+            painter.rect_filled(
+                pill,
+                CornerRadius::same(3),
+                Color32::from_rgba_unmultiplied(
+                    theme::ACCENT_AMBER.r(),
+                    theme::ACCENT_AMBER.g(),
+                    theme::ACCENT_AMBER.b(),
+                    90,
+                ),
+            );
+            painter.rect_stroke(
+                pill,
+                CornerRadius::same(3),
+                Stroke::new(1.0, theme::ACCENT_AMBER),
+                egui::StrokeKind::Inside,
+            );
+            let first_line = cue.text.lines().next().unwrap_or("CC");
+            let clip_painter = painter.with_clip_rect(vis);
+            clip_painter.text(
+                Pos2::new(pill.left() + 5.0, pill.center().y),
+                egui::Align2::LEFT_CENTER,
+                first_line,
+                FontId::proportional(10.0),
+                theme::TEXT_PRIMARY,
+            );
+        }
+    }
 
     for slot in track_slots {
         let lane_bg = if slot.locked {
@@ -713,15 +948,22 @@ pub(super) fn paint_and_interact_tracks(
                     Color32::WHITE,
                 );
                 if ctx.enabled {
-                    let tr_resp = ui.interact(
-                        tr_vis,
-                        ui.make_persistent_id(("tr_sel", tr.id)),
-                        Sense::click(),
-                    );
+                    let tr_resp = ui
+                        .interact(
+                            tr_vis,
+                            ui.make_persistent_id(("tr_sel", tr.id)),
+                            Sense::click(),
+                        )
+                        .on_hover_text(format!(
+                            "{} ({:.2}s)",
+                            tr.kind.name(),
+                            tr.duration.as_secs_f64()
+                        ));
                     if tr_resp.clicked_by(PointerButton::Primary) {
                         any_clip_interacted = true;
                         actions.push(AppAction::SelectTransition(Some((slot.id, tr.id))));
                     }
+                    show_transition_context_menu(&tr_resp, slot.id, tr, ctx.lang, actions);
                 }
             }
         }

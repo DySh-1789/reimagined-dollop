@@ -3,7 +3,9 @@ use super::{
     AUDIO_CHUNK_SECS, PlaybackEngine, PlaybackState, ResolvedClip, ResolvedFrameSet, ResolvedLayer,
     f32_canonical_bits, hash_clip_visuals,
 };
-use kadr_core::{ActiveVideoSource, EffectKind, MediaId, Project, Time, Transform};
+use kadr_core::{
+    ActiveVideoSource, BlendMode, ClipEffectsParams, MediaId, Project, Time, Transform,
+};
 use kadr_media::VideoDecoderWorker;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -44,12 +46,14 @@ impl PlaybackEngine {
         if !opacity.is_finite() || opacity < 1.0 - 1e-4 {
             return false;
         }
-        let chroma_key_enabled = clip
-            .effects
-            .iter()
-            .any(|e| e.enabled && matches!(e.kind, EffectKind::ChromaKey { .. }));
-        if chroma_key_enabled {
-            return false;
+        if !self.effects_bypass() {
+            let effects = clip.effects_params();
+            if effects.has_crop()
+                || effects.blend_mode != BlendMode::Normal
+                || effects.chroma_key_enabled
+            {
+                return false;
+            }
         }
         let transform = clip.eval_transform(local_t);
         is_opaque_fullscreen_rect(
@@ -537,11 +541,17 @@ impl PlaybackEngine {
 
     /// Snapshots `Arc<VideoFrame>`s for the current playhead without holding locks during GPU passes.
     pub fn snapshot_layers(&self) -> ResolvedFrameSet {
+        self.snapshot_layers_with_bypass(self.effects_bypass())
+    }
+
+    pub(super) fn snapshot_layers_with_bypass(&self, effects_bypass: bool) -> ResolvedFrameSet {
         let proj = self.project.read();
         let mut fc = self.frame_cache.lock();
         let mut img_cache = self.image_cache.lock();
         let mut layers = Vec::new();
-        let mut hash: u64 = (self.playhead.0 as u64) ^ self.project_gen.rotate_left(17);
+        let mut hash: u64 = (self.playhead.0 as u64)
+            ^ self.project_gen.rotate_left(17)
+            ^ (u64::from(effects_bypass) << 63);
 
         let playhead = self.playhead;
         type ResolvedLayerEntry = (ResolvedClip, bool, Option<(u32, u32, i32)>);
@@ -567,14 +577,19 @@ impl PlaybackEngine {
                         .or_else(|| fc.get_at(clip.source, src_t))?
                 };
                 let local_t = playhead - clip.timeline_start;
+                let (color_adjust, effects) = if effects_bypass {
+                    ((0.0, 1.0, 1.0), ClipEffectsParams::default())
+                } else {
+                    (clip.eval_color_adjust(local_t), clip.effects_params())
+                };
                 Some((
                     ResolvedClip {
                         frame,
                         transform: clip.eval_transform(local_t),
                         base_rotation_deg: base_rot,
                         opacity: clip.eval_opacity(local_t),
-                        color_adjust: clip.eval_color_adjust(local_t),
-                        effects: clip.effects_params(),
+                        color_adjust,
+                        effects,
                     },
                     asset.is_image,
                     video_dims,
@@ -599,7 +614,9 @@ impl PlaybackEngine {
                         let frame_rot = rc.base_rotation_deg;
                         let rc_transform = rc.transform;
                         let rc_opacity = rc.opacity;
-                        let rc_chroma_key = rc.effects.chroma_key_enabled;
+                        let rc_chroma_key = rc.effects.chroma_key_enabled
+                            || rc.effects.has_crop()
+                            || rc.effects.blend_mode != BlendMode::Normal;
                         layers.push(ResolvedLayer::Single(rc));
                         let occludes = if is_image {
                             false
@@ -647,7 +664,8 @@ impl PlaybackEngine {
                             hash = hash.wrapping_mul(1315423911)
                                 ^ (l.frame.pts.0 as u64)
                                 ^ (r.frame.pts.0 as u64).rotate_left(13)
-                                ^ f32_canonical_bits(progress);
+                                ^ f32_canonical_bits(progress)
+                                ^ (kind.to_u32() as u64).rotate_left(29);
                             hash = hash.rotate_left(7)
                                 ^ (Arc::as_ptr(&l.frame) as usize as u64)
                                 ^ (Arc::as_ptr(&r.frame) as usize as u64).rotate_left(3);
@@ -701,6 +719,10 @@ fn is_opaque_fullscreen_rect(
     if chroma_key_enabled
         || !opacity.is_finite()
         || opacity < 1.0 - 1e-4
+        || !transform.x.is_finite()
+        || !transform.y.is_finite()
+        || !transform.scale_x.is_finite()
+        || !transform.scale_y.is_finite()
         || !transform.rotation_deg.is_finite()
         || transform.rotation_deg.abs() > 1e-3
     {

@@ -1,12 +1,12 @@
 use super::{Command, EditError};
 use crate::clip::ClipId;
 use crate::marker::Marker;
-use crate::project::Project;
+use crate::project::{Project, SequenceSettings};
 use crate::timeline::{Track, TrackId, TrackKind};
 use std::collections::BTreeSet;
 
 // ---------------------------------------------------------------------------
-// AddTrack / RemoveTrack / SetTrackFlags
+// AddTrack / RemoveTrack / SetTrackFlags / SetSequenceSettings
 // ---------------------------------------------------------------------------
 
 #[derive(Debug)]
@@ -204,6 +204,48 @@ impl Command for SetTrackFlags {
 
     fn label(&self) -> &str {
         "Update Track Flags"
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+#[derive(Debug)]
+pub struct SetSequenceSettings {
+    pub settings: SequenceSettings,
+    prev_settings: Option<SequenceSettings>,
+}
+
+impl SetSequenceSettings {
+    pub fn new(settings: SequenceSettings) -> Self {
+        Self {
+            settings,
+            prev_settings: None,
+        }
+    }
+}
+
+impl Command for SetSequenceSettings {
+    fn apply(&mut self, project: &mut Project) -> Result<(), EditError> {
+        self.settings
+            .validate()
+            .map_err(EditError::ProjectValidation)?;
+        if self.prev_settings.is_none() {
+            self.prev_settings = Some(project.settings.clone());
+        }
+        project.settings = self.settings.clone();
+        Ok(())
+    }
+
+    fn revert(&mut self, project: &mut Project) {
+        if let Some(prev) = self.prev_settings.take() {
+            project.settings = prev;
+        }
+    }
+
+    fn label(&self) -> &str {
+        "Change Sequence Settings"
     }
 
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {

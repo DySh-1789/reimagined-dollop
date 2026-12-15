@@ -1,6 +1,7 @@
 use crate::clip::{Clip, ClipId, LinkId};
 use crate::media::MediaPool;
 use crate::time::Time;
+use crate::titles::TitleOverlay;
 use crate::transition::{Transition, TransitionId, TransitionKind};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -315,9 +316,24 @@ pub struct Timeline {
     /// Subtitles / AI-generated captions. Defaults to empty for backward compatibility.
     #[serde(default)]
     pub captions: Vec<crate::captions::CaptionCue>,
+    /// Text/title overlays rendered above video layers. Defaults to empty for backward compatibility.
+    #[serde(default)]
+    pub titles: Vec<TitleOverlay>,
 }
 
 impl Timeline {
+    /// Returns all title overlays active at timeline timestamp `t` (`start <= t < end`).
+    #[inline]
+    pub fn titles_at(&self, t: Time) -> Vec<&TitleOverlay> {
+        if self.titles.is_empty() {
+            return Vec::new();
+        }
+        self.titles
+            .iter()
+            .filter(|title| title.is_active_at(t))
+            .collect()
+    }
+
     /// Returns the caption cue active at timeline timestamp `t` (`start <= t < end`) in `O(log N)`
     /// time using binary search over captions sorted by `start`, with bounded overlap fallback.
     #[inline]
@@ -358,6 +374,9 @@ impl Timeline {
             None => Some(marker.time),
             Some(cid) => {
                 let (_, clip) = self.find_clip(cid)?;
+                if clip.speed.num <= 0 || clip.speed.den <= 0 {
+                    return None;
+                }
                 if marker.time < clip.source_in || marker.time > clip.source_end() {
                     return None;
                 }
