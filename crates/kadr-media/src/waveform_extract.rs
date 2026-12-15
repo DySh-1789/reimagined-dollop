@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub const DEFAULT_SAMPLES_PER_PEAK: u32 = 480; // 10 ms at 48 kHz
 
 const WAVE_CACHE_MAGIC: &[u8; 4] = b"KWAV";
-const WAVE_CACHE_VERSION: u32 = 1;
+const WAVE_CACHE_VERSION: u32 = 2;
 const WAVE_HEADER_LEN: usize = 16;
 
 fn encode_waveform_binary(peaks: &WaveformPeaks) -> Vec<u8> {
@@ -69,7 +69,7 @@ pub fn load_or_generate_waveform_cancellable(
         return Err(MediaError::NoAudioStream);
     };
     let cache_name = format!(
-        "wave_v2_{}_{}.bin",
+        "wave_v3_{}_{}.bin",
         audio.stream_index.0, target_sample_rate
     );
     if let Some(cache_path) = cache_file_for(&asset.path, &cache_name)

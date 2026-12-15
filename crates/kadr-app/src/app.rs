@@ -18,7 +18,7 @@ use kadr_core::{
     RemoveTransition, RippleDelete, SplitAt, Time, Track, TrackId, TrackKind, TransitionId,
     UpdateMarker, has_newer_autosave, load_project, remove_autosave, save_project, write_autosave,
 };
-use kadr_media::{ProxyResolution, ProxyStatus, delete_proxies_for, find_existing_proxy};
+use kadr_media::{ProxyResolution, ProxyStatus, find_existing_proxy};
 use kadr_playback::{PlaybackEngine, PlaybackState, ResolvedFrameSet};
 use kadr_render::{Compositor, CompositorPrecision, GpuContext, wgpu};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -517,14 +517,12 @@ impl KadrApp {
 
     fn delete_proxy_for(&mut self, media_id: MediaId) {
         if let Some(path) = self.project.media.get(media_id).map(|a| a.path.clone()) {
-            // Cancel any in-flight or queued proxy transcode for this asset FIRST so the worker
-            // cannot recreate or re-enable the proxy after deletion.
+            // Cancel any in-flight or queued proxy transcode for this asset FIRST, then serialize
+            // on-disk deletion through the proxy worker so a rapid re-generation cannot race with it.
             self.media_workers.cancel_proxy_for(media_id);
+            self.media_workers.enqueue_proxy_delete(path);
             self.proxy_statuses.remove(&media_id);
             self.playback.set_proxy_path(media_id, None);
-            let _ = std::thread::Builder::new()
-                .name("kadr-proxy-del".into())
-                .spawn(move || delete_proxies_for(&path));
             self.set_status(self.lang.t("Proxy deleted", "Прокси удалён"));
         }
     }

@@ -474,9 +474,9 @@ impl Compositor {
     }
 
     /// Returns an `Rgba8Unorm` texture view suitable for display/egui presentation, lazily
-    /// allocating the `Rgba8Unorm` preview target if needed (never returning `Rgba16Float`).
+    /// allocating or resizing the `Rgba8Unorm` preview target if needed (never returning `Rgba16Float`).
     pub fn preview_view(&mut self) -> &wgpu::TextureView {
-        if self.canvas_unorm_view.is_none() && self.preview.is_none() {
+        if self.canvas_unorm_view.is_none() {
             let (w, h) = (self.canvas.width, self.canvas.height);
             self.ensure_preview_target(w, h);
         }
@@ -487,15 +487,13 @@ impl Compositor {
     }
 
     /// Returns an `Rgba8Unorm` (or `Rgba8UnormSrgb` in compact mode) texture suitable for readback
-    /// or presentation, lazily allocating the preview target if needed.
+    /// or presentation, lazily allocating or resizing the preview target if needed.
     pub fn preview_texture(&mut self) -> &wgpu::Texture {
         if self.canvas_unorm_view.is_some() {
             return &self.canvas.texture;
         }
-        if self.preview.is_none() {
-            let (w, h) = (self.canvas.width, self.canvas.height);
-            self.ensure_preview_target(w, h);
-        }
+        let (w, h) = (self.canvas.width, self.canvas.height);
+        self.ensure_preview_target(w, h);
         self.preview
             .as_ref()
             .map_or(&self.canvas.texture, |p| &p.texture)
@@ -959,7 +957,7 @@ impl Compositor {
                 ],
             });
         self.comp_bg_creates = self.comp_bg_creates.saturating_add(1);
-        if fid != 0 {
+        if fid != 0 && self.uploader.has_cached_frame(fid) {
             self.comp_bg_cache.insert((fid, ubuf_slot), bg.clone());
         }
         bg

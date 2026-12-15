@@ -379,14 +379,19 @@ impl VideoDecoder {
         seeking: bool,
     ) {
         while self.decoder.receive_frame(ff_frame).is_ok() {
-            let raw_pts = ff_frame.timestamp().or_else(|| ff_frame.pts()).unwrap_or(0);
-            let pts = Time(
-                ff_ts_to_time(raw_pts, self.time_base)
-                    .0
-                    .saturating_sub(self.pts_index.pts_offset.0)
-                    .max(0),
-            );
-            self.last_decoded_pts = Some(pts);
+            let pts = match ff_frame.timestamp().or_else(|| ff_frame.pts()) {
+                Some(raw_pts) => {
+                    let normalized = Time(
+                        ff_ts_to_time(raw_pts, self.time_base)
+                            .0
+                            .saturating_sub(self.pts_index.pts_offset.0)
+                            .max(0),
+                    );
+                    self.last_decoded_pts = Some(normalized);
+                    normalized
+                }
+                None => self.last_decoded_pts.unwrap_or(Time::ZERO),
+            };
 
             // On random seek across long GOPs (especially 4K), skip allocating & copying early
             // intermediate frames that would immediately be evicted from gop_buffer before we

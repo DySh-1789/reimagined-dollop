@@ -175,7 +175,7 @@ impl PtsIndex {
         crate::init();
         let mut ictx = format::input(path)?;
         let already_normalized = ictx.metadata().get("kadr_pts_normalized") == Some("1");
-        let container_origin = crate::ts::container_start_time(&ictx);
+        let container_origin = crate::ts::resolve_container_origin(path, &ictx, stream_index);
         let tb = ictx
             .stream(stream_index)
             .ok_or(MediaError::InvalidStream(stream_index))?
@@ -208,9 +208,7 @@ impl PtsIndex {
         let pts_offset = if already_normalized {
             Time::ZERO
         } else {
-            container_origin
-                .map(|st| st.min(first_pts))
-                .unwrap_or(first_pts)
+            container_origin.min(first_pts)
         };
         if pts_offset != Time::ZERO {
             for e in &mut entries {

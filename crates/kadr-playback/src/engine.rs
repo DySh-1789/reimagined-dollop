@@ -1017,6 +1017,7 @@ impl PlaybackEngine {
         proj: &Project,
         media_id: MediaId,
         protected: &HashSet<MediaId>,
+        allow_exceed_cap: bool,
     ) -> bool {
         let now = Instant::now();
         if let Some((worker, last_used)) = self.workers.get_mut(&media_id) {
@@ -1046,6 +1047,9 @@ impl PlaybackEngine {
                 .min_by_key(|(_, (_, last))| *last)
                 .map(|(id, _)| *id);
             let Some(victim_id) = victim else {
+                if !allow_exceed_cap {
+                    return false;
+                }
                 break;
             };
             if let Some((w, _)) = self.workers.remove(&victim_id) {
@@ -1128,6 +1132,22 @@ impl PlaybackEngine {
         for id in to_evict {
             if let Some((w, _)) = self.workers.remove(&id) {
                 self.retire_worker(id, w);
+            }
+        }
+
+        let worker_cap = self.budget.max_active_video_workers.max(1);
+        while self.workers.len() > worker_cap {
+            let victim = self
+                .workers
+                .iter()
+                .filter(|(id, _)| !active.contains(id))
+                .min_by_key(|(_, (_, last))| *last)
+                .map(|(id, _)| *id);
+            let Some(victim_id) = victim else {
+                break;
+            };
+            if let Some((w, _)) = self.workers.remove(&victim_id) {
+                self.retire_worker(victim_id, w);
             }
         }
     }
@@ -1558,7 +1578,7 @@ impl PlaybackEngine {
                 self.request_lazy_image(&proj, media_id);
                 continue;
             }
-            if self.ensure_video_worker(&proj, media_id, &protected_video)
+            if self.ensure_video_worker(&proj, media_id, &protected_video, true)
                 && let Some((worker, _)) = self.workers.get(&media_id)
             {
                 let pref = prefetch_by_media.remove(&media_id).unwrap_or_default();
@@ -1578,7 +1598,7 @@ impl PlaybackEngine {
                 self.request_lazy_image(&proj, media_id);
                 continue;
             }
-            if self.ensure_video_worker(&proj, media_id, &protected_video)
+            if self.ensure_video_worker(&proj, media_id, &protected_video, false)
                 && let Some((worker, _)) = self.workers.get(&media_id)
             {
                 worker.request_urgent_and_prefetch(&[], &pref_times);

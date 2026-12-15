@@ -2,7 +2,7 @@ use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded};
 use kadr_audio::WaveformPeaks;
 use kadr_core::{MediaAsset, MediaId};
 use kadr_media::{
-    ProxyResolution, ScrubStrip, Thumbnail, generate_proxy_with_hw,
+    ProxyResolution, ScrubStrip, Thumbnail, delete_proxies_for, generate_proxy_with_hw,
     load_or_generate_scrub_strip_cancellable, load_or_generate_thumbnail,
     load_or_generate_waveform_cancellable, probe,
 };
@@ -81,6 +81,7 @@ struct QueueState {
 #[derive(Default)]
 struct ProxyQueueState {
     jobs: VecDeque<ProxyTask>,
+    pending_deletes: VecDeque<PathBuf>,
     active_job: Option<(MediaId, Arc<AtomicBool>)>,
     media_gens: HashMap<MediaId, u64>,
     quit: bool,
@@ -407,6 +408,12 @@ impl MediaWorkerPool {
                     if guard.quit {
                         return;
                     }
+                    if let Some(path) = guard.pending_deletes.pop_front() {
+                        drop(guard);
+                        delete_proxies_for(&path);
+                        guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        continue;
+                    }
                     if let Some(t) = guard.jobs.pop_front() {
                         let cur_mgen = guard.media_gens.get(&t.asset.id).copied().unwrap_or(0);
                         if proxy_generation.load(Ordering::Acquire) != t.gen_id
@@ -587,6 +594,18 @@ impl MediaWorkerPool {
         }
     }
 
+    /// Schedules deletion of on-disk proxy files on the dedicated proxy worker thread so
+    /// deletion is serialized after any cancelled transcode exits and before any subsequent
+    /// proxy generation job starts.
+    pub fn enqueue_proxy_delete(&self, source_path: PathBuf) {
+        let (lock, cv) = &*self.proxy_state;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.pending_deletes.contains(&source_path) {
+            guard.pending_deletes.push_back(source_path);
+        }
+        cv.notify_one();
+    }
+
     /// Cancels any active/queued proxy transcodes (used when starting an export so proxy
     /// transcoding does not compete for CPU/RAM with the export encoder).
     pub fn cancel_proxies(&self) {
@@ -697,6 +716,7 @@ impl Drop for MediaWorkerPool {
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             guard.quit = true;
             guard.jobs.clear();
+            guard.pending_deletes.clear();
             if let Some((_, c)) = &guard.active_job {
                 c.store(true, Ordering::Release);
             }

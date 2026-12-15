@@ -212,16 +212,21 @@ where
             let out_frames = data.len() / channels;
             let block_dt = out_frames.max(1) as f32 / sample_rate_f;
             let target_gen = seek_gen_cb.load(Ordering::Acquire);
-            if target_gen != local_ack {
-                let avail = consumer.slots();
-                if avail > 0
-                    && let Ok(chunk) = consumer.read_chunk(avail)
-                {
-                    chunk.commit_all();
+            if target_gen > local_ack {
+                let acked = ack_gen_cb.load(Ordering::Acquire);
+                if target_gen > acked {
+                    let avail = consumer.slots();
+                    if avail > 0
+                        && let Ok(chunk) = consumer.read_chunk(avail)
+                    {
+                        chunk.commit_all();
+                    }
+                    played_cb.store(pending_clock_cb.load(Ordering::Acquire), Ordering::Release);
+                    local_ack = target_gen;
+                    ack_gen_cb.fetch_max(target_gen, Ordering::AcqRel);
+                } else {
+                    local_ack = target_gen.max(acked);
                 }
-                played_cb.store(pending_clock_cb.load(Ordering::Acquire), Ordering::Release);
-                local_ack = target_gen;
-                ack_gen_cb.store(target_gen, Ordering::Release);
             }
             if !playing_cb.load(Ordering::Acquire) {
                 data.fill(T::EQUILIBRIUM);
@@ -293,7 +298,7 @@ where
             err_failed.store(true, Ordering::Release);
             // Release any pending flush barrier immediately if the output device fails/disconnects.
             let sg = err_seek_gen.load(Ordering::Acquire);
-            err_ack_gen.store(sg, Ordering::Release);
+            err_ack_gen.fetch_max(sg, Ordering::AcqRel);
             tracing::warn!("cpal output stream error: {err}");
         },
         None,
@@ -313,7 +318,10 @@ impl AudioSink for CpalSink {
                 .reset_at
                 .is_some_and(|t| t.elapsed().as_millis() >= FLUSH_GATE_TIMEOUT_MS as u128);
             if self.stream_failed.load(Ordering::Acquire) || timed_out {
-                self.ack_gen.store(sg, Ordering::Release);
+                if timed_out {
+                    self.stream_failed.store(true, Ordering::Release);
+                }
+                self.ack_gen.fetch_max(sg, Ordering::AcqRel);
             } else {
                 return self.pending_clock_pos.load(Ordering::Acquire);
             }
@@ -322,8 +330,12 @@ impl AudioSink for CpalSink {
             && self.playing.load(Ordering::Acquire)
             && let Some((base, started)) = self.fallback_clock_start
         {
-            return base
-                + (started.elapsed().as_secs_f64() * self.sample_rate as f64).round() as u64;
+            let fallback =
+                base + (started.elapsed().as_secs_f64() * self.sample_rate as f64).round() as u64;
+            return self
+                .played_samples
+                .fetch_max(fallback, Ordering::AcqRel)
+                .max(fallback);
         }
         self.played_samples.load(Ordering::Acquire)
     }

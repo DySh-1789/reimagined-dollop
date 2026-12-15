@@ -3,14 +3,22 @@ use kadr_export::{
     ExportHandle, ExportPreset, ExportProgress, ExportSettings, spawn_export_with_repaint,
 };
 use kadr_media::available_h264_encoders;
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 fn cached_h264_encoders(preference: &[String]) -> Vec<String> {
-    static CACHED: OnceLock<Vec<String>> = OnceLock::new();
-    CACHED
-        .get_or_init(|| available_h264_encoders(preference))
-        .clone()
+    static CACHED: OnceLock<Mutex<HashMap<Vec<String>, Vec<String>>>> = OnceLock::new();
+    let cache = CACHED.get_or_init(|| Mutex::new(HashMap::new()));
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(encoders) = guard.get(preference) {
+            return encoders.clone();
+        }
+    }
+    let computed = available_h264_encoders(preference);
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    guard.entry(preference.to_vec()).or_insert(computed).clone()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

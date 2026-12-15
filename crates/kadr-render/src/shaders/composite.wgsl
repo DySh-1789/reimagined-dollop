@@ -101,9 +101,11 @@ fn sample_gamma_rgba(uv: vec2<f32>) -> vec4<f32> {
     }
 
     let y_raw = textureSample(tex_p0, samp, uv).r;
-    // MPEG-2 / H.264 4:2:0 chroma is sited horizontally left-aligned with the even luma column.
+    // MPEG-2 / H.264 4:2:0 chroma is sited horizontally left-aligned with the even luma column
+    // (u = (2k + 0.5) / W), while chroma texel k is centered at (k + 0.5) / (W / 2) = (2k + 1) / W,
+    // so sampling chroma requires shifting +0.5 luma texels (+0.5 / source_size.x).
     let chroma_uv = vec2<f32>(
-        clamp(uv.x - 0.5 / max(params.source_size.x, 2.0), 0.0, 1.0),
+        clamp(uv.x + 0.5 / max(params.source_size.x, 2.0), 0.0, 1.0),
         uv.y,
     );
     var cb_raw: f32;

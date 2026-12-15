@@ -74,8 +74,12 @@ fn run_image_loader_loop(
                         .any(|t| t.clips.iter().any(|c| c.source == req.media_id))
             };
             if still_used {
-                image_cache.lock().insert(req.media_id, vf);
-                (repaint)();
+                let mut cache = image_cache.lock();
+                if cache_epoch.load(Ordering::Acquire) == req.epoch {
+                    cache.insert(req.media_id, vf);
+                    drop(cache);
+                    (repaint)();
+                }
             }
         }
         // Only clear the in-flight entry if it still matches this request's epoch so a newer
@@ -215,7 +219,10 @@ fn run_audio_decode_loop(shared: Arc<AudioSharedState>) {
                     let still_valid = shared.cache_epoch.load(Ordering::Acquire) == req.epoch
                         && is_audio_media_used(&shared.project, req.media_id);
                     if still_valid {
-                        shared.audio_chunks.lock().insert(key, Arc::new(pcm));
+                        let mut chunks = shared.audio_chunks.lock();
+                        if shared.cache_epoch.load(Ordering::Acquire) == req.epoch {
+                            chunks.insert(key, Arc::new(pcm));
+                        }
                     }
                 }
             }
@@ -277,7 +284,7 @@ fn run_audio_feed_loop(shared: Arc<AudioSharedState>, mut prod: rtrb::Producer<f
                                 "audio sink flush_gate timed out after {}ms (device stalled/disconnected); releasing barrier",
                                 FLUSH_GATE_TIMEOUT.as_millis()
                             );
-                            ack_gen.store(sg, Ordering::Release);
+                            ack_gen.fetch_max(sg, Ordering::AcqRel);
                             flush_wait = None;
                         } else {
                             thread::sleep(Duration::from_millis(2));

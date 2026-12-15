@@ -143,10 +143,24 @@ fn sweep_stale_tmp_files(dir: &Path) {
     }
 }
 
+fn rename_with_retry(from: &Path, to: &Path) -> Result<(), std::io::Error> {
+    let mut attempt: u64 = 0;
+    loop {
+        match std::fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && attempt < 4 => {
+                attempt += 1;
+                std::thread::sleep(Duration::from_millis(15 * attempt));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// Replaces `dest` with `tmp_path` without permanently deleting a valid `dest` if rename fails
 /// on Windows (preserves the original `std::io::Error`).
 fn replace_file_safely(tmp_path: &Path, dest: &Path) -> Result<(), std::io::Error> {
-    match std::fs::rename(tmp_path, dest) {
+    match rename_with_retry(tmp_path, dest) {
         Ok(()) => Ok(()),
         Err(first_err) => {
             if !dest.exists() {
@@ -157,15 +171,15 @@ fn replace_file_safely(tmp_path: &Path, dest: &Path) -> Result<(), std::io::Erro
             bak_os.push(format!(".{}.{}.bak", std::process::id(), seq));
             let bak_path = PathBuf::from(bak_os);
 
-            std::fs::rename(dest, &bak_path)?;
-            match std::fs::rename(tmp_path, dest) {
+            rename_with_retry(dest, &bak_path)?;
+            match rename_with_retry(tmp_path, dest) {
                 Ok(()) => {
                     let _ = std::fs::remove_file(&bak_path);
                     Ok(())
                 }
                 Err(rename_err) => {
                     // Restore the previous valid proxy file if moving the new one failed.
-                    let _ = std::fs::rename(&bak_path, dest);
+                    let _ = rename_with_retry(&bak_path, dest);
                     Err(rename_err)
                 }
             }
@@ -346,6 +360,11 @@ fn open_proxy_cpu_decoder(params: codec::Parameters) -> Result<codec::decoder::V
     Ok(dec_ctx.decoder().video()?)
 }
 
+enum TranscodeOutcome {
+    Done,
+    RetryCpu,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn transcode_proxy_video<F>(
     src_path: &Path,
@@ -363,9 +382,67 @@ fn transcode_proxy_video<F>(
 where
     F: FnMut(f32),
 {
+    match transcode_proxy_video_once(
+        src_path,
+        stream_index,
+        src_w,
+        src_h,
+        fps,
+        total_secs,
+        out_path,
+        res,
+        hw_encode,
+        cancel,
+        on_progress,
+    )? {
+        TranscodeOutcome::Done => Ok(()),
+        TranscodeOutcome::RetryCpu => {
+            if cancel.load(Ordering::Acquire) {
+                return Err(MediaError::Cancelled);
+            }
+            // All FFmpeg handles from the failed HW pass have been dropped above; remove the
+            // partial output file before retrying cleanly in pure CPU mode.
+            let _ = std::fs::remove_file(out_path);
+            match transcode_proxy_video_once(
+                src_path,
+                stream_index,
+                src_w,
+                src_h,
+                fps,
+                total_secs,
+                out_path,
+                res,
+                false,
+                cancel,
+                on_progress,
+            )? {
+                TranscodeOutcome::Done => Ok(()),
+                TranscodeOutcome::RetryCpu => Err(MediaError::FrameNotFound),
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn transcode_proxy_video_once<F>(
+    src_path: &Path,
+    stream_index: usize,
+    src_w: u32,
+    src_h: u32,
+    fps: kadr_core::Rational,
+    total_secs: f64,
+    out_path: &Path,
+    res: ProxyResolution,
+    hw_encode: bool,
+    cancel: &AtomicBool,
+    on_progress: &mut F,
+) -> Result<TranscodeOutcome, MediaError>
+where
+    F: FnMut(f32),
+{
     crate::init();
     let mut ictx = format::input(src_path)?;
-    let container_origin = crate::ts::container_start_time(&ictx);
+    let container_origin = crate::ts::resolve_container_origin(src_path, &ictx, stream_index);
     let stream = ictx
         .stream(stream_index)
         .ok_or(MediaError::InvalidStream(stream_index))?;
@@ -374,7 +451,7 @@ where
     let in_rotate_meta = stream.metadata().get("rotate").map(str::to_string);
 
     // Use shared HW decoding when HW acceleration is enabled, with transparent CPU fallback.
-    let (mut decoder, mut hw_dec_state) = if hw_encode {
+    let (mut decoder, hw_dec_state) = if hw_encode {
         let mut hw_ctx = codec::context::Context::from_parameters(in_params.clone())?;
         if let Some(hw) = crate::hw_decode::try_attach_hw_device(&mut hw_ctx, in_params.id()) {
             hw_ctx.set_threading(codec::threading::Config {
@@ -592,11 +669,7 @@ where
 
         let enc_pts = if let Some(raw_pts) = ff_frame.timestamp().or_else(|| ff_frame.pts()) {
             let frame_time = crate::ts::ff_ts_to_time(raw_pts, in_tb);
-            let origin = *base_origin.get_or_insert_with(|| {
-                container_origin
-                    .map(|st| st.min(frame_time))
-                    .unwrap_or(frame_time)
-            });
+            let origin = *base_origin.get_or_insert_with(|| container_origin.min(frame_time));
             let rel_time = kadr_core::Time(frame_time.0.saturating_sub(origin.0).max(0));
             let rescaled = crate::ts::time_to_ff_ts(rel_time, enc_tb);
             match last_enc_pts {
@@ -720,49 +793,42 @@ where
         }
     }
 
-    if hw_transfer_err && hw_dec_state.take().is_some() {
-        // Retry cleanly in pure CPU mode from the start if HW surface transfer failed mid-stream.
-        return transcode_proxy_video(
-            src_path,
-            stream_index,
-            src_w,
-            src_h,
-            fps,
-            total_secs,
-            out_path,
-            res,
-            false,
-            cancel,
-            on_progress,
-        );
+    if !hw_transfer_err {
+        let _ = decoder.send_eof();
+        while decoder.receive_frame(&mut ff_frame).is_ok() {
+            if cancel.load(Ordering::Acquire) {
+                return Err(MediaError::Cancelled);
+            }
+            let frame_to_encode = if let Some(hw) = &hw_dec_state {
+                match crate::hw_decode::transfer_if_hw_frame(
+                    &ff_frame,
+                    &mut sw_transfer_frame,
+                    hw.hw_pix_fmt,
+                ) {
+                    Ok(true) => &sw_transfer_frame,
+                    Ok(false) => &ff_frame,
+                    Err(_) => {
+                        crate::hw_decode::invalidate_shared_hw_device(hw.backend);
+                        hw_transfer_err = true;
+                        break;
+                    }
+                }
+            } else {
+                &ff_frame
+            };
+            process_decoded(
+                frame_to_encode,
+                &mut scaler,
+                &mut scaled_frame,
+                &mut v_encoder,
+                &mut octx,
+                &mut out_pkt,
+            )?;
+        }
     }
 
-    let _ = decoder.send_eof();
-    while decoder.receive_frame(&mut ff_frame).is_ok() {
-        if cancel.load(Ordering::Acquire) {
-            return Err(MediaError::Cancelled);
-        }
-        let frame_to_encode = if let Some(hw) = &hw_dec_state {
-            match crate::hw_decode::transfer_if_hw_frame(
-                &ff_frame,
-                &mut sw_transfer_frame,
-                hw.hw_pix_fmt,
-            ) {
-                Ok(true) => &sw_transfer_frame,
-                Ok(false) => &ff_frame,
-                Err(_) => break,
-            }
-        } else {
-            &ff_frame
-        };
-        process_decoded(
-            frame_to_encode,
-            &mut scaler,
-            &mut scaled_frame,
-            &mut v_encoder,
-            &mut octx,
-            &mut out_pkt,
-        )?;
+    if hw_transfer_err && hw_dec_state.is_some() {
+        return Ok(TranscodeOutcome::RetryCpu);
     }
 
     if cancel.load(Ordering::Acquire) {
@@ -775,5 +841,5 @@ where
     v_encoder.send_eof()?;
     drain_enc(&mut v_encoder, &mut octx, &mut out_pkt)?;
     octx.write_trailer()?;
-    Ok(())
+    Ok(TranscodeOutcome::Done)
 }

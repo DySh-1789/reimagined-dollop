@@ -834,3 +834,106 @@ fn v023_nv12_malformed_frames_precision_switch_and_bg_eviction() {
         "evicted frame BindGroups must be pruned after anonymous fid==0 renders"
     );
 }
+
+#[test]
+fn yuv420p_chroma_siting_aligns_left_with_even_luma_column() {
+    let Some(ctx) = require_gpu() else {
+        return;
+    };
+    let (w, h) = (64u32, 16u32);
+    let cw = w / 2;
+    let ch = h / 2;
+    let mut comp = Compositor::new(ctx.clone(), w, h);
+    let mut rb = RgbaReadback::new();
+
+    // Vertical color boundary at even luma column x = 32 (chroma column cx = 16):
+    // Left half (x < 32): BT.709 limited pure red  (Y=63, Cb=102, Cr=240) -> ~(255, 0, 0)
+    // Right half (x >= 32): BT.709 limited pure blue (Y=32, Cb=240, Cr=118) -> ~(0, 0, 255)
+    let mut y_plane = vec![0u8; (w * h) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            y_plane[(y * w + x) as usize] = if x < w / 2 { 63 } else { 32 };
+        }
+    }
+    let mut u_plane = vec![0u8; (cw * ch) as usize];
+    let mut v_plane = vec![0u8; (cw * ch) as usize];
+    for cy in 0..ch {
+        for cx in 0..cw {
+            let i = (cy * cw + cx) as usize;
+            if cx < cw / 2 {
+                u_plane[i] = 102;
+                v_plane[i] = 240;
+            } else {
+                u_plane[i] = 240;
+                v_plane[i] = 118;
+            }
+        }
+    }
+
+    let split_frame = VideoFrame {
+        frame_id: kadr_core::next_frame_id(),
+        width: w,
+        height: h,
+        pts: Time::ZERO,
+        format: PixelFormat::Yuv420p,
+        color: ColorInfo {
+            space: ColorSpace::Bt709,
+            range: ColorRange::Limited,
+        },
+        planes: vec![
+            Plane {
+                data: y_plane,
+                stride: w,
+            },
+            Plane {
+                data: u_plane,
+                stride: cw,
+            },
+            Plane {
+                data: v_plane,
+                stride: cw,
+            },
+        ],
+    };
+
+    let (tex, _) = comp.render_to_preview(
+        w,
+        h,
+        &[RenderLayer::Single(LayerClipInput {
+            frame: &split_frame,
+            transform: Transform::default(),
+            base_rotation_deg: 0,
+            opacity: 1.0,
+            color_adjust: (0.0, 1.0, 1.0),
+        })],
+    );
+    let mut px = Vec::new();
+    rb.readback_into(&ctx, tex, w, h, &mut px).unwrap();
+
+    let row = h / 2;
+    let pixel = |x: u32| -> &[u8] {
+        let idx = ((row * w + x) * 4) as usize;
+        &px[idx..idx + 4]
+    };
+
+    // Even luma column x = 30 (co-sited with chroma cx = 15) must remain pure red.
+    let p30 = pixel(30);
+    assert!(
+        p30[0] >= 245 && p30[2] <= 10,
+        "expected pure red at even column x=30, got {p30:?}"
+    );
+
+    // Odd luma column x = 31 lies midway between cx = 15 and cx = 16 -> interpolated chroma.
+    let p31 = pixel(31);
+    assert!(
+        p31[0] >= 100 && p31[0] <= 220 && p31[2] >= 100 && p31[2] <= 220,
+        "expected interpolated chroma at odd boundary column x=31, got {p31:?}"
+    );
+
+    // Even luma column x = 32 (co-sited with chroma cx = 16) must be pure blue with zero shift.
+    let p32 = pixel(32);
+    assert!(
+        p32[2] >= 245 && p32[0] <= 10,
+        "expected pure blue at even boundary column x=32 (no chroma shift), got {p32:?}"
+    );
+}

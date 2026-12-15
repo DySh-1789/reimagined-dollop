@@ -938,9 +938,12 @@ impl<'a> FrameEmitter<'a> {
     ) -> Result<(), ExportError> {
         encoder.write_video_yuv420(&planes.y, &planes.u, &planes.v, done_idx)?;
 
-        let fps_f64 = self.settings.fps.as_f64();
+        let fps_num = self.settings.fps.num as u128;
+        let fps_den = self.settings.fps.den as u128;
+        let target_samples =
+            (((done_idx as u128 + 1) * (self.settings.sample_rate as u128) * fps_den + fps_num / 2)
+                / fps_num) as u64;
         let sr_f64 = self.settings.sample_rate as f64;
-        let target_samples = (((done_idx as u64 + 1) as f64 / fps_f64) * sr_f64).round() as u64;
         let frame_audio_count = target_samples.saturating_sub(self.audio_samples_emitted) as usize;
         if frame_audio_count > 0 {
             let needed = frame_audio_count * 2;
@@ -996,6 +999,9 @@ fn export_project_sync_inner(
     on_progress: Option<&(dyn Fn() + Send + Sync)>,
 ) -> Result<(), ExportError> {
     settings.validate()?;
+    if cancel.load(Ordering::Acquire) {
+        return Err(ExportError::Cancelled);
+    }
     validate_referenced_media(project)?;
 
     if let Some(parent) = settings.output_path.parent()
@@ -1046,6 +1052,9 @@ fn export_project_sync_inner(
     // LIFO drop order closes the encoder file handle before `TempFileGuard` removes it.
     let temp_path = temp_export_path(&settings.output_path);
     let mut temp_guard = TempFileGuard::new(temp_path.clone());
+    if cancel.load(Ordering::Acquire) {
+        return Err(ExportError::Cancelled);
+    }
     let mut encoder = Mp4Encoder::create(&temp_path, &codec_cfg)?;
     let opened_encoder = encoder.encoder_name().to_string();
     tracing::info!(
