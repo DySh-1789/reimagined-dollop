@@ -1077,21 +1077,47 @@ impl AiDialogState {
                         ui.add_space(4.0);
                         ui.horizontal_wrapped(|ui| {
                             ui.weak(lang.t("Download:", "Скачать:"));
-                            ui.hyperlink_to(
-                                lang.t(
+                            const WHISPER_RELEASES_URL: &str =
+                                "https://github.com/ggml-org/whisper.cpp/releases";
+                            const WHISPER_MODELS_URL: &str =
+                                "https://huggingface.co/ggerganov/whisper.cpp/tree/main";
+                            if ui
+                                .link(lang.t(
                                     "whisper.cpp (GitHub Releases)",
                                     "whisper.cpp (релизы GitHub)",
-                                ),
-                                "https://github.com/ggml-org/whisper.cpp/releases",
-                            );
+                                ))
+                                .on_hover_text(WHISPER_RELEASES_URL)
+                                .clicked()
+                                && let Err(e) = open_url_in_browser(WHISPER_RELEASES_URL)
+                            {
+                                ui.ctx().copy_text(WHISPER_RELEASES_URL.to_string());
+                                self.last_error = Some(format!(
+                                    "{} ({e})",
+                                    lang.t(
+                                        "Could not open browser — link copied to clipboard",
+                                        "Не удалось открыть браузер — ссылка скопирована в буфер обмена"
+                                    )
+                                ));
+                            }
                             ui.weak("|");
-                            ui.hyperlink_to(
-                                lang.t(
+                            if ui
+                                .link(lang.t(
                                     "GGML Models (Hugging Face)",
                                     "Модели GGML (Hugging Face)",
-                                ),
-                                "https://huggingface.co/ggerganov/whisper.cpp/tree/main",
-                            );
+                                ))
+                                .on_hover_text(WHISPER_MODELS_URL)
+                                .clicked()
+                                && let Err(e) = open_url_in_browser(WHISPER_MODELS_URL)
+                            {
+                                ui.ctx().copy_text(WHISPER_MODELS_URL.to_string());
+                                self.last_error = Some(format!(
+                                    "{} ({e})",
+                                    lang.t(
+                                        "Could not open browser — link copied to clipboard",
+                                        "Не удалось открыть браузер — ссылка скопирована в буфер обмена"
+                                    )
+                                ));
+                            }
                         });
 
                         ui.add_space(6.0);
@@ -1499,6 +1525,36 @@ pub fn default_whisper_models_dir() -> PathBuf {
             .join("models");
     }
     std::env::temp_dir().join("kadr_models")
+}
+
+fn open_url_in_browser(url: &str) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut c = ProcessCommand::new("cmd");
+        c.args(["/C", "start", "", url])
+            .creation_flags(CREATE_NO_WINDOW);
+        c
+    };
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = ProcessCommand::new("open");
+        c.arg(url);
+        c
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut cmd = {
+        let mut c = ProcessCommand::new("xdg-open");
+        c.arg(url);
+        c
+    };
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
 }
 
 pub fn whisper_model_download_url(model: WhisperModel) -> String {

@@ -242,6 +242,13 @@ impl Command for RippleTrim {
                             let speed = c.speed;
                             c.source_in += self.delta.scale(speed);
                             c.duration -= self.delta;
+                            if let Some(asset) = project.media.get(c.source)
+                                && !asset.is_image
+                                && c.source_end() > asset.duration
+                            {
+                                let max_in = asset.duration.saturating_sub(c.duration.scale(speed));
+                                c.source_in = c.source_in.min(max_in);
+                            }
                             c.keyframes.shift_on_left_trim(self.delta);
                         }
                     }

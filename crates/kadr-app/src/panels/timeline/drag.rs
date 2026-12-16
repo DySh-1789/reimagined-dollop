@@ -333,6 +333,76 @@ pub(super) fn handle_marquee_selection(
     }
 }
 
+fn clamp_trim_delta(
+    project: &Project,
+    clip: &Clip,
+    edge: TrimEdge,
+    ripple: bool,
+    raw_delta: Time,
+    unlinked: bool,
+) -> Time {
+    let min_dur = Time::from_millis(40);
+    let mut target_ids = vec![clip.id];
+    if !unlinked && let Some(link) = clip.link {
+        for (_, cid) in project.timeline.linked_clip_ids(link) {
+            if !target_ids.contains(&cid) {
+                target_ids.push(cid);
+            }
+        }
+    }
+
+    let floor_div_speed = |src: Time, speed: kadr_core::Rational| -> Time {
+        if src.0 <= 0 || speed.num <= 0 || speed.den <= 0 {
+            return Time::ZERO;
+        }
+        let ticks = ((src.0 as i128) * (speed.den as i128)) / (speed.num as i128);
+        Time(ticks.clamp(0, i64::MAX as i128) as i64)
+    };
+
+    let mut min_delta = Time(i64::MIN / 2);
+    let mut max_delta = Time(i64::MAX / 2);
+
+    for cid in target_ids {
+        let Some((_, c)) = project.timeline.find_clip(cid) else {
+            continue;
+        };
+        let asset = project.media.get(c.source);
+        let is_image = asset.is_some_and(|a| a.is_image);
+        match edge {
+            TrimEdge::Left => {
+                // Inward (+delta): keep at least min_dur
+                let max_in = (c.duration - min_dur).max(Time::ZERO);
+                max_delta = max_delta.min(max_in);
+                // Outward (-delta): cannot go before source_in == 0 (or timeline_start == 0 when !ripple)
+                if !is_image {
+                    let max_out = floor_div_speed(c.source_in, c.speed);
+                    min_delta = min_delta.max(Time(-max_out.0));
+                }
+                if !ripple {
+                    min_delta = min_delta.max(Time(-c.timeline_start.0));
+                }
+            }
+            TrimEdge::Right => {
+                // Inward (-delta): keep at least min_dur
+                let max_in = (c.duration - min_dur).max(Time::ZERO);
+                min_delta = min_delta.max(Time(-max_in.0));
+                // Outward (+delta): cannot exceed asset.duration
+                if !is_image && let Some(a) = asset {
+                    let rem_src = a.duration.saturating_sub(c.source_end());
+                    let max_out = floor_div_speed(rem_src, c.speed);
+                    max_delta = max_delta.min(max_out);
+                }
+            }
+        }
+    }
+
+    if min_delta > max_delta {
+        Time::ZERO
+    } else {
+        Time(raw_delta.0.clamp(min_delta.0, max_delta.0))
+    }
+}
+
 pub(super) fn handle_trim_drag(
     ui: &egui::Ui,
     resp: &egui::Response,
@@ -393,7 +463,9 @@ pub(super) fn handle_trim_drag(
             TrimEdge::Left => *orig_start,
             TrimEdge::Right => *orig_start + *orig_dur,
         };
-        *preview_delta = Time::from_secs_f64(snapped_s) - anchor;
+        let raw_delta = Time::from_secs_f64(snapped_s) - anchor;
+        let unlinked = ui.input(|i| i.modifiers.alt);
+        *preview_delta = clamp_trim_delta(ctx.project, clip, edge, ripple, raw_delta, unlinked);
     }
     if resp.drag_stopped_by(PointerButton::Primary)
         && let Some(ActiveTimelineDrag::Trim {

@@ -645,6 +645,7 @@ fn paint_clip_visuals(
         );
         let vol_hovered = !vol_dragging
             && !target.slot.locked
+            && ctx.edit_tool == EditTool::Select
             && ctx.enabled
             && target.ptr_pos.is_some_and(|p| {
                 p.x >= clip_rect.left() + TRIM_HANDLE_PX
@@ -663,8 +664,8 @@ fn paint_clip_visuals(
             vol_stroke,
         );
 
-        // Fade In / Fade Out circular grab handles (unlocked tracks only)
-        if !target.slot.locked {
+        // Fade In / Fade Out circular grab handles (unlocked tracks in Select tool only)
+        if !target.slot.locked && ctx.edit_tool == EditTool::Select {
             let fi_dragging = matches!(
                 &state.active_drag,
                 Some(ActiveTimelineDrag::FadeIn { clip_id, .. }) if *clip_id == clip.id
@@ -742,7 +743,61 @@ fn paint_clip_visuals(
             Color32::from_rgb(250, 204, 21),
         );
     } else {
+        // Visual cut preview for Ripple Left Trim so trimming the start of a clip is immediately visible
+        if let Some(ActiveTimelineDrag::Trim {
+            clip_id,
+            edge: TrimEdge::Left,
+            ripple: true,
+            orig_start,
+            preview_delta,
+            ..
+        }) = &state.active_drag
+            && *clip_id == clip.id
+            && preview_delta.0 > 0
+        {
+            let cut_x0 = state.time_to_x(*orig_start, canvas_left);
+            let cut_x1 = state.time_to_x(*orig_start + *preview_delta, canvas_left);
+            if cut_x1 > cut_x0 + 1.0 {
+                let cut_rect = Rect::from_min_max(
+                    Pos2::new(cut_x0, clip_rect.top()),
+                    Pos2::new(cut_x1, clip_rect.bottom()),
+                )
+                .intersect(ctx.visible_canvas_rect);
+                if cut_rect.is_positive() {
+                    painter.rect_filled(
+                        cut_rect,
+                        CornerRadius::same(2),
+                        Color32::from_rgba_unmultiplied(239, 68, 68, 70),
+                    );
+                }
+                if cut_x1 >= canvas_left && cut_x1 <= canvas_right {
+                    painter.line_segment(
+                        [
+                            Pos2::new(cut_x1, clip_rect.top()),
+                            Pos2::new(cut_x1, clip_rect.bottom()),
+                        ],
+                        Stroke::new(2.0, Color32::from_rgb(250, 204, 21)),
+                    );
+                }
+            }
+        }
+
         let audio_pill = match &state.active_drag {
+            Some(ActiveTimelineDrag::Trim {
+                clip_id,
+                edge,
+                ripple,
+                preview_delta,
+                ..
+            }) if *clip_id == clip.id && *preview_delta != Time::ZERO => {
+                let prefix = match (*ripple, *edge) {
+                    (true, TrimEdge::Left) => "Ripple In",
+                    (true, TrimEdge::Right) => "Ripple Out",
+                    (false, TrimEdge::Left) => "Trim In",
+                    (false, TrimEdge::Right) => "Trim Out",
+                };
+                Some(format!("{prefix} {:+.2}s", preview_delta.as_secs_f64()))
+            }
             Some(ActiveTimelineDrag::FadeIn {
                 clip_id,
                 preview_fade,
@@ -976,6 +1031,7 @@ fn interact_clip(
     );
     if trk.kind == TrackKind::Audio
         && !slot.locked
+        && (ctx.edit_tool == EditTool::Select || is_audio_overlay_drag)
         && (clip_rect.width() >= 36.0 || is_audio_overlay_drag)
     {
         let (disp_fade_in, disp_fade_out, disp_gain_db) =
