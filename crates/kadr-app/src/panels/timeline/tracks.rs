@@ -2,11 +2,14 @@ use super::TimelineCtx;
 use super::context_menu::{
     show_clip_context_menu, show_track_header_context_menu, show_transition_context_menu,
 };
-use super::drag::{DragClipInfo, handle_clip_body_drag, handle_rolling_drag, handle_trim_drag};
+use super::drag::{
+    DragClipInfo, handle_audio_fade_drag, handle_audio_volume_drag, handle_clip_body_drag,
+    handle_rolling_drag, handle_trim_drag,
+};
 use super::state::{
     ActiveTimelineDrag, DIVIDER_H, HEADER_W, HSCROLL_H, HSCROLL_ROW_H, HScrollDrag, TRACK_GAP,
-    TRACK_H, TRIM_HANDLE_PX, TimelineViewState, TrackSlot, compute_hscroll_metrics,
-    compute_hscroll_metrics_for_total, scroll_secs_from_thumb_left,
+    TRACK_H, TRIM_HANDLE_PX, TimelineViewState, TrackSlot, audio_gain_db_to_y,
+    compute_hscroll_metrics, compute_hscroll_metrics_for_total, scroll_secs_from_thumb_left,
 };
 use crate::i18n::Language;
 use crate::panels::{AppAction, EditTool};
@@ -281,6 +284,63 @@ fn compute_clip_display_geometry(
     }
 }
 
+fn effective_audio_overlay_values(
+    clip: &Clip,
+    active_drag: &Option<ActiveTimelineDrag>,
+) -> (Time, Time, f32) {
+    let dsp = clip.audio_dsp();
+    let mut fade_in = dsp.fade_in;
+    let mut fade_out = dsp.fade_out;
+    let mut gain_db = clip.audio.gain_db;
+    match active_drag {
+        Some(ActiveTimelineDrag::FadeIn {
+            clip_id,
+            preview_fade,
+            ..
+        }) if *clip_id == clip.id => {
+            fade_in = *preview_fade;
+        }
+        Some(ActiveTimelineDrag::FadeOut {
+            clip_id,
+            preview_fade,
+            ..
+        }) if *clip_id == clip.id => {
+            fade_out = *preview_fade;
+        }
+        Some(ActiveTimelineDrag::VolumeDrag {
+            clip_id,
+            preview_gain_db,
+            ..
+        }) if *clip_id == clip.id => {
+            gain_db = *preview_gain_db;
+        }
+        _ => {}
+    }
+    (fade_in, fade_out, gain_db)
+}
+
+fn audio_fade_handle_geometry(
+    clip_rect: Rect,
+    fade_in: Time,
+    fade_out: Time,
+    px_per_sec: f32,
+) -> (f32, f32, Pos2, Pos2) {
+    let half_w = (clip_rect.width() * 0.5).max(0.0);
+    let fade_in_px = (fade_in.as_secs_f64() as f32 * px_per_sec).clamp(0.0, half_w);
+    let fade_out_px = (fade_out.as_secs_f64() as f32 * px_per_sec).clamp(0.0, half_w);
+    let handle_y = (clip_rect.top() + 14.0).min(clip_rect.bottom() - 4.0);
+    let fi_min = (clip_rect.left() + 5.0).min(clip_rect.center().x);
+    let fo_max = (clip_rect.right() - 5.0).max(clip_rect.center().x);
+    let fi_x = (clip_rect.left() + fade_in_px).clamp(fi_min, clip_rect.center().x);
+    let fo_x = (clip_rect.right() - fade_out_px).clamp(clip_rect.center().x, fo_max);
+    (
+        fade_in_px,
+        fade_out_px,
+        Pos2::new(fi_x, handle_y),
+        Pos2::new(fo_x, handle_y),
+    )
+}
+
 fn paint_clip_visuals(
     painter: &egui::Painter,
     target: &ClipRenderTarget<'_>,
@@ -524,7 +584,135 @@ fn paint_clip_visuals(
         }
     }
 
-    // Slip / Slide live readout badge on dragged clip
+    // Audio clip on-clip overlays: fade ramps, volume rubber-band line, and fade handles
+    if trk_kind == TrackKind::Audio && clip_rect.width() >= 36.0 {
+        let (disp_fade_in, disp_fade_out, disp_gain_db) =
+            effective_audio_overlay_values(clip, &state.active_drag);
+        let (fade_in_px, fade_out_px, fi_pos, fo_pos) =
+            audio_fade_handle_geometry(clip_rect, disp_fade_in, disp_fade_out, state.px_per_sec);
+        let wave_top = (clip_rect.top() + 14.0).min(clip_rect.bottom() - 2.0);
+        let wave_bot = (clip_rect.bottom() - 1.0).max(wave_top);
+
+        // Shaded fade-in ramp triangle
+        if fade_in_px > 0.5 {
+            let x_end = (clip_rect.left() + fade_in_px).min(clip_rect.right());
+            let tri = vec![
+                Pos2::new(clip_rect.left(), wave_top),
+                Pos2::new(x_end, wave_top),
+                Pos2::new(clip_rect.left(), wave_bot),
+            ];
+            clip_painter.add(egui::Shape::convex_polygon(
+                tri,
+                Color32::from_rgba_unmultiplied(10, 14, 20, 125),
+                Stroke::NONE,
+            ));
+            clip_painter.line_segment(
+                [
+                    Pos2::new(clip_rect.left(), wave_bot),
+                    Pos2::new(x_end, wave_top),
+                ],
+                Stroke::new(1.5, Color32::from_rgb(125, 211, 252)),
+            );
+        }
+
+        // Shaded fade-out ramp triangle
+        if fade_out_px > 0.5 {
+            let x_start = (clip_rect.right() - fade_out_px).max(clip_rect.left());
+            let tri = vec![
+                Pos2::new(x_start, wave_top),
+                Pos2::new(clip_rect.right(), wave_top),
+                Pos2::new(clip_rect.right(), wave_bot),
+            ];
+            clip_painter.add(egui::Shape::convex_polygon(
+                tri,
+                Color32::from_rgba_unmultiplied(10, 14, 20, 125),
+                Stroke::NONE,
+            ));
+            clip_painter.line_segment(
+                [
+                    Pos2::new(x_start, wave_top),
+                    Pos2::new(clip_rect.right(), wave_bot),
+                ],
+                Stroke::new(1.5, Color32::from_rgb(125, 211, 252)),
+            );
+        }
+
+        // Volume rubber-band line across the waveform band
+        let vol_y = audio_gain_db_to_y(disp_gain_db, clip_rect);
+        let vol_dragging = matches!(
+            &state.active_drag,
+            Some(ActiveTimelineDrag::VolumeDrag { clip_id, .. }) if *clip_id == clip.id
+        );
+        let vol_hovered = !vol_dragging
+            && !target.slot.locked
+            && ctx.enabled
+            && target.ptr_pos.is_some_and(|p| {
+                p.x >= clip_rect.left() + TRIM_HANDLE_PX
+                    && p.x <= clip_rect.right() - TRIM_HANDLE_PX
+                    && (p.y - vol_y).abs() <= 4.5
+            });
+        let vol_stroke = if vol_dragging {
+            Stroke::new(2.0, Color32::from_rgb(250, 204, 21))
+        } else if vol_hovered {
+            Stroke::new(2.0, Color32::WHITE)
+        } else {
+            Stroke::new(1.2, Color32::from_rgba_unmultiplied(167, 243, 208, 220))
+        };
+        clip_painter.line_segment(
+            [Pos2::new(vis_left, vol_y), Pos2::new(vis_right, vol_y)],
+            vol_stroke,
+        );
+
+        // Fade In / Fade Out circular grab handles (unlocked tracks only)
+        if !target.slot.locked {
+            let fi_dragging = matches!(
+                &state.active_drag,
+                Some(ActiveTimelineDrag::FadeIn { clip_id, .. }) if *clip_id == clip.id
+            );
+            let fo_dragging = matches!(
+                &state.active_drag,
+                Some(ActiveTimelineDrag::FadeOut { clip_id, .. }) if *clip_id == clip.id
+            );
+            let fi_hovered = !fi_dragging
+                && ctx.enabled
+                && target.ptr_pos.is_some_and(|p| {
+                    (p.x - fi_pos.x).abs() <= 6.5 && (p.y - fi_pos.y).abs() <= 6.5
+                });
+            let fo_hovered = !fo_dragging
+                && ctx.enabled
+                && target.ptr_pos.is_some_and(|p| {
+                    (p.x - fo_pos.x).abs() <= 6.5 && (p.y - fo_pos.y).abs() <= 6.5
+                });
+
+            let paint_fade_handle = |pos: Pos2, dragging: bool, hovered: bool, active: bool| {
+                let (radius, fill_col, stroke_col) = if dragging {
+                    (
+                        5.0,
+                        Color32::from_rgb(250, 204, 21),
+                        Color32::from_rgb(16, 17, 20),
+                    )
+                } else if hovered || active {
+                    (
+                        4.5,
+                        Color32::from_rgb(224, 242, 254),
+                        Color32::from_rgb(56, 189, 248),
+                    )
+                } else {
+                    (
+                        3.0,
+                        Color32::from_rgba_unmultiplied(224, 242, 254, 145),
+                        Color32::from_rgba_unmultiplied(56, 189, 248, 175),
+                    )
+                };
+                clip_painter.circle_filled(pos, radius, fill_col);
+                clip_painter.circle_stroke(pos, radius, Stroke::new(1.1, stroke_col));
+            };
+            paint_fade_handle(fi_pos, fi_dragging, fi_hovered, disp_fade_in > Time::ZERO);
+            paint_fade_handle(fo_pos, fo_dragging, fo_hovered, disp_fade_out > Time::ZERO);
+        }
+    }
+
+    // Slip / Slide / Audio Fade / Volume live readout badge on dragged clip
     if let Some(ActiveTimelineDrag::Slip {
         clip_id,
         preview_delta,
@@ -553,6 +741,57 @@ fn paint_clip_visuals(
             FontId::monospace(11.0),
             Color32::from_rgb(250, 204, 21),
         );
+    } else {
+        let audio_pill = match &state.active_drag {
+            Some(ActiveTimelineDrag::FadeIn {
+                clip_id,
+                preview_fade,
+                ..
+            }) if *clip_id == clip.id => {
+                Some(format!("Fade In {:.2}s", preview_fade.as_secs_f64()))
+            }
+            Some(ActiveTimelineDrag::FadeOut {
+                clip_id,
+                preview_fade,
+                ..
+            }) if *clip_id == clip.id => {
+                Some(format!("Fade Out {:.2}s", preview_fade.as_secs_f64()))
+            }
+            Some(ActiveTimelineDrag::VolumeDrag {
+                clip_id,
+                preview_gain_db,
+                ..
+            }) if *clip_id == clip.id => Some(format!("{:+.1} dB", preview_gain_db)),
+            _ => None,
+        };
+        if let Some(readout) = audio_pill {
+            let pill_w = (readout.len() as f32 * 6.4 + 12.0).max(52.0);
+            let min_x = canvas_left + pill_w * 0.5 + 2.0;
+            let max_x = (canvas_right - pill_w * 0.5 - 2.0).max(min_x);
+            let pill_center = Pos2::new(
+                clip_rect.center().x.clamp(min_x, max_x),
+                clip_rect.top() + 14.0 + (clip_rect.height() - 14.0) * 0.5,
+            );
+            let pill_rect = Rect::from_center_size(pill_center, Vec2::new(pill_w, 16.0));
+            painter.rect_filled(
+                pill_rect,
+                CornerRadius::same(3),
+                Color32::from_rgba_unmultiplied(12, 16, 22, 230),
+            );
+            painter.rect_stroke(
+                pill_rect,
+                CornerRadius::same(3),
+                Stroke::new(1.0, Color32::from_rgb(56, 189, 248)),
+                egui::StrokeKind::Inside,
+            );
+            painter.text(
+                pill_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                readout,
+                FontId::monospace(10.0),
+                Color32::from_rgb(250, 204, 21),
+            );
+        }
     }
 
     // Border
@@ -575,6 +814,7 @@ struct ClipRenderTarget<'a> {
     slot: &'a TrackSlot,
     rect: Rect,
     visible: Rect,
+    ptr_pos: Option<Pos2>,
 }
 
 fn interact_clip(
@@ -724,6 +964,129 @@ fn interact_clip(
         };
         handle_clip_body_drag(ui, &b_resp, &info, track_slots, ctx, state, actions);
     }
+
+    // Audio clip on-clip controls registered AFTER clip_body so they win hit-testing when grabbed
+    let is_audio_overlay_drag = matches!(
+        &state.active_drag,
+        Some(
+            ActiveTimelineDrag::FadeIn { clip_id, .. }
+                | ActiveTimelineDrag::FadeOut { clip_id, .. }
+                | ActiveTimelineDrag::VolumeDrag { clip_id, .. }
+        ) if *clip_id == clip.id
+    );
+    if trk.kind == TrackKind::Audio
+        && !slot.locked
+        && (clip_rect.width() >= 36.0 || is_audio_overlay_drag)
+    {
+        let (disp_fade_in, disp_fade_out, disp_gain_db) =
+            effective_audio_overlay_values(clip, &state.active_drag);
+        let (_, _, fi_pos, fo_pos) =
+            audio_fade_handle_geometry(clip_rect, disp_fade_in, disp_fade_out, state.px_per_sec);
+        let vol_y = audio_gain_db_to_y(disp_gain_db, clip_rect);
+
+        // 1. Volume rubber-band line (8 px tall, inset from trim handles)
+        let vol_left = (body_r.left() + 2.0).min(body_r.right());
+        let vol_right = (body_r.right() - 2.0).max(vol_left);
+        let vol_r = Rect::from_min_max(
+            Pos2::new(vol_left, vol_y - 4.0),
+            Pos2::new(vol_right, vol_y + 4.0),
+        );
+        let vol_vis = vol_r.intersect(ctx.visible_canvas_rect);
+        let is_vol_drag = matches!(
+            &state.active_drag,
+            Some(ActiveTimelineDrag::VolumeDrag { clip_id, .. }) if *clip_id == clip.id
+        );
+        if vol_vis.is_positive() || is_vol_drag {
+            let v_resp = ui.interact(
+                if vol_vis.is_positive() {
+                    vol_vis
+                } else {
+                    Rect::NOTHING
+                },
+                ui.make_persistent_id(("clip_vol", clip.id)),
+                Sense::click_and_drag(),
+            );
+            if v_resp.hovered() || v_resp.dragged() || v_resp.clicked() || v_resp.double_clicked() {
+                interacted = true;
+            }
+            if (v_resp.hovered() || v_resp.dragged_by(PointerButton::Primary))
+                && state.pan_drag.is_none()
+                && state.hscroll_drag.is_none()
+            {
+                ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
+            }
+            handle_audio_volume_drag(ui, &v_resp, clip, vol_y, state, actions);
+        }
+
+        // 2. Fade In handle (12x12 px, top-most)
+        let fi_r = Rect::from_center_size(fi_pos, Vec2::splat(12.0));
+        let fi_vis = fi_r.intersect(ctx.visible_canvas_rect);
+        let is_fi_drag = matches!(
+            &state.active_drag,
+            Some(ActiveTimelineDrag::FadeIn { clip_id, .. }) if *clip_id == clip.id
+        );
+        if fi_vis.is_positive() || is_fi_drag {
+            let fi_resp = ui.interact(
+                if fi_vis.is_positive() {
+                    fi_vis
+                } else {
+                    Rect::NOTHING
+                },
+                ui.make_persistent_id(("clip_fade_in", clip.id)),
+                Sense::click_and_drag(),
+            );
+            if fi_resp.hovered()
+                || fi_resp.dragged()
+                || fi_resp.clicked()
+                || fi_resp.double_clicked()
+            {
+                interacted = true;
+            }
+            if (fi_resp.hovered() || fi_resp.dragged_by(PointerButton::Primary))
+                && state.pan_drag.is_none()
+                && state.hscroll_drag.is_none()
+            {
+                ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+            }
+            handle_audio_fade_drag(ui, &fi_resp, slot.id, clip, clip_rect, true, state, actions);
+        }
+
+        // 3. Fade Out handle (12x12 px, top-most)
+        let fo_r = Rect::from_center_size(fo_pos, Vec2::splat(12.0));
+        let fo_vis = fo_r.intersect(ctx.visible_canvas_rect);
+        let is_fo_drag = matches!(
+            &state.active_drag,
+            Some(ActiveTimelineDrag::FadeOut { clip_id, .. }) if *clip_id == clip.id
+        );
+        if fo_vis.is_positive() || is_fo_drag {
+            let fo_resp = ui.interact(
+                if fo_vis.is_positive() {
+                    fo_vis
+                } else {
+                    Rect::NOTHING
+                },
+                ui.make_persistent_id(("clip_fade_out", clip.id)),
+                Sense::click_and_drag(),
+            );
+            if fo_resp.hovered()
+                || fo_resp.dragged()
+                || fo_resp.clicked()
+                || fo_resp.double_clicked()
+            {
+                interacted = true;
+            }
+            if (fo_resp.hovered() || fo_resp.dragged_by(PointerButton::Primary))
+                && state.pan_drag.is_none()
+                && state.hscroll_drag.is_none()
+            {
+                ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+            }
+            handle_audio_fade_drag(
+                ui, &fo_resp, slot.id, clip, clip_rect, false, state, actions,
+            );
+        }
+    }
+
     interacted
 }
 
@@ -740,6 +1103,10 @@ pub(super) fn paint_and_interact_tracks(
 ) -> (Vec<(ClipId, Rect)>, bool) {
     let vis_t0 = Time::from_secs_f64(state.scroll_secs as f64);
     let vis_t1 = Time::from_secs_f64(state.x_to_secs(ctx.canvas_right, ctx.canvas_left));
+    let ptr_pos = ui
+        .ctx()
+        .pointer_interact_pos()
+        .or_else(|| ui.ctx().pointer_hover_pos());
     let mut rendered_clip_rects: Vec<(ClipId, Rect)> = Vec::new();
     let mut any_clip_interacted = false;
 
@@ -917,6 +1284,7 @@ pub(super) fn paint_and_interact_tracks(
                 slot,
                 rect: clip_rect,
                 visible: clip_visible,
+                ptr_pos,
             };
             paint_clip_visuals(painter, &target, ctx, state);
 

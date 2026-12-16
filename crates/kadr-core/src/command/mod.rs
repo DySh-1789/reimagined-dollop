@@ -10,7 +10,8 @@ mod transition;
 pub use caption::{AddCaption, RemoveCaption, ReplaceCaptions, UpdateCaption};
 pub use clip::{
     AddClips, ClipMove, ClipPropsSnapshot, ImportMedia, InsertFreezeFrame, LinkClips, MoveClips,
-    RelocateMedia, RemoveClips, SetClipProps, SplitAt, TrimClip, TrimEdge, UnlinkClips,
+    RelocateMedia, RemoveAudioOnly, RemoveClips, ReplaceClipAudio, SetClipProps, SplitAt, TrimClip,
+    TrimEdge, UnlinkClips,
 };
 pub use keyframe::{
     ClearKeyframes, ClipAttributesClipboard, PasteClipAttributes, RemoveKeyframe, SetClipAudioDsp,

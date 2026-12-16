@@ -8,10 +8,10 @@ use kadr_core::{
     AddClips, AddMarker, AddTitle, AddTrack, AspectPreset, ClearKeyframes, Clip,
     ClipAttributesClipboard, ClipId, ClipPropsSnapshot, ColorPreset, Command, EditError,
     InsertFreezeFrame, LinkId, Marker, MarkerColor, MediaId, PasteClipAttributes, Project,
-    Rational, RemoveClips, RemoveKeyframe, RemoveTitle, RemoveTransition, RippleDelete,
-    SetClipAudioDsp, SetClipEffects, SetClipProps, SetKeyframe, SetSequenceSettings,
-    SetTransitionKind, SplitAt, Time, TitlePreset, Track, TrackId, TrackKind, UpdateTitle,
-    format_youtube_chapters, remove_autosave,
+    Rational, RemoveAudioOnly, RemoveClips, RemoveKeyframe, RemoveTitle, RemoveTransition,
+    ReplaceClipAudio, RippleDelete, SetClipAudioDsp, SetClipEffects, SetClipProps, SetKeyframe,
+    SetSequenceSettings, SetTransitionKind, SplitAt, Time, TitlePreset, Track, TrackId, TrackKind,
+    UnlinkClips, UpdateTitle, format_youtube_chapters, remove_autosave,
 };
 use kadr_playback::PlaybackState;
 use std::any::Any;
@@ -741,6 +741,79 @@ impl KadrApp {
         }
     }
 
+    pub(super) fn remove_audio_only(&mut self, clip_id: Option<ClipId>) {
+        let Some(cid) = clip_id.or_else(|| self.primary_selected_clip()) else {
+            self.set_status(self.lang.t(
+                "Select a clip first to remove its audio",
+                "Сначала выберите клип, чтобы удалить звук",
+            ));
+            return;
+        };
+        let before_rev = self.history.revision();
+        self.execute_command(Box::new(RemoveAudioOnly::new(cid)));
+        if self.history.revision() != before_rev {
+            self.selected_clips
+                .retain(|id| self.project.timeline.find_clip(*id).is_some());
+            if self
+                .primary_selected
+                .is_some_and(|id| !self.selected_clips.contains(&id))
+            {
+                self.primary_selected = self.selected_clips.iter().next().copied();
+            }
+            self.set_status(self.lang.t(
+                "Audio removed (video kept)",
+                "Звук удалён (видео сохранено)",
+            ));
+        }
+    }
+
+    pub(super) fn detach_audio(&mut self, clip_id: Option<ClipId>) {
+        let Some(cid) = clip_id.or_else(|| self.primary_selected_clip()) else {
+            self.set_status(self.lang.t(
+                "Select a linked clip to detach audio",
+                "Выберите связанный клип, чтобы отделить звук",
+            ));
+            return;
+        };
+        let is_linked = self
+            .project
+            .timeline
+            .find_clip(cid)
+            .is_some_and(|(_, c)| c.link.is_some());
+        if !is_linked {
+            self.set_status(
+                self.lang
+                    .t("Clip audio is already detached", "Звук клипа уже отделён"),
+            );
+            return;
+        }
+        let before_rev = self.history.revision();
+        self.execute_command(Box::new(UnlinkClips::new(vec![cid])));
+        if self.history.revision() != before_rev {
+            self.set_status(
+                self.lang
+                    .t("Audio detached from video", "Звук отделён от видео"),
+            );
+        }
+    }
+
+    pub(super) fn replace_clip_audio_with_asset(&mut self, clip_id: ClipId, media_id: MediaId) {
+        let asset_name = self
+            .project
+            .media
+            .get(media_id)
+            .map(|a| a.name.clone())
+            .unwrap_or_default();
+        let before_rev = self.history.revision();
+        self.execute_command(Box::new(ReplaceClipAudio::new(clip_id, media_id)));
+        if self.history.revision() != before_rev {
+            self.set_status(format!(
+                "{}: {asset_name}",
+                self.lang.t("Audio replaced", "Звук заменён")
+            ));
+        }
+    }
+
     fn add_marker_at(&mut self, time: Time, clip_id: Option<ClipId>) {
         let idx = self.project.timeline.markers.len() + 1;
         let label = format!("M{idx}");
@@ -842,6 +915,18 @@ impl KadrApp {
             }
             PaletteCommand::DeleteSelected => self.delete_selected(),
             PaletteCommand::RippleDeleteSelected => self.ripple_delete_selected(),
+            PaletteCommand::RemoveAudioOnly => self.remove_audio_only(None),
+            PaletteCommand::DetachAudio => self.detach_audio(None),
+            PaletteCommand::ReplaceAudioFromFile => {
+                if let Some(cid) = self.primary_selected_clip() {
+                    self.open_replace_audio_dialog(ctx, cid);
+                } else {
+                    self.set_status(self.lang.t(
+                        "Select a clip first to replace its audio",
+                        "Сначала выберите клип, чтобы заменить звук",
+                    ));
+                }
+            }
             PaletteCommand::CopyClips => self.copy_selected_clips(),
             PaletteCommand::PasteClips => self.paste_clips_at(None),
             PaletteCommand::CopyAttributes => self.copy_clip_attributes(None),
@@ -1082,6 +1167,13 @@ impl KadrApp {
                 AppAction::PasteAt(at) => self.paste_clips_at(at),
                 AppAction::DeleteSelected => self.delete_selected(),
                 AppAction::RippleDeleteSelected => self.ripple_delete_selected(),
+                AppAction::RemoveAudioOnly(cid) => self.remove_audio_only(Some(cid)),
+                AppAction::ReplaceClipAudioFromFile(cid) => {
+                    self.open_replace_audio_dialog(ctx, cid);
+                }
+                AppAction::ReplaceClipAudioWithAsset { clip_id, media_id } => {
+                    self.replace_clip_audio_with_asset(clip_id, media_id);
+                }
                 AppAction::AddMarkerAt { time, clip_id } => self.add_marker_at(time, clip_id),
                 AppAction::EditMarkerPrompt(marker_id) => {
                     if let Some(m) = self.project.timeline.find_marker(marker_id) {

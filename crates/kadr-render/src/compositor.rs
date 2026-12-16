@@ -152,6 +152,28 @@ pub enum RenderLayer<'a> {
     },
 }
 
+/// Returns `true` when `clip` has default effects (`BlendMode::Normal`, no crop, flip, blur,
+/// sharpen, chroma key, lift/gamma/gain, hue shift, white balance, or vignette) and neutral
+/// color adjustments (`brightness == 0`, `contrast == 1`, `saturation == 1`).
+#[inline]
+pub fn clip_uses_fast_path(clip: &LayerClipInput<'_>) -> bool {
+    let (brightness, contrast, saturation) = clip.color_adjust;
+    clip.effects.is_default()
+        && brightness.abs() <= 1e-5
+        && (contrast - 1.0).abs() <= 1e-5
+        && (saturation - 1.0).abs() <= 1e-5
+}
+
+/// Returns `true` when `layer` can be rendered with the lightweight fast-path pipeline
+/// (single clip with default effects, neutral color adjustments, and no active GPU transition).
+#[inline]
+pub fn layer_uses_fast_path(layer: &RenderLayer<'_>) -> bool {
+    match layer {
+        RenderLayer::Single(clip) => clip_uses_fast_path(clip),
+        RenderLayer::Transition { .. } => false,
+    }
+}
+
 struct RenderTarget {
     width: u32,
     height: u32,
@@ -308,6 +330,7 @@ enum CanvasDraw {
     Comp {
         bg: wgpu::BindGroup,
         blend: BlendMode,
+        fast_path: bool,
     },
     BlitTrA(wgpu::BindGroup),
 }
@@ -319,9 +342,12 @@ pub struct Compositor {
     precision: CompositorPrecision,
 
     comp_shader: wgpu::ShaderModule,
+    comp_fast_shader: wgpu::ShaderModule,
     blit_shader: wgpu::ShaderModule,
     comp_bgl: wgpu::BindGroupLayout,
     comp_pl: wgpu::PipelineLayout,
+    /// Lightweight single-tap pipeline for neutral `BlendMode::Normal` layers without effects.
+    fast_pipeline: wgpu::RenderPipeline,
     /// Per-`BlendMode` composite pipelines indexed by `BlendMode::to_u32()` (`0..=6`).
     comp_blend_pipes: [wgpu::RenderPipeline; BLEND_MODE_COUNT],
     /// Additive premultiplied composite pipeline used for 1-target CrossDissolve/ZoomIn (`A*(1-t) + B*t`).
@@ -351,6 +377,8 @@ pub struct Compositor {
     last_uploader_eviction_gen: u64,
     comp_bg_hits: u64,
     comp_bg_creates: u64,
+    fast_path_draws: u64,
+    full_path_draws: u64,
 }
 
 impl Compositor {
@@ -393,6 +421,10 @@ impl Compositor {
             label: Some("composite_shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/composite.wgsl").into()),
         });
+        let comp_fast_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("composite_fast_shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/composite_fast.wgsl").into()),
+        });
         let blit_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("blit_shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/dissolve.wgsl").into()),
@@ -418,6 +450,14 @@ impl Compositor {
             bind_group_layouts: &[Some(&comp_bgl)],
             immediate_size: 0,
         });
+        let fast_pipeline = create_fullscreen_pipeline(
+            device,
+            "comp_fast_pipe",
+            &comp_pl,
+            &comp_fast_shader,
+            target_format,
+            wgpu::BlendState::ALPHA_BLENDING,
+        );
         let comp_blend_pipes =
             create_blend_pipelines(device, &comp_pl, &comp_shader, target_format);
         let comp_add_pipe = create_fullscreen_pipeline(
@@ -468,9 +508,11 @@ impl Compositor {
             sampler,
             precision,
             comp_shader,
+            comp_fast_shader,
             blit_shader,
             comp_bgl,
             comp_pl,
+            fast_pipeline,
             comp_blend_pipes,
             comp_add_pipe,
             present_bgl,
@@ -490,6 +532,8 @@ impl Compositor {
             last_uploader_eviction_gen: 0,
             comp_bg_hits: 0,
             comp_bg_creates: 0,
+            fast_path_draws: 0,
+            full_path_draws: 0,
         }
     }
 
@@ -513,6 +557,14 @@ impl Compositor {
         self.comp_bg_cache.len()
     }
 
+    pub fn fast_path_draws(&self) -> u64 {
+        self.fast_path_draws
+    }
+
+    pub fn full_path_draws(&self) -> u64 {
+        self.full_path_draws
+    }
+
     pub fn set_precision(&mut self, requested: CompositorPrecision) {
         let effective =
             if requested == CompositorPrecision::Linear16Float && !self.ctx.supports_rgba16float {
@@ -526,6 +578,14 @@ impl Compositor {
         self.precision = effective;
         let target_format = effective.texture_format();
         let device = &self.ctx.device;
+        self.fast_pipeline = create_fullscreen_pipeline(
+            device,
+            "comp_fast_pipe",
+            &self.comp_pl,
+            &self.comp_fast_shader,
+            target_format,
+            wgpu::BlendState::ALPHA_BLENDING,
+        );
         self.comp_blend_pipes =
             create_blend_pipelines(device, &self.comp_pl, &self.comp_shader, target_format);
         self.comp_add_pipe = create_fullscreen_pipeline(
@@ -760,8 +820,17 @@ impl Compositor {
         });
         for draw in draws.drain(..) {
             match draw {
-                CanvasDraw::Comp { bg, blend } => {
-                    pass.set_pipeline(self.pipeline_for_blend(blend));
+                CanvasDraw::Comp {
+                    bg,
+                    blend,
+                    fast_path,
+                } => {
+                    let pipe = if fast_path {
+                        &self.fast_pipeline
+                    } else {
+                        self.pipeline_for_blend(blend)
+                    };
+                    pass.set_pipeline(pipe);
                     pass.set_bind_group(0, &bg, &[]);
                     pass.draw(0..6, 0..1);
                 }
@@ -793,10 +862,17 @@ impl Compositor {
         for layer in layers {
             match layer {
                 RenderLayer::Single(clip) => {
+                    let fast_path = layer_uses_fast_path(layer);
+                    if fast_path {
+                        self.fast_path_draws = self.fast_path_draws.saturating_add(1);
+                    } else {
+                        self.full_path_draws = self.full_path_draws.saturating_add(1);
+                    }
                     let bg = self.prepare_clip_bind_group(w, h, clip, 1.0);
                     pending_draws.push(CanvasDraw::Comp {
                         bg,
                         blend: clip.effects.blend_mode,
+                        fast_path,
                     });
                 }
                 RenderLayer::Transition {
@@ -805,6 +881,7 @@ impl Compositor {
                     progress,
                     kind,
                 } => {
+                    self.full_path_draws = self.full_path_draws.saturating_add(1);
                     // If an earlier transition in this same frame already queued a blit from tr_a,
                     // flush the canvas pass first so tr_a can be safely reused.
                     if tr_a_in_pending {
@@ -1381,4 +1458,239 @@ fn create_fullscreen_pipeline(
         multiview_mask: None,
         cache: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kadr_core::{ColorInfo, Time};
+
+    fn dummy_frame() -> VideoFrame {
+        VideoFrame {
+            frame_id: 1,
+            width: 16,
+            height: 16,
+            pts: Time::ZERO,
+            format: PixelFormat::Rgba8,
+            color: ColorInfo::default(),
+            planes: Vec::new(),
+        }
+    }
+
+    fn neutral_clip(frame: &VideoFrame) -> LayerClipInput<'_> {
+        LayerClipInput {
+            frame,
+            transform: Transform::default(),
+            base_rotation_deg: 0,
+            opacity: 1.0,
+            color_adjust: (0.0, 1.0, 1.0),
+            effects: ClipEffectsParams::default(),
+        }
+    }
+
+    #[test]
+    fn fast_path_true_for_default_and_transform_opacity_only_layers() {
+        let frame = dummy_frame();
+        let mut clip = neutral_clip(&frame);
+        assert!(clip_uses_fast_path(&clip));
+        assert!(layer_uses_fast_path(&RenderLayer::Single(clip.clone())));
+
+        // Transform, base rotation, opacity, and tiny float epsilon stay on the fast path.
+        clip.transform = Transform {
+            x: 0.25,
+            y: -0.1,
+            scale_x: 1.5,
+            scale_y: 0.75,
+            rotation_deg: 30.0,
+        };
+        clip.base_rotation_deg = 90;
+        clip.opacity = 0.5;
+        clip.color_adjust = (1e-6, 1.0 - 1e-6, 1.0 + 1e-6);
+        assert!(clip_uses_fast_path(&clip));
+        assert!(layer_uses_fast_path(&RenderLayer::Single(clip)));
+    }
+
+    #[test]
+    fn fast_path_false_for_color_adjustments() {
+        let frame = dummy_frame();
+        for color_adjust in [
+            (0.05, 1.0, 1.0),
+            (-0.05, 1.0, 1.0),
+            (0.0, 1.2, 1.0),
+            (0.0, 0.8, 1.0),
+            (0.0, 1.0, 1.3),
+            (0.0, 1.0, 0.0),
+            (f32::NAN, 1.0, 1.0),
+            (0.0, f32::NAN, 1.0),
+            (0.0, 1.0, f32::INFINITY),
+        ] {
+            let mut clip = neutral_clip(&frame);
+            clip.color_adjust = color_adjust;
+            assert!(
+                !layer_uses_fast_path(&RenderLayer::Single(clip)),
+                "expected full path for color_adjust={color_adjust:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fast_path_false_for_any_active_effect() {
+        let frame = dummy_frame();
+        let effect_cases: [(&str, ClipEffectsParams); 16] = [
+            (
+                "blur",
+                ClipEffectsParams {
+                    blur_radius: 0.5,
+                    ..Default::default()
+                },
+            ),
+            (
+                "sharpen",
+                ClipEffectsParams {
+                    sharpen_amount: 0.5,
+                    ..Default::default()
+                },
+            ),
+            (
+                "crop_left",
+                ClipEffectsParams {
+                    crop_left: 0.1,
+                    ..Default::default()
+                },
+            ),
+            (
+                "crop_right",
+                ClipEffectsParams {
+                    crop_right: 0.1,
+                    ..Default::default()
+                },
+            ),
+            (
+                "crop_top",
+                ClipEffectsParams {
+                    crop_top: 0.1,
+                    ..Default::default()
+                },
+            ),
+            (
+                "crop_bottom",
+                ClipEffectsParams {
+                    crop_bottom: 0.1,
+                    ..Default::default()
+                },
+            ),
+            (
+                "flip_h",
+                ClipEffectsParams {
+                    flip_h: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "flip_v",
+                ClipEffectsParams {
+                    flip_v: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "chroma_key",
+                ClipEffectsParams {
+                    chroma_key_enabled: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "vignette",
+                ClipEffectsParams {
+                    vignette: 0.2,
+                    ..Default::default()
+                },
+            ),
+            (
+                "temperature",
+                ClipEffectsParams {
+                    temperature: 0.1,
+                    ..Default::default()
+                },
+            ),
+            (
+                "tint",
+                ClipEffectsParams {
+                    tint: -0.1,
+                    ..Default::default()
+                },
+            ),
+            (
+                "hue_shift",
+                ClipEffectsParams {
+                    hue_shift_deg: 15.0,
+                    ..Default::default()
+                },
+            ),
+            (
+                "lift",
+                ClipEffectsParams {
+                    lift: [0.05, 0.0, 0.0],
+                    ..Default::default()
+                },
+            ),
+            (
+                "gamma",
+                ClipEffectsParams {
+                    gamma: [1.0, 1.1, 1.0],
+                    ..Default::default()
+                },
+            ),
+            (
+                "gain",
+                ClipEffectsParams {
+                    gain: [1.0, 1.0, 0.9],
+                    ..Default::default()
+                },
+            ),
+        ];
+
+        for (name, effects) in effect_cases {
+            let mut clip = neutral_clip(&frame);
+            clip.effects = effects;
+            assert!(
+                !layer_uses_fast_path(&RenderLayer::Single(clip)),
+                "expected full path for effect `{name}`"
+            );
+        }
+    }
+
+    #[test]
+    fn fast_path_false_for_non_normal_blend_modes_and_transitions() {
+        let frame = dummy_frame();
+        for mode in [
+            BlendMode::Multiply,
+            BlendMode::Screen,
+            BlendMode::Overlay,
+            BlendMode::Add,
+            BlendMode::Darken,
+            BlendMode::Lighten,
+        ] {
+            let mut clip = neutral_clip(&frame);
+            clip.effects.blend_mode = mode;
+            assert!(
+                !layer_uses_fast_path(&RenderLayer::Single(clip)),
+                "expected full path for blend mode {mode:?}"
+            );
+        }
+
+        for kind in TransitionKind::ALL {
+            let layer = RenderLayer::Transition {
+                left: neutral_clip(&frame),
+                right: neutral_clip(&frame),
+                progress: 0.5,
+                kind,
+            };
+            assert!(
+                !layer_uses_fast_path(&layer),
+                "expected full path for transition {kind:?}"
+            );
+        }
+    }
 }

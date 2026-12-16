@@ -1,9 +1,20 @@
 use super::{Command, EditError, TimelineDelta, ensure_unlocked};
 use crate::clip::ClipId;
 use crate::project::Project;
-use crate::time::Time;
+use crate::time::{Rational, Time};
 use crate::timeline::{TrackId, ValidationError};
 use crate::transition::{Transition, TransitionId, TransitionKind};
+
+const MIN_AUTO_TRIM_CLIP_DURATION_MS: i64 = 80;
+const MIN_AUTO_TRIM_TRANSITION_DURATION_MS: i64 = 80;
+
+fn floor_div_speed(source: Time, speed: Rational) -> Time {
+    if source.0 <= 0 {
+        return Time::ZERO;
+    }
+    let ticks = ((source.0 as i128) * (speed.den as i128)) / (speed.num as i128);
+    Time(ticks.clamp(0, i64::MAX as i128) as i64)
+}
 
 // ---------------------------------------------------------------------------
 // AddTransition / RemoveTransition / SetTransitionDuration / SetTransitionKind
@@ -16,6 +27,7 @@ pub struct AddTransition {
     pub right: ClipId,
     pub kind: TransitionKind,
     pub duration: Time,
+    pub auto_trim: bool,
     prev_delta: Option<TimelineDelta>,
     pub created_id: Option<TransitionId>,
 }
@@ -34,6 +46,29 @@ impl AddTransition {
             right,
             kind,
             duration,
+            auto_trim: false,
+            prev_delta: None,
+            created_id: None,
+        }
+    }
+
+    /// Creates a transition command that automatically trims the touching edges of `left` and
+    /// `right` inward (and ripples subsequent clips on the track left) when source handles are
+    /// insufficient, clamping the effective duration so both clips keep at least 80ms.
+    pub fn new_auto_trim(
+        track_id: TrackId,
+        left: ClipId,
+        right: ClipId,
+        kind: TransitionKind,
+        duration: Time,
+    ) -> Self {
+        Self {
+            track_id,
+            left,
+            right,
+            kind,
+            duration,
+            auto_trim: true,
             prev_delta: None,
             created_id: None,
         }
@@ -54,19 +89,182 @@ impl Command for AddTransition {
             .iter()
             .position(|c| c.id == self.left)
             .ok_or(EditError::ClipNotFound(self.left))?;
-        let max_dur = trk
-            .max_transition_duration(left_idx, &project.media)
-            .ok_or(EditError::InsufficientHandles)?;
-        if trk.clips.get(left_idx + 1).map(|c| c.id) != Some(self.right) {
-            return Err(EditError::Validation(
-                ValidationError::TransitionNotAdjacent(TransitionId::new()),
-            ));
-        }
 
-        let clamped = self.duration.min(max_dur);
-        if clamped.0 <= 0 {
-            return Err(EditError::InsufficientHandles);
-        }
+        let clamped = if self.auto_trim {
+            if self.duration.0 <= 0 {
+                return Err(EditError::InsufficientHandles);
+            }
+            let right_idx = left_idx + 1;
+            if trk.clips.get(right_idx).map(|c| c.id) != Some(self.right) {
+                return Err(EditError::Validation(
+                    ValidationError::TransitionNotAdjacent(TransitionId::new()),
+                ));
+            }
+            if trk.clips[left_idx].timeline_end() != trk.clips[right_idx].timeline_start {
+                return Err(EditError::Validation(
+                    ValidationError::TransitionNotAdjacent(TransitionId::new()),
+                ));
+            }
+
+            // If existing handles already cover the requested duration, keep clips untouched.
+            if let Some(existing_max) = trk.max_transition_duration(left_idx, &project.media)
+                && existing_max >= self.duration
+            {
+                self.duration
+            } else {
+                let (left_speed, left_dur, left_source, left_source_in, left_source_end) = {
+                    let left = &trk.clips[left_idx];
+                    (
+                        left.speed,
+                        left.duration,
+                        left.source,
+                        left.source_in,
+                        left.source_end(),
+                    )
+                };
+                let (right_speed, right_dur, right_source, right_source_in) = {
+                    let right = &trk.clips[right_idx];
+                    (right.speed, right.duration, right.source, right.source_in)
+                };
+
+                if left_speed.num <= 0
+                    || left_speed.den <= 0
+                    || right_speed.num <= 0
+                    || right_speed.den <= 0
+                {
+                    return Err(EditError::InsufficientHandles);
+                }
+
+                let left_asset = project
+                    .media
+                    .get(left_source)
+                    .ok_or(EditError::MediaNotFound(left_source))?;
+                let right_asset = project
+                    .media
+                    .get(right_source)
+                    .ok_or(EditError::MediaNotFound(right_source))?;
+
+                let min_clip_dur = Time::from_millis(MIN_AUTO_TRIM_CLIP_DURATION_MS);
+                let min_tr_dur = Time::from_millis(MIN_AUTO_TRIM_TRANSITION_DURATION_MS);
+
+                let left_tail_handle = if left_asset.is_image {
+                    Time(i64::MAX)
+                } else {
+                    floor_div_speed(
+                        left_asset.duration.saturating_sub(left_source_end),
+                        left_speed,
+                    )
+                };
+                let right_head_handle = if right_asset.is_image {
+                    Time(i64::MAX)
+                } else {
+                    floor_div_speed(right_source_in, right_speed)
+                };
+
+                let max_dur_left = if left_asset.is_image {
+                    Time(left_dur.0.saturating_mul(2))
+                } else {
+                    let max_trim_left = (left_dur - min_clip_dur).max(Time::ZERO);
+                    let max_rh = left_tail_handle.saturating_add(max_trim_left);
+                    Time(max_rh.0.saturating_mul(2))
+                        .min(Time(left_dur.0.saturating_mul(2)))
+                        .min(left_dur.saturating_add(left_tail_handle))
+                };
+                let max_dur_right = if right_asset.is_image {
+                    Time(right_dur.0.saturating_mul(2))
+                } else {
+                    let max_trim_right = (right_dur - min_clip_dur).max(Time::ZERO);
+                    let max_lh = right_head_handle.saturating_add(max_trim_right);
+                    Time(max_lh.0.saturating_mul(2))
+                        .min(Time(right_dur.0.saturating_mul(2)))
+                        .min(right_dur.saturating_add(right_head_handle))
+                };
+
+                let effective_dur = self.duration.min(max_dur_left).min(max_dur_right);
+                if effective_dur < min_tr_dur {
+                    return Err(EditError::InsufficientHandles);
+                }
+
+                let left_half = Time(effective_dur.0 / 2);
+                let right_half = Time(effective_dur.0 - effective_dur.0 / 2);
+
+                let mut need_left = if left_asset.is_image {
+                    Time::ZERO
+                } else {
+                    (right_half - left_tail_handle).max(Time::ZERO)
+                };
+                let mut need_right = if right_asset.is_image {
+                    Time::ZERO
+                } else {
+                    (left_half - right_head_handle).max(Time::ZERO)
+                };
+
+                // Guard against 1-tick rounding when clip speed != 1/1.
+                if !left_asset.is_image && need_left.0 > 0 {
+                    let req_right_src = right_half.scale(left_speed);
+                    while left_dur - need_left > min_clip_dur
+                        && left_source_in + (left_dur - need_left).scale(left_speed) + req_right_src
+                            > left_asset.duration
+                    {
+                        need_left += Time(1);
+                    }
+                }
+                let mut new_right_source_in = if need_right.0 > 0 {
+                    (right_source_in + need_right.scale(right_speed))
+                        .max(left_half.scale(right_speed))
+                } else {
+                    right_source_in
+                };
+                if !right_asset.is_image && need_right.0 > 0 {
+                    while right_dur - need_right > min_clip_dur
+                        && new_right_source_in + (right_dur - need_right).scale(right_speed)
+                            > right_asset.duration
+                    {
+                        need_right += Time(1);
+                        new_right_source_in = (right_source_in + need_right.scale(right_speed))
+                            .max(left_half.scale(right_speed));
+                    }
+                }
+
+                if need_left.0 > 0 {
+                    trk.clips[left_idx].duration -= need_left;
+                }
+                let new_junction = trk.clips[left_idx].timeline_end();
+
+                {
+                    let right = &mut trk.clips[right_idx];
+                    right.timeline_start = new_junction;
+                    if need_right.0 > 0 {
+                        right.source_in = new_right_source_in;
+                        right.duration -= need_right;
+                        right.keyframes.shift_on_left_trim(need_right);
+                    }
+                }
+
+                let ripple_shift = need_left + need_right;
+                if ripple_shift.0 > 0 {
+                    for clip in trk.clips.iter_mut().skip(right_idx + 1) {
+                        clip.timeline_start -= ripple_shift;
+                    }
+                }
+
+                effective_dur
+            }
+        } else {
+            let max_dur = trk
+                .max_transition_duration(left_idx, &project.media)
+                .ok_or(EditError::InsufficientHandles)?;
+            if trk.clips.get(left_idx + 1).map(|c| c.id) != Some(self.right) {
+                return Err(EditError::Validation(
+                    ValidationError::TransitionNotAdjacent(TransitionId::new()),
+                ));
+            }
+            let clamped = self.duration.min(max_dur);
+            if clamped.0 <= 0 {
+                return Err(EditError::InsufficientHandles);
+            }
+            clamped
+        };
 
         // Replace existing transition on the same junction if any.
         trk.transitions

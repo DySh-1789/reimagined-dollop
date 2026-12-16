@@ -2724,3 +2724,406 @@ fn v061_edge_cases_freeze_frame_sanitization_ass_chapters_titles_and_settings() 
     assert!(hist.redo(&mut proj).unwrap());
     assert_eq!(proj, after_min);
 }
+
+#[test]
+fn remove_audio_only_keeps_video_and_undoes_cleanly() {
+    let mut proj = Project::new("RemoveAudioTest");
+    let mut hist = History::new();
+    let v_id = proj.timeline.video_tracks[0].id;
+    let a_id = proj.timeline.audio_tracks[0].id;
+
+    let av_asset = MediaAsset {
+        id: MediaId::new(),
+        path: PathBuf::from("clip.mp4"),
+        name: "clip.mp4".into(),
+        duration: Time::from_secs_f64(10.0),
+        video: Some(VideoStreamInfo {
+            stream_index: StreamIndex(0),
+            width: 1920,
+            height: 1080,
+            fps: Rational::fps(30, 1),
+            rotation_deg: 0,
+            color: ColorInfo::default(),
+            is_vfr: false,
+        }),
+        audio: Some(AudioStreamInfo {
+            stream_index: StreamIndex(1),
+            sample_rate: 48_000,
+            channels: 2,
+        }),
+        is_image: false,
+    };
+    let av_media_id = av_asset.id;
+    hist.execute(&mut proj, Box::new(ImportMedia::new(av_asset)))
+        .unwrap();
+
+    let link = LinkId::new();
+    let mut vclip = Clip::new(
+        av_media_id,
+        StreamIndex(0),
+        Time::ZERO,
+        Time::ZERO,
+        Time::from_secs_f64(5.0),
+    );
+    vclip.link = Some(link);
+    let vc_id = vclip.id;
+
+    let mut aclip = Clip::new(
+        av_media_id,
+        StreamIndex(1),
+        Time::ZERO,
+        Time::ZERO,
+        Time::from_secs_f64(5.0),
+    );
+    aclip.link = Some(link);
+    let ac_id = aclip.id;
+
+    hist.execute(
+        &mut proj,
+        Box::new(AddClips::new(vec![(v_id, vclip), (a_id, aclip)])),
+    )
+    .unwrap();
+    let before = proj.clone();
+
+    // Remove audio via video clip
+    hist.execute(&mut proj, Box::new(RemoveAudioOnly::new(vc_id)))
+        .unwrap();
+    assert!(proj.timeline.find_clip(vc_id).is_some());
+    assert!(proj.timeline.find_clip(ac_id).is_none());
+    assert!(proj.timeline.find_clip(vc_id).unwrap().1.link.is_none());
+    // Calling RemoveAudioOnly again when no audio exists returns Err
+    assert!(
+        hist.execute(&mut proj, Box::new(RemoveAudioOnly::new(vc_id)))
+            .is_err()
+    );
+
+    // Undo restores audio clip and link
+    assert!(hist.undo(&mut proj));
+    assert_eq!(proj, before);
+
+    // Removing directly via audio clip also keeps video intact
+    hist.execute(&mut proj, Box::new(RemoveAudioOnly::new(ac_id)))
+        .unwrap();
+    assert!(proj.timeline.find_clip(vc_id).is_some());
+    assert!(proj.timeline.find_clip(ac_id).is_none());
+    assert!(hist.undo(&mut proj));
+    assert_eq!(proj, before);
+}
+
+#[test]
+fn replace_clip_audio_replaces_existing_and_attaches_when_missing() {
+    let mut proj = Project::new("ReplaceAudioTest");
+    let mut hist = History::new();
+    let v_id = proj.timeline.video_tracks[0].id;
+    let a_id = proj.timeline.audio_tracks[0].id;
+
+    let video_asset = MediaAsset {
+        id: MediaId::new(),
+        path: PathBuf::from("video.mp4"),
+        name: "video.mp4".into(),
+        duration: Time::from_secs_f64(8.0),
+        video: Some(VideoStreamInfo {
+            stream_index: StreamIndex(0),
+            width: 1920,
+            height: 1080,
+            fps: Rational::fps(30, 1),
+            rotation_deg: 0,
+            color: ColorInfo::default(),
+            is_vfr: false,
+        }),
+        audio: Some(AudioStreamInfo {
+            stream_index: StreamIndex(1),
+            sample_rate: 48_000,
+            channels: 2,
+        }),
+        is_image: false,
+    };
+    let music_asset = MediaAsset {
+        id: MediaId::new(),
+        path: PathBuf::from("music.wav"),
+        name: "music.wav".into(),
+        duration: Time::from_secs_f64(4.0),
+        video: None,
+        audio: Some(AudioStreamInfo {
+            stream_index: StreamIndex(0),
+            sample_rate: 48_000,
+            channels: 2,
+        }),
+        is_image: false,
+    };
+    let v_media = video_asset.id;
+    let m_media = music_asset.id;
+    hist.execute(&mut proj, Box::new(ImportMedia::new(video_asset)))
+        .unwrap();
+    hist.execute(&mut proj, Box::new(ImportMedia::new(music_asset)))
+        .unwrap();
+
+    let link = LinkId::new();
+    let mut vclip = Clip::new(
+        v_media,
+        StreamIndex(0),
+        Time::from_secs_f64(1.0),
+        Time::ZERO,
+        Time::from_secs_f64(6.0),
+    );
+    vclip.link = Some(link);
+    let vc_id = vclip.id;
+
+    let mut aclip = Clip::new(
+        v_media,
+        StreamIndex(1),
+        Time::from_secs_f64(1.0),
+        Time::ZERO,
+        Time::from_secs_f64(6.0),
+    );
+    aclip.link = Some(link);
+    let ac_id = aclip.id;
+
+    hist.execute(
+        &mut proj,
+        Box::new(AddClips::new(vec![(v_id, vclip), (a_id, aclip)])),
+    )
+    .unwrap();
+    let before = proj.clone();
+
+    // 1. Replace existing linked audio on video clip (music is 4s < 6s, so clamped to 4s)
+    hist.execute(&mut proj, Box::new(ReplaceClipAudio::new(vc_id, m_media)))
+        .unwrap();
+    let (_, updated_a) = proj.timeline.find_clip(ac_id).unwrap();
+    assert_eq!(updated_a.source, m_media);
+    assert_eq!(updated_a.stream, StreamIndex(0));
+    assert_eq!(updated_a.duration, Time::from_secs_f64(4.0));
+    assert_eq!(updated_a.timeline_start, Time::from_secs_f64(1.0));
+
+    assert!(hist.undo(&mut proj));
+    assert_eq!(proj, before);
+
+    // 2. Remove audio completely, then attach new audio via ReplaceClipAudio
+    hist.execute(&mut proj, Box::new(RemoveAudioOnly::new(vc_id)))
+        .unwrap();
+    assert!(proj.timeline.audio_tracks[0].clips.is_empty());
+
+    let after_remove = proj.clone();
+    hist.execute(&mut proj, Box::new(ReplaceClipAudio::new(vc_id, m_media)))
+        .unwrap();
+    assert_eq!(proj.timeline.audio_tracks[0].clips.len(), 1);
+    let attached = &proj.timeline.audio_tracks[0].clips[0];
+    assert_eq!(attached.source, m_media);
+    assert_eq!(attached.timeline_start, Time::from_secs_f64(1.0));
+    assert_eq!(
+        attached.link,
+        proj.timeline.find_clip(vc_id).unwrap().1.link
+    );
+    assert!(attached.link.is_some());
+
+    assert!(hist.undo(&mut proj));
+    assert_eq!(proj, after_remove);
+}
+
+#[test]
+fn add_transition_auto_trim_creates_handles_and_undoes_cleanly() {
+    let mut proj = Project::new("auto-trim-tr");
+    let mut hist = History::new();
+    let asset = sample_video_audio_asset("full", 2.0);
+    hist.execute(&mut proj, Box::new(ImportMedia::new(asset.clone())))
+        .unwrap();
+    let v1 = proj.timeline.video_tracks[0].id;
+
+    // Two full-length 2.0s clips with 0 handles + a trailing 1.0s clip to verify ripple shift.
+    let c_a = Clip::new(
+        asset.id,
+        StreamIndex(0),
+        Time::ZERO,
+        Time::ZERO,
+        Time::from_secs_f64(2.0),
+    );
+    let c_b = Clip::new(
+        asset.id,
+        StreamIndex(0),
+        Time::from_secs_f64(2.0),
+        Time::ZERO,
+        Time::from_secs_f64(2.0),
+    );
+    let c_c = Clip::new(
+        asset.id,
+        StreamIndex(0),
+        Time::from_secs_f64(4.0),
+        Time::ZERO,
+        Time::from_secs_f64(1.0),
+    );
+    let a_id = c_a.id;
+    let b_id = c_b.id;
+    hist.execute(
+        &mut proj,
+        Box::new(AddClips::new(vec![(v1, c_a), (v1, c_b), (v1, c_c)])),
+    )
+    .unwrap();
+
+    // Standard AddTransition::new still fails when handles are missing.
+    let err = hist
+        .execute(
+            &mut proj,
+            Box::new(AddTransition::new(
+                v1,
+                a_id,
+                b_id,
+                TransitionKind::CrossDissolve,
+                Time::from_secs_f64(0.5),
+            )),
+        )
+        .unwrap_err();
+    assert!(matches!(err, EditError::InsufficientHandles));
+
+    let before = proj.clone();
+    hist.execute(
+        &mut proj,
+        Box::new(AddTransition::new_auto_trim(
+            v1,
+            a_id,
+            b_id,
+            TransitionKind::CrossDissolve,
+            Time::from_secs_f64(0.5),
+        )),
+    )
+    .unwrap();
+    let after = proj.clone();
+
+    assert!(proj.validate().is_ok());
+    let trk = &proj.timeline.video_tracks[0];
+    assert_eq!(trk.transitions.len(), 1);
+    assert_eq!(trk.transitions[0].duration, Time::from_secs_f64(0.5));
+    assert_eq!(trk.transitions[0].kind, TransitionKind::CrossDissolve);
+
+    // Left clip trimmed by 0.25s on right edge; right clip trimmed by 0.25s on left edge & flush.
+    assert_eq!(trk.clips[0].timeline_start, Time::ZERO);
+    assert_eq!(trk.clips[0].source_in, Time::ZERO);
+    assert_eq!(trk.clips[0].duration, Time::from_secs_f64(1.75));
+
+    assert_eq!(trk.clips[1].timeline_start, Time::from_secs_f64(1.75));
+    assert_eq!(trk.clips[1].source_in, Time::from_secs_f64(0.25));
+    assert_eq!(trk.clips[1].duration, Time::from_secs_f64(1.75));
+    assert_eq!(trk.clips[0].timeline_end(), trk.clips[1].timeline_start);
+
+    // Subsequent clip shifted left by 0.5s (need_left + need_right) to stay flush.
+    assert_eq!(trk.clips[2].timeline_start, Time::from_secs_f64(3.5));
+    assert_eq!(trk.clips[1].timeline_end(), trk.clips[2].timeline_start);
+
+    // Undo and Redo restore exact pre/post state.
+    assert!(hist.undo(&mut proj));
+    assert_eq!(proj, before);
+    assert!(proj.validate().is_ok());
+    assert!(hist.redo(&mut proj).unwrap());
+    assert_eq!(proj, after);
+    assert!(proj.validate().is_ok());
+
+    // Clips too short to keep >= 80ms each after creating an >= 80ms transition fail cleanly.
+    let mut short_proj = Project::new("too-short");
+    let mut short_hist = History::new();
+    let tiny = sample_video_audio_asset("tiny", 0.10);
+    short_hist
+        .execute(&mut short_proj, Box::new(ImportMedia::new(tiny.clone())))
+        .unwrap();
+    let sv1 = short_proj.timeline.video_tracks[0].id;
+    let sa = Clip::new(
+        tiny.id,
+        StreamIndex(0),
+        Time::ZERO,
+        Time::ZERO,
+        Time::from_millis(100),
+    );
+    let sb = Clip::new(
+        tiny.id,
+        StreamIndex(0),
+        Time::from_millis(100),
+        Time::ZERO,
+        Time::from_millis(100),
+    );
+    let sa_id = sa.id;
+    let sb_id = sb.id;
+    short_hist
+        .execute(
+            &mut short_proj,
+            Box::new(AddClips::new(vec![(sv1, sa), (sv1, sb)])),
+        )
+        .unwrap();
+    let short_err = short_hist
+        .execute(
+            &mut short_proj,
+            Box::new(AddTransition::new_auto_trim(
+                sv1,
+                sa_id,
+                sb_id,
+                TransitionKind::CrossDissolve,
+                Time::from_secs_f64(0.5),
+            )),
+        )
+        .unwrap_err();
+    assert!(matches!(short_err, EditError::InsufficientHandles));
+}
+
+#[test]
+fn add_transition_auto_trim_keeps_existing_handles_untouched() {
+    let mut proj = Project::new("auto-trim-existing");
+    let mut hist = History::new();
+    let asset = sample_video_audio_asset("long", 4.0);
+    hist.execute(&mut proj, Box::new(ImportMedia::new(asset.clone())))
+        .unwrap();
+    let v1 = proj.timeline.video_tracks[0].id;
+
+    // c_a has 2.0s tail handle, c_b has 1.0s head handle — plenty for a 0.5s transition.
+    let c_a = Clip::new(
+        asset.id,
+        StreamIndex(0),
+        Time::ZERO,
+        Time::ZERO,
+        Time::from_secs_f64(2.0),
+    );
+    let c_b = Clip::new(
+        asset.id,
+        StreamIndex(0),
+        Time::from_secs_f64(2.0),
+        Time::from_secs_f64(1.0),
+        Time::from_secs_f64(2.0),
+    );
+    let a_id = c_a.id;
+    let b_id = c_b.id;
+    hist.execute(
+        &mut proj,
+        Box::new(AddClips::new(vec![(v1, c_a), (v1, c_b)])),
+    )
+    .unwrap();
+
+    let before = proj.clone();
+    hist.execute(
+        &mut proj,
+        Box::new(AddTransition::new_auto_trim(
+            v1,
+            a_id,
+            b_id,
+            TransitionKind::DipToBlack,
+            Time::from_secs_f64(0.5),
+        )),
+    )
+    .unwrap();
+    let after = proj.clone();
+
+    assert!(proj.validate().is_ok());
+    let trk = &proj.timeline.video_tracks[0];
+    assert_eq!(trk.transitions.len(), 1);
+    assert_eq!(trk.transitions[0].duration, Time::from_secs_f64(0.5));
+    assert_eq!(trk.transitions[0].kind, TransitionKind::DipToBlack);
+
+    // Neither clip should be trimmed or shifted when handles already suffice.
+    assert_eq!(trk.clips[0].timeline_start, Time::ZERO);
+    assert_eq!(trk.clips[0].source_in, Time::ZERO);
+    assert_eq!(trk.clips[0].duration, Time::from_secs_f64(2.0));
+
+    assert_eq!(trk.clips[1].timeline_start, Time::from_secs_f64(2.0));
+    assert_eq!(trk.clips[1].source_in, Time::from_secs_f64(1.0));
+    assert_eq!(trk.clips[1].duration, Time::from_secs_f64(2.0));
+
+    assert!(hist.undo(&mut proj));
+    assert_eq!(proj, before);
+    assert!(hist.redo(&mut proj).unwrap());
+    assert_eq!(proj, after);
+}

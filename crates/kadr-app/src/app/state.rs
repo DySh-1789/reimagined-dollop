@@ -7,7 +7,7 @@ use crate::panels::scopes::ScopesState;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use egui::TextureHandle;
 use kadr_audio::WaveformCache;
-use kadr_core::{MarkerColor, MarkerId, MediaId, MemoryBudgetPreset, Project};
+use kadr_core::{ClipId, MarkerColor, MarkerId, MediaId, MemoryBudgetPreset, Project};
 use kadr_media::ProxyStatus;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -121,6 +121,7 @@ pub(super) struct MediaUiCaches {
     pub(super) proxy_statuses: HashMap<MediaId, ProxyStatus>,
     pub(super) waveforms: WaveformCache,
     pub(super) missing_media: HashSet<MediaId>,
+    pub(super) pending_audio_replace: Option<(ClipId, PathBuf)>,
 }
 
 impl MediaUiCaches {

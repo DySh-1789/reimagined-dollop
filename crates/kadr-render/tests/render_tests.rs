@@ -1987,3 +1987,135 @@ fn v061_crop_flip_order_darken_discard_and_transition_boundaries_gpu() {
         }
     }
 }
+
+#[test]
+fn v070_dual_pipeline_fast_path_routing_and_alpha_blending() {
+    let Some(ctx) = require_gpu() else {
+        return;
+    };
+    let (w, h) = (64u32, 64u32);
+    let mut comp = Compositor::new(ctx.clone(), w, h);
+
+    let make_solid = |rgba: [u8; 4]| VideoFrame {
+        frame_id: kadr_core::next_frame_id(),
+        width: w,
+        height: h,
+        pts: Time::ZERO,
+        format: PixelFormat::Rgba8,
+        color: ColorInfo::default(),
+        planes: vec![Plane {
+            data: rgba.repeat((w * h) as usize),
+            stride: w * 4,
+        }],
+    };
+    let blue = make_solid([0, 0, 255, 255]);
+    let red = make_solid([255, 0, 0, 255]);
+
+    // Two neutral layers (blue bg + 50% opacity red fg) must both route to fast_pipeline.
+    let (tex, _) = comp.render_to_preview(
+        w,
+        h,
+        &[
+            RenderLayer::Single(LayerClipInput {
+                frame: &blue,
+                transform: Transform::default(),
+                base_rotation_deg: 0,
+                opacity: 1.0,
+                color_adjust: (0.0, 1.0, 1.0),
+                effects: ClipEffectsParams::default(),
+            }),
+            RenderLayer::Single(LayerClipInput {
+                frame: &red,
+                transform: Transform::default(),
+                base_rotation_deg: 0,
+                opacity: 0.5,
+                color_adjust: (0.0, 1.0, 1.0),
+                effects: ClipEffectsParams::default(),
+            }),
+        ],
+    );
+    let px = readback_rgba8(&ctx, tex, w, h).unwrap();
+    assert_eq!(comp.fast_path_draws(), 2);
+    assert_eq!(comp.full_path_draws(), 0);
+    let mid = ((h / 2) * w + (w / 2)) as usize * 4;
+    // Linear 0.5 red + 0.5 blue -> sRGB ~(188, 0, 188)
+    assert!(
+        (px[mid] as i32 - 188).abs() <= 4
+            && px[mid + 1] <= 3
+            && (px[mid + 2] as i32 - 188).abs() <= 4,
+        "fast-path 50% alpha blend got {:?}",
+        &px[mid..mid + 4]
+    );
+
+    // Effect layer + transition must route to the full pipeline.
+    let _ = comp.render_to_preview(
+        w,
+        h,
+        &[
+            RenderLayer::Single(LayerClipInput {
+                frame: &blue,
+                transform: Transform::default(),
+                base_rotation_deg: 0,
+                opacity: 1.0,
+                color_adjust: (0.05, 1.0, 1.0),
+                effects: ClipEffectsParams::default(),
+            }),
+            RenderLayer::Transition {
+                left: LayerClipInput {
+                    frame: &red,
+                    transform: Transform::default(),
+                    base_rotation_deg: 0,
+                    opacity: 1.0,
+                    color_adjust: (0.0, 1.0, 1.0),
+                    effects: ClipEffectsParams::default(),
+                },
+                right: LayerClipInput {
+                    frame: &blue,
+                    transform: Transform::default(),
+                    base_rotation_deg: 0,
+                    opacity: 1.0,
+                    color_adjust: (0.0, 1.0, 1.0),
+                    effects: ClipEffectsParams::default(),
+                },
+                progress: 0.5,
+                kind: TransitionKind::CrossDissolve,
+            },
+        ],
+    );
+    assert_eq!(comp.fast_path_draws(), 2);
+    assert_eq!(comp.full_path_draws(), 2);
+
+    // Switching precision must rebuild fast_pipeline cleanly without validation errors.
+    comp.set_precision(CompositorPrecision::Compact8Unorm);
+    let (tex_c, _) = comp.render_to_preview(
+        w,
+        h,
+        &[
+            RenderLayer::Single(LayerClipInput {
+                frame: &blue,
+                transform: Transform::default(),
+                base_rotation_deg: 0,
+                opacity: 1.0,
+                color_adjust: (0.0, 1.0, 1.0),
+                effects: ClipEffectsParams::default(),
+            }),
+            RenderLayer::Single(LayerClipInput {
+                frame: &red,
+                transform: Transform::default(),
+                base_rotation_deg: 0,
+                opacity: 0.5,
+                color_adjust: (0.0, 1.0, 1.0),
+                effects: ClipEffectsParams::default(),
+            }),
+        ],
+    );
+    let px_c = readback_rgba8(&ctx, tex_c, w, h).unwrap();
+    assert_eq!(comp.fast_path_draws(), 4);
+    assert!(
+        (px_c[mid] as i32 - 188).abs() <= 6
+            && px_c[mid + 1] <= 3
+            && (px_c[mid + 2] as i32 - 188).abs() <= 6,
+        "compact fast-path 50% alpha blend got {:?}",
+        &px_c[mid..mid + 4]
+    );
+}

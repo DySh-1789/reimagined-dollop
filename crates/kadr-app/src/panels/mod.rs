@@ -140,6 +140,12 @@ pub enum AppAction {
     PasteAt(Option<Time>),
     DeleteSelected,
     RippleDeleteSelected,
+    RemoveAudioOnly(ClipId),
+    ReplaceClipAudioFromFile(ClipId),
+    ReplaceClipAudioWithAsset {
+        clip_id: ClipId,
+        media_id: MediaId,
+    },
     AddMarkerAt {
         time: Time,
         clip_id: Option<ClipId>,

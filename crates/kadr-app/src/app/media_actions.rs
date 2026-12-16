@@ -1,7 +1,7 @@
 use super::KadrApp;
 use crate::media_workers::ProxyWorkerEvent;
 use egui::{ColorImage, TextureOptions};
-use kadr_core::{ImportMedia, MediaAsset, MediaId, RelocateMedia};
+use kadr_core::{ClipId, ImportMedia, MediaAsset, MediaId, RelocateMedia};
 use kadr_media::{ProxyResolution, ProxyStatus, find_existing_proxy};
 use std::path::PathBuf;
 
@@ -88,14 +88,52 @@ impl KadrApp {
             .add_filter(
                 "Media Files",
                 &[
-                    "mp4", "mov", "mkv", "webm", "avi", "wav", "mp3", "aac", "flac", "png", "jpg",
-                    "jpeg", "webp", "bmp",
+                    "mp4", "mov", "mkv", "webm", "avi", "wav", "mp3", "aac", "flac", "ogg", "m4a",
+                    "opus", "png", "jpg", "jpeg", "webp", "bmp",
                 ],
             )
             .pick_files()
         {
             self.import_paths(ctx, &files);
         }
+    }
+
+    pub(super) fn open_replace_audio_dialog(&mut self, ctx: &egui::Context, clip_id: ClipId) {
+        let Some(path) = rfd::FileDialog::new()
+            .set_title(self.lang.t(
+                "Select replacement audio file",
+                "Выберите файл для замены звука",
+            ))
+            .add_filter(
+                "Audio / Video",
+                &[
+                    "mp3", "wav", "flac", "aac", "m4a", "ogg", "opus", "mp4", "mov", "mkv", "webm",
+                    "avi",
+                ],
+            )
+            .pick_file()
+        else {
+            return;
+        };
+
+        if let Some(existing_id) = self
+            .project
+            .media
+            .assets
+            .values()
+            .find(|a| a.path == path)
+            .map(|a| a.id)
+        {
+            self.replace_clip_audio_with_asset(clip_id, existing_id);
+            return;
+        }
+
+        self.media_caches.pending_audio_replace = Some((clip_id, path.clone()));
+        self.set_status(self.lang.t(
+            "Importing replacement audio...",
+            "Импорт нового аудиофайла...",
+        ));
+        self.media_workers.enqueue_import(ctx.clone(), path);
     }
 
     pub(super) fn relocate_asset(&mut self, ctx: &egui::Context, media_id: MediaId) {
@@ -261,10 +299,13 @@ impl KadrApp {
 
         let mut imported_count = 0usize;
         let mut last_imported_name = None;
+        let mut audio_replace_ready: Option<(ClipId, MediaId)> = None;
         while let Ok(res) = self.media_workers.try_recv_import() {
             match res {
                 Ok(asset) => {
                     let name = asset.name.clone();
+                    let imported_id = asset.id;
+                    let imported_path = asset.path.clone();
                     let asset_copy = asset.clone();
                     match self
                         .history
@@ -275,8 +316,21 @@ impl KadrApp {
                             self.spawn_asset_analysis(ctx.clone(), asset_copy);
                             imported_count += 1;
                             last_imported_name = Some(name);
+                            if let Some((target_clip, expected_path)) =
+                                &self.media_caches.pending_audio_replace
+                                && *expected_path == imported_path
+                            {
+                                audio_replace_ready = Some((*target_clip, imported_id));
+                                self.media_caches.pending_audio_replace = None;
+                            }
                         }
                         Err(e) => {
+                            if let Some((_, expected_path)) =
+                                &self.media_caches.pending_audio_replace
+                                && *expected_path == imported_path
+                            {
+                                self.media_caches.pending_audio_replace = None;
+                            }
                             self.set_status(format!(
                                 "{}: {e}",
                                 self.lang.t("Import blocked", "Импорт заблокирован")
@@ -285,6 +339,11 @@ impl KadrApp {
                     }
                 }
                 Err((path, err)) => {
+                    if let Some((_, expected_path)) = &self.media_caches.pending_audio_replace
+                        && *expected_path == path
+                    {
+                        self.media_caches.pending_audio_replace = None;
+                    }
                     self.set_status(format!(
                         "{} {}: {err}",
                         self.lang.t("Failed to import", "Не удалось импортировать"),
@@ -308,6 +367,9 @@ impl KadrApp {
                     self.lang.t("Imported files:", "Импортировано файлов:")
                 ));
             }
+        }
+        if let Some((target_clip, media_id)) = audio_replace_ready {
+            self.replace_clip_audio_with_asset(target_clip, media_id);
         }
         while let Ok(res) = self.media_workers.try_recv_relocate() {
             match res {

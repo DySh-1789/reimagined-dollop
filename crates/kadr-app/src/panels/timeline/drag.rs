@@ -1,10 +1,13 @@
 use super::TimelineCtx;
-use super::state::{ActiveTimelineDrag, TimelineViewState, TrackSlot};
+use super::state::{
+    AUDIO_GAIN_MAX_DB, AUDIO_GAIN_MIN_DB, ActiveTimelineDrag, TimelineViewState, TrackSlot,
+    max_audio_fade_for_clip,
+};
 use crate::panels::{AppAction, DragAssetPayload, DragTransitionPayload, EditTool};
 use egui::{Color32, CornerRadius, CursorIcon, PointerButton, Pos2, Rect, Stroke, Vec2};
 use kadr_core::{
-    AddTransition, Clip, ClipId, ClipMove, MoveClips, Project, RippleTrim, RollingEdit, SlideClip,
-    SlipClip, Time, TrackId, TrimClip, TrimEdge,
+    AddTransition, Clip, ClipId, ClipMove, ClipPropsSnapshot, MoveClips, Project, RippleTrim,
+    RollingEdit, SetClipProps, SlideClip, SlipClip, Time, TrackId, TrimClip, TrimEdge,
 };
 
 /// Computes the earliest timeline start across `group_ids` (plus linked siblings when `!unlinked`)
@@ -492,6 +495,212 @@ pub(super) fn handle_rolling_drag(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(super) fn handle_audio_fade_drag(
+    ui: &egui::Ui,
+    resp: &egui::Response,
+    track_id: TrackId,
+    clip: &Clip,
+    clip_rect: Rect,
+    is_fade_in: bool,
+    state: &mut TimelineViewState,
+    actions: &mut Vec<AppAction>,
+) {
+    let max_fade = max_audio_fade_for_clip(clip.duration);
+
+    if resp.double_clicked() {
+        state.active_drag = None;
+        let mut dsp = clip.audio_dsp();
+        let current = if is_fade_in {
+            dsp.fade_in
+        } else {
+            dsp.fade_out
+        };
+        if current != Time::ZERO {
+            if is_fade_in {
+                dsp.fade_in = Time::ZERO;
+            } else {
+                dsp.fade_out = Time::ZERO;
+            }
+            actions.push(AppAction::SetClipAudioDsp {
+                track_id,
+                clip_id: clip.id,
+                dsp,
+            });
+        }
+        return;
+    }
+
+    if resp.drag_started_by(PointerButton::Primary)
+        && state.pan_drag.is_none()
+        && state.hscroll_drag.is_none()
+    {
+        actions.push(AppAction::SelectClip(Some(clip.id)));
+        let dsp = clip.audio_dsp();
+        state.active_drag = Some(if is_fade_in {
+            ActiveTimelineDrag::FadeIn {
+                track_id,
+                clip_id: clip.id,
+                orig_fade: dsp.fade_in,
+                preview_fade: dsp.fade_in,
+            }
+        } else {
+            ActiveTimelineDrag::FadeOut {
+                track_id,
+                clip_id: clip.id,
+                orig_fade: dsp.fade_out,
+                preview_fade: dsp.fade_out,
+            }
+        });
+    }
+
+    let px_per_sec = state.px_per_sec.max(1.0);
+    if resp.dragged_by(PointerButton::Primary)
+        && let Some(ptr) = ui.ctx().pointer_interact_pos()
+    {
+        match &mut state.active_drag {
+            Some(ActiveTimelineDrag::FadeIn {
+                clip_id,
+                preview_fade,
+                ..
+            }) if is_fade_in && *clip_id == clip.id => {
+                let secs = ((ptr.x - clip_rect.left()) / px_per_sec).max(0.0) as f64;
+                *preview_fade = Time::from_secs_f64(secs).min(max_fade);
+            }
+            Some(ActiveTimelineDrag::FadeOut {
+                clip_id,
+                preview_fade,
+                ..
+            }) if !is_fade_in && *clip_id == clip.id => {
+                let secs = ((clip_rect.right() - ptr.x) / px_per_sec).max(0.0) as f64;
+                *preview_fade = Time::from_secs_f64(secs).min(max_fade);
+            }
+            _ => {}
+        }
+    }
+
+    if resp.drag_stopped_by(PointerButton::Primary) {
+        match state.active_drag.take() {
+            Some(ActiveTimelineDrag::FadeIn {
+                track_id: tid,
+                clip_id,
+                orig_fade,
+                preview_fade,
+            }) if is_fade_in && clip_id == clip.id => {
+                if preview_fade != orig_fade {
+                    let mut dsp = clip.audio_dsp();
+                    dsp.fade_in = preview_fade;
+                    actions.push(AppAction::SetClipAudioDsp {
+                        track_id: tid,
+                        clip_id,
+                        dsp,
+                    });
+                }
+            }
+            Some(ActiveTimelineDrag::FadeOut {
+                track_id: tid,
+                clip_id,
+                orig_fade,
+                preview_fade,
+            }) if !is_fade_in && clip_id == clip.id => {
+                if preview_fade != orig_fade {
+                    let mut dsp = clip.audio_dsp();
+                    dsp.fade_out = preview_fade;
+                    actions.push(AppAction::SetClipAudioDsp {
+                        track_id: tid,
+                        clip_id,
+                        dsp,
+                    });
+                }
+            }
+            other => {
+                state.active_drag = other;
+            }
+        }
+    }
+}
+
+pub(super) fn handle_audio_volume_drag(
+    ui: &egui::Ui,
+    resp: &egui::Response,
+    clip: &Clip,
+    default_y: f32,
+    state: &mut TimelineViewState,
+    actions: &mut Vec<AppAction>,
+) {
+    if resp.double_clicked() {
+        state.active_drag = None;
+        if clip.audio.gain_db.abs() > 1e-4 {
+            let mut snap = ClipPropsSnapshot::from_clip(clip);
+            snap.audio.gain_db = 0.0;
+            actions.push(AppAction::ExecuteCommand(Box::new(SetClipProps::new(
+                clip.id, snap, None,
+            ))));
+        }
+        return;
+    }
+
+    if resp.drag_started_by(PointerButton::Primary)
+        && state.pan_drag.is_none()
+        && state.hscroll_drag.is_none()
+    {
+        let start_y = resp
+            .interact_pointer_pos()
+            .map(|p| p.y)
+            .unwrap_or(default_y);
+        actions.push(AppAction::SelectClip(Some(clip.id)));
+        state.active_drag = Some(ActiveTimelineDrag::VolumeDrag {
+            clip_id: clip.id,
+            orig_gain_db: clip.audio.gain_db,
+            preview_gain_db: clip.audio.gain_db,
+            start_y,
+        });
+    }
+
+    if resp.dragged_by(PointerButton::Primary)
+        && let Some(ActiveTimelineDrag::VolumeDrag {
+            clip_id,
+            orig_gain_db,
+            preview_gain_db,
+            start_y,
+        }) = &mut state.active_drag
+        && *clip_id == clip.id
+        && let Some(ptr) = ui.ctx().pointer_interact_pos()
+    {
+        let fine = ui.input(|i| i.modifiers.shift);
+        let db_per_px = if fine { 0.08 } else { 0.35 };
+        let dy = ptr.y - *start_y;
+        let mut next_db =
+            (*orig_gain_db - dy * db_per_px).clamp(AUDIO_GAIN_MIN_DB, AUDIO_GAIN_MAX_DB);
+        if !fine && next_db.abs() < 0.3 {
+            next_db = 0.0;
+        }
+        *preview_gain_db = next_db;
+    }
+
+    if resp.drag_stopped_by(PointerButton::Primary) {
+        match state.active_drag.take() {
+            Some(ActiveTimelineDrag::VolumeDrag {
+                clip_id,
+                orig_gain_db,
+                preview_gain_db,
+                ..
+            }) if clip_id == clip.id => {
+                if (preview_gain_db - orig_gain_db).abs() > 1e-4 {
+                    let mut snap = ClipPropsSnapshot::from_clip(clip);
+                    snap.audio.gain_db = preview_gain_db;
+                    actions.push(AppAction::ExecuteCommand(Box::new(SetClipProps::new(
+                        clip_id, snap, None,
+                    ))));
+                }
+            }
+            other => {
+                state.active_drag = other;
+            }
+        }
+    }
+}
+
 pub(super) fn handle_external_drops(
     ui: &egui::Ui,
     painter: &egui::Painter,
@@ -559,33 +768,49 @@ pub(super) fn handle_external_drops(
                 }
             }
             if let Some((_, idx, jx)) = best {
-                painter.rect_filled(
-                    Rect::from_center_size(
-                        Pos2::new(jx, slot.rect.center().y),
-                        Vec2::new(24.0, slot.rect.height() - 10.0),
-                    ),
-                    CornerRadius::same(4),
-                    Color32::from_rgba_unmultiplied(250, 204, 21, 140),
-                );
+                let min_clip_dur = Time::from_millis(160);
+                let left = &trk.clips[idx];
+                let right = &trk.clips[idx + 1];
+                let has_existing_handles =
+                    trk.max_transition_duration(idx, &project.media).is_some();
+                let can_auto_trim = !slot.locked
+                    && (has_existing_handles
+                        || (left.duration >= min_clip_dur && right.duration >= min_clip_dur));
+                if can_auto_trim {
+                    painter.rect_filled(
+                        Rect::from_center_size(
+                            Pos2::new(jx, slot.rect.center().y),
+                            Vec2::new(24.0, slot.rect.height() - 10.0),
+                        ),
+                        CornerRadius::same(4),
+                        Color32::from_rgba_unmultiplied(250, 204, 21, 140),
+                    );
+                }
                 if released
                     && let Some(payload) =
                         egui::DragAndDrop::take_payload::<DragTransitionPayload>(ui.ctx())
                 {
-                    let left_id = trk.clips[idx].id;
-                    let right_id = trk.clips[idx + 1].id;
-                    if trk.max_transition_duration(idx, &project.media).is_some() {
-                        actions.push(AppAction::ExecuteCommand(Box::new(AddTransition::new(
-                            trk.id,
-                            left_id,
-                            right_id,
-                            payload.0,
-                            Time::from_secs_f64(0.5),
-                        ))));
+                    let left_id = left.id;
+                    let right_id = right.id;
+                    if can_auto_trim {
+                        actions.push(AppAction::ExecuteCommand(Box::new(
+                            AddTransition::new_auto_trim(
+                                slot.id,
+                                left_id,
+                                right_id,
+                                payload.0,
+                                Time::from_secs_f64(0.5),
+                            ),
+                        )));
+                    } else if slot.locked {
+                        actions.push(AppAction::SetStatus(
+                            lang.t("Track is locked", "Дорожка заблокирована").into(),
+                        ));
                     } else {
                         actions.push(AppAction::SetStatus(
                             lang.t(
-                                "Insufficient clip handles for transition — trim edges inward first",
-                                "Нет запаса кадров для перехода — слегка подрежьте края клипов на стыке",
+                                "Clips are too short for a transition (need at least 0.16s each)",
+                                "Клипы слишком короткие для перехода (нужно минимум 0.16с каждый)",
                             )
                             .into(),
                         ));

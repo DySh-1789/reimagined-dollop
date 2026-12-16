@@ -199,10 +199,16 @@ pub struct AiDialogState {
     pub last_error: Option<String>,
     cancel_flag: Arc<AtomicBool>,
     audio_cancel_flag: Arc<AtomicBool>,
+    download_cancel_flag: Arc<AtomicBool>,
+    download_progress_bytes: Arc<AtomicU64>,
     result_rx: Option<Receiver<Result<Vec<CaptionCue>, String>>>,
     worker_handle: Option<std::thread::JoinHandle<()>>,
     audio_rx: Option<Receiver<Result<AudioJobResult, String>>>,
     audio_handle: Option<std::thread::JoinHandle<()>>,
+    download_rx: Option<Receiver<Result<PathBuf, String>>>,
+    download_handle: Option<std::thread::JoinHandle<()>>,
+    was_open: bool,
+    cached_model_ready: bool,
 }
 
 impl Default for AiDialogState {
@@ -211,15 +217,27 @@ impl Default for AiDialogState {
     }
 }
 
+impl Drop for AiDialogState {
+    fn drop(&mut self) {
+        self.cancel_and_join();
+    }
+}
+
 impl AiDialogState {
     pub fn new() -> Self {
+        let default_model = WhisperModel::default();
+        let initial_cached = find_cached_whisper_model(default_model);
+        let cached_model_ready = initial_cached.is_some();
+        let initial_model_path = initial_cached
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
         Self {
             open: false,
-            whisper_model: WhisperModel::default(),
+            whisper_model: default_model,
             whisper_lang: WhisperLanguage::default(),
             device: AiDevice::default(),
             whisper_bin_path: detect_whisper_binary(),
-            whisper_model_path: String::new(),
+            whisper_model_path: initial_model_path,
             bg_model: BgRemovalModel::default(),
             bg_model_path: String::new(),
             loudness_target: LoudnessTarget::default(),
@@ -230,10 +248,16 @@ impl AiDialogState {
             last_error: None,
             cancel_flag: Arc::new(AtomicBool::new(false)),
             audio_cancel_flag: Arc::new(AtomicBool::new(false)),
+            download_cancel_flag: Arc::new(AtomicBool::new(false)),
+            download_progress_bytes: Arc::new(AtomicU64::new(0)),
             result_rx: None,
             worker_handle: None,
             audio_rx: None,
             audio_handle: None,
+            download_rx: None,
+            download_handle: None,
+            was_open: false,
+            cached_model_ready,
         }
     }
 
@@ -245,6 +269,12 @@ impl AiDialogState {
 
     pub fn is_audio_running(&self) -> bool {
         self.audio_handle.as_ref().is_some_and(|h| !h.is_finished())
+    }
+
+    pub fn is_downloading(&self) -> bool {
+        self.download_handle
+            .as_ref()
+            .is_some_and(|h| !h.is_finished())
     }
 
     pub fn cancel_whisper_and_join(&mut self) {
@@ -263,9 +293,19 @@ impl AiDialogState {
         }
     }
 
+    pub fn cancel_download_and_join(&mut self) {
+        self.download_cancel_flag.store(true, Ordering::Release);
+        self.download_rx = None;
+        if let Some(handle) = self.download_handle.take() {
+            let _ = handle.join();
+        }
+        self.download_progress_bytes.store(0, Ordering::Relaxed);
+    }
+
     pub fn cancel_and_join(&mut self) {
         self.cancel_whisper_and_join();
         self.cancel_audio_and_join();
+        self.cancel_download_and_join();
     }
 
     pub fn reset_for_project(&mut self) {
@@ -391,6 +431,102 @@ impl AiDialogState {
                     self.last_error = Some(err.clone());
                     actions.push(AiDialogAction::Status(err));
                 }
+            }
+        }
+
+        // Poll background Whisper model download worker
+        let mut download_res: Option<Result<PathBuf, String>> = None;
+        if let Some(rx) = &self.download_rx
+            && let Ok(res) = rx.try_recv()
+        {
+            download_res = Some(res);
+        }
+        if download_res.is_none()
+            && self
+                .download_handle
+                .as_ref()
+                .is_some_and(std::thread::JoinHandle::is_finished)
+        {
+            if let Some(handle) = self.download_handle.take() {
+                let _ = handle.join();
+            }
+            if let Some(rx) = self.download_rx.take()
+                && let Ok(res) = rx.try_recv()
+            {
+                download_res = Some(res);
+            }
+        }
+        if let Some(res) = download_res {
+            self.download_rx = None;
+            if let Some(handle) = self.download_handle.take() {
+                let _ = handle.join();
+            }
+            self.download_progress_bytes.store(0, Ordering::Relaxed);
+            match res {
+                Ok(path) => {
+                    self.whisper_model_path = path.to_string_lossy().into_owned();
+                    self.cached_model_ready =
+                        find_cached_whisper_model(self.whisper_model).is_some();
+                    self.last_error = None;
+                    let msg = format!(
+                        "{}: {}",
+                        lang.t("Model downloaded", "Модель скачана"),
+                        path.display()
+                    );
+                    self.last_status = Some(msg.clone());
+                    actions.push(AiDialogAction::Status(msg));
+                }
+                Err(err) => {
+                    self.last_status = None;
+                    self.last_error = Some(err.clone());
+                    actions.push(AiDialogAction::Status(err));
+                }
+            }
+        }
+    }
+
+    fn start_model_download(&mut self, ctx: egui::Context, model: WhisperModel, lang: Language) {
+        if self.is_downloading() {
+            return;
+        }
+        self.cancel_download_and_join();
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let progress = Arc::new(AtomicU64::new(0));
+        self.download_cancel_flag = Arc::clone(&cancel);
+        self.download_progress_bytes = Arc::clone(&progress);
+
+        let (tx, rx) = bounded(1);
+        self.download_rx = Some(rx);
+        self.last_error = None;
+        self.last_status = Some(format!(
+            "{} ({})...",
+            lang.t("Downloading Whisper model", "Загрузка модели Whisper"),
+            model.suggested_filename()
+        ));
+
+        let spawn_res = std::thread::Builder::new()
+            .name("kadr-whisper-download".to_string())
+            .spawn(move || {
+                let res = run_model_download(model, &cancel, &progress, lang);
+                let _ = tx.send(res);
+                ctx.request_repaint();
+            });
+
+        match spawn_res {
+            Ok(handle) => {
+                self.download_handle = Some(handle);
+            }
+            Err(e) => {
+                self.download_rx = None;
+                self.last_status = None;
+                self.last_error = Some(format!(
+                    "{}: {e}",
+                    lang.t(
+                        "Failed to start model download thread",
+                        "Не удалось запустить поток загрузки модели"
+                    )
+                ));
             }
         }
     }
@@ -627,17 +763,25 @@ impl AiDialogState {
 
         let is_running = self.is_running();
         let audio_running = self.is_audio_running();
-        if is_running || audio_running {
+        let is_downloading = self.is_downloading();
+        if is_running || audio_running || is_downloading {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
 
         if !self.open {
+            self.was_open = false;
             return actions;
+        }
+        if !self.was_open {
+            self.was_open = true;
+            self.cached_model_ready = find_cached_whisper_model(self.whisper_model).is_some();
         }
 
         let mut window_open = self.open;
         let mut trigger_whisper = false;
         let mut trigger_cancel = false;
+        let mut trigger_download = false;
+        let mut trigger_cancel_download = false;
         let mut trigger_loudness = false;
         let mut trigger_silence = false;
 
@@ -793,18 +937,69 @@ impl AiDialogState {
                                 .spacing([10.0, 6.0])
                                 .show(ui, |ui| {
                                     ui.label(lang.t("Whisper Model:", "Модель Whisper:"));
-                                    egui::ComboBox::from_id_salt("ai_whisper_model")
-                                        .selected_text(self.whisper_model.label(lang))
-                                        .width(260.0)
-                                        .show_ui(ui, |ui| {
-                                            for m in WhisperModel::ALL {
-                                                ui.selectable_value(
-                                                    &mut self.whisper_model,
-                                                    m,
-                                                    m.label(lang),
+                                    ui.horizontal(|ui| {
+                                        let prev_model = self.whisper_model;
+                                        ui.add_enabled_ui(!is_downloading, |ui| {
+                                            egui::ComboBox::from_id_salt("ai_whisper_model")
+                                                .selected_text(self.whisper_model.label(lang))
+                                                .width(195.0)
+                                                .show_ui(ui, |ui| {
+                                                    for m in WhisperModel::ALL {
+                                                        ui.selectable_value(
+                                                            &mut self.whisper_model,
+                                                            m,
+                                                            m.label(lang),
+                                                        );
+                                                    }
+                                                });
+                                        });
+                                        if self.whisper_model != prev_model {
+                                            let cached =
+                                                find_cached_whisper_model(self.whisper_model);
+                                            self.cached_model_ready = cached.is_some();
+                                            let cur_trimmed = self.whisper_model_path.trim();
+                                            let in_default_dir = !cur_trimmed.is_empty()
+                                                && Path::new(cur_trimmed)
+                                                    .starts_with(default_whisper_models_dir());
+                                            if cur_trimmed.is_empty() || in_default_dir {
+                                                self.whisper_model_path = cached
+                                                    .map(|p| p.to_string_lossy().into_owned())
+                                                    .unwrap_or_default();
+                                            }
+                                        }
+                                        if is_downloading {
+                                            ui.spinner();
+                                            let mb = self
+                                                .download_progress_bytes
+                                                .load(Ordering::Relaxed)
+                                                as f64
+                                                / (1024.0 * 1024.0);
+                                            ui.label(format!("{mb:.1} MB"));
+                                            if ui.button(lang.t("Cancel", "Отмена")).clicked() {
+                                                trigger_cancel_download = true;
+                                            }
+                                        } else {
+                                            let cached_ready = self.cached_model_ready;
+                                            if ui
+                                                .button(lang.t(
+                                                    "Download Model",
+                                                    "Скачать модель",
+                                                ))
+                                                .on_hover_text(whisper_model_download_url(
+                                                    self.whisper_model,
+                                                ))
+                                                .clicked()
+                                            {
+                                                trigger_download = true;
+                                            }
+                                            if cached_ready {
+                                                ui.colored_label(
+                                                    Color32::from_rgb(74, 222, 128),
+                                                    lang.t("Ready", "Готово"),
                                                 );
                                             }
-                                        });
+                                        }
+                                    });
                                     ui.end_row();
 
                                     ui.label(lang.t("Language:", "Язык:"));
@@ -908,10 +1103,13 @@ impl AiDialogState {
                                     trigger_cancel = true;
                                 }
                             } else if ui
-                                .button(lang.t(
-                                    "Generate Subtitles (Whisper)",
-                                    "Сгенерировать субтитры (Whisper)",
-                                ))
+                                .add_enabled(
+                                    !is_downloading,
+                                    egui::Button::new(lang.t(
+                                        "Generate Subtitles (Whisper)",
+                                        "Сгенерировать субтитры (Whisper)",
+                                    )),
+                                )
                                 .clicked()
                             {
                                 trigger_whisper = true;
@@ -929,7 +1127,10 @@ impl AiDialogState {
                         ui.separator();
 
                         // --- Background Removal Preset Section ---
-                        ui.strong(lang.t("Background Removal", "Удаление фона"));
+                        ui.strong(lang.t(
+                            "Background Removal (Preview / Coming Soon)",
+                            "Удаление фона (скоро)",
+                        ));
                         ui.add_space(4.0);
                         egui::Grid::new("ai_bg_grid")
                             .num_columns(2)
@@ -1170,6 +1371,18 @@ impl AiDialogState {
             );
         }
 
+        if trigger_cancel_download {
+            self.download_cancel_flag.store(true, Ordering::Release);
+            self.last_status = Some(
+                lang.t("Cancelling model download...", "Отмена загрузки модели...")
+                    .to_string(),
+            );
+        }
+
+        if trigger_download {
+            self.start_model_download(ctx.clone(), self.whisper_model, lang);
+        }
+
         if trigger_loudness
             && let Some(target) = resolve_selected_audio_target(project, primary_selected)
         {
@@ -1245,12 +1458,126 @@ fn resolve_source_media_path(
     project.media.assets.values().next().map(|a| a.path.clone())
 }
 
+pub fn default_whisper_models_dir() -> PathBuf {
+    if cfg!(target_os = "windows") {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA")
+            && !local.is_empty()
+        {
+            return PathBuf::from(local).join("kadr").join("models");
+        }
+        if let Some(profile) = std::env::var_os("USERPROFILE")
+            && !profile.is_empty()
+        {
+            return PathBuf::from(profile).join("kadr").join("models");
+        }
+        return std::env::temp_dir().join("kadr_models");
+    }
+    if cfg!(target_os = "macos") {
+        if let Some(home) = std::env::var_os("HOME")
+            && !home.is_empty()
+        {
+            return PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("kadr")
+                .join("models");
+        }
+        return std::env::temp_dir().join("kadr_models");
+    }
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME")
+        && !xdg.is_empty()
+    {
+        return PathBuf::from(xdg).join("kadr").join("models");
+    }
+    if let Some(home) = std::env::var_os("HOME")
+        && !home.is_empty()
+    {
+        return PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("kadr")
+            .join("models");
+    }
+    std::env::temp_dir().join("kadr_models")
+}
+
+pub fn whisper_model_download_url(model: WhisperModel) -> String {
+    format!(
+        "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/{}",
+        model.suggested_filename()
+    )
+}
+
+fn find_cached_whisper_model(model: WhisperModel) -> Option<PathBuf> {
+    let path = default_whisper_models_dir().join(model.suggested_filename());
+    if path.is_file() && std::fs::metadata(&path).is_ok_and(|m| m.len() > 0) {
+        Some(path)
+    } else {
+        None
+    }
+}
+
 fn detect_whisper_binary() -> String {
     let candidates: &[&str] = if cfg!(windows) {
         &["whisper-cli.exe", "whisper.exe"]
     } else {
         &["whisper-cli", "whisper"]
     };
+
+    // Check kadr's own local bin folder first
+    let mut local_bin_dirs: Vec<PathBuf> = Vec::new();
+    if cfg!(target_os = "windows") {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA")
+            && !local.is_empty()
+        {
+            local_bin_dirs.push(PathBuf::from(local).join("kadr").join("bin"));
+        }
+    } else if cfg!(target_os = "macos") {
+        if let Some(home) = std::env::var_os("HOME")
+            && !home.is_empty()
+        {
+            local_bin_dirs.push(
+                PathBuf::from(&home)
+                    .join("Library")
+                    .join("Application Support")
+                    .join("kadr")
+                    .join("bin"),
+            );
+            local_bin_dirs.push(
+                PathBuf::from(home)
+                    .join(".local")
+                    .join("share")
+                    .join("kadr")
+                    .join("bin"),
+            );
+        }
+    } else {
+        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME")
+            && !xdg.is_empty()
+        {
+            local_bin_dirs.push(PathBuf::from(xdg).join("kadr").join("bin"));
+        }
+        if let Some(home) = std::env::var_os("HOME")
+            && !home.is_empty()
+        {
+            local_bin_dirs.push(
+                PathBuf::from(home)
+                    .join(".local")
+                    .join("share")
+                    .join("kadr")
+                    .join("bin"),
+            );
+        }
+    }
+    for dir in local_bin_dirs {
+        for bin in candidates {
+            let full = dir.join(bin);
+            if full.is_file() {
+                return full.to_string_lossy().into_owned();
+            }
+        }
+    }
+
     if let Some(path_var) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_var) {
             for bin in candidates {
@@ -1452,4 +1779,191 @@ fn run_whisper_cli(
     })?;
 
     Ok(parse_srt(&srt_content))
+}
+
+struct PartFileGuard {
+    path: PathBuf,
+    keep: bool,
+}
+
+impl PartFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, keep: false }
+    }
+
+    fn disarm(&mut self) {
+        self.keep = true;
+    }
+}
+
+impl Drop for PartFileGuard {
+    fn drop(&mut self) {
+        if !self.keep {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn run_model_download(
+    model: WhisperModel,
+    cancel: &AtomicBool,
+    progress_bytes: &AtomicU64,
+    ui_lang: Language,
+) -> Result<PathBuf, String> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(ui_lang
+            .t("Model download cancelled", "Загрузка модели отменена")
+            .to_string());
+    }
+
+    let models_dir = default_whisper_models_dir();
+    std::fs::create_dir_all(&models_dir).map_err(|e| {
+        format!(
+            "{}: {e}",
+            ui_lang.t(
+                "Failed to create Whisper models directory",
+                "Не удалось создать папку для моделей Whisper"
+            )
+        )
+    })?;
+
+    let filename = model.suggested_filename();
+    let final_path = models_dir.join(filename);
+    let part_path = models_dir.join(format!("{filename}.part"));
+    let _ = std::fs::remove_file(&part_path);
+    let mut part_guard = PartFileGuard::new(part_path.clone());
+    let url = whisper_model_download_url(model);
+
+    let mut cmd = ProcessCommand::new("curl");
+    cmd.arg("-fL")
+        .arg("--connect-timeout")
+        .arg("20")
+        .arg("-sS")
+        .arg("-o")
+        .arg(&part_path)
+        .arg(&url)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let raw_child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Err(ui_lang
+                .t(
+                    "System 'curl' binary not found. Download the model manually via the Hugging Face link below.",
+                    "Системный 'curl' не найден. Скачайте модель вручную по ссылке Hugging Face ниже.",
+                )
+                .to_string());
+        }
+        Err(e) => {
+            return Err(format!(
+                "{}: {e}",
+                ui_lang.t("Failed to launch curl", "Не удалось запустить curl")
+            ));
+        }
+    };
+    let mut child = ChildGuard::new(raw_child);
+
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            child.kill_and_wait();
+            return Err(ui_lang
+                .t("Model download cancelled", "Загрузка модели отменена")
+                .to_string());
+        }
+        if let Ok(meta) = std::fs::metadata(&part_path) {
+            progress_bytes.store(meta.len(), Ordering::Relaxed);
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return Err(format!(
+                        "{} ({status})",
+                        ui_lang.t(
+                            "Model download failed (curl exited with error)",
+                            "Ошибка загрузки модели (curl завершился с ошибкой)"
+                        )
+                    ));
+                }
+                break;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(200)),
+            Err(e) => {
+                child.kill_and_wait();
+                return Err(format!(
+                    "{}: {e}",
+                    ui_lang.t("Error waiting for curl", "Ошибка ожидания curl")
+                ));
+            }
+        }
+    }
+
+    let size = std::fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
+    if size == 0 {
+        return Err(ui_lang
+            .t(
+                "Downloaded model file is empty",
+                "Скачанный файл модели пуст",
+            )
+            .to_string());
+    }
+    progress_bytes.store(size, Ordering::Relaxed);
+
+    if final_path.exists() {
+        let _ = std::fs::remove_file(&final_path);
+    }
+    std::fs::rename(&part_path, &final_path).map_err(|e| {
+        format!(
+            "{}: {e}",
+            ui_lang.t(
+                "Failed to finalize downloaded model file",
+                "Не удалось сохранить скачанный файл модели"
+            )
+        )
+    })?;
+    part_guard.disarm();
+    Ok(final_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn whisper_model_download_urls_match_expected_filenames() {
+        let expected = [
+            (
+                WhisperModel::Tiny,
+                "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.bin",
+            ),
+            (
+                WhisperModel::Base,
+                "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin",
+            ),
+            (
+                WhisperModel::Small,
+                "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin",
+            ),
+            (
+                WhisperModel::Medium,
+                "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-medium.bin",
+            ),
+        ];
+        for (model, url) in expected {
+            assert_eq!(whisper_model_download_url(model), url);
+        }
+    }
+
+    #[test]
+    fn default_whisper_models_dir_is_non_empty() {
+        let dir = default_whisper_models_dir();
+        assert!(!dir.as_os_str().is_empty());
+        assert!(dir.components().next().is_some());
+    }
 }

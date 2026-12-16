@@ -182,9 +182,64 @@ pub(super) fn show_clip_context_menu(
             ui.close();
         }
         ui.separator();
+        let has_audio_to_remove = trk_kind == TrackKind::Audio
+            || clip.link.is_some_and(|link| {
+                ctx.project
+                    .timeline
+                    .linked_clip_ids(link)
+                    .into_iter()
+                    .any(|(tid, _)| {
+                        ctx.project
+                            .timeline
+                            .find_track(tid)
+                            .is_some_and(|t| t.kind == TrackKind::Audio)
+                    })
+            });
+        if has_audio_to_remove
+            && ui
+                .button(lang.t("Remove Audio Only", "Удалить только звук"))
+                .clicked()
+        {
+            actions.push(AppAction::RemoveAudioOnly(clip.id));
+            ui.close();
+        }
+        if ui
+            .button(lang.t("Replace Audio from File...", "Заменить звук из файла..."))
+            .clicked()
+        {
+            actions.push(AppAction::ReplaceClipAudioFromFile(clip.id));
+            ui.close();
+        }
+        let mut audio_assets: Vec<_> = ctx
+            .project
+            .media
+            .assets
+            .values()
+            .filter(|a| a.audio.is_some())
+            .collect();
+        audio_assets.sort_by(|a, b| a.name.cmp(&b.name));
+        if !audio_assets.is_empty() {
+            ui.menu_button(
+                lang.t(
+                    "Replace Audio from Media Pool",
+                    "Заменить звук из медиатеки",
+                ),
+                |ui| {
+                    for asset in audio_assets {
+                        if ui.button(&asset.name).clicked() {
+                            actions.push(AppAction::ReplaceClipAudioWithAsset {
+                                clip_id: clip.id,
+                                media_id: asset.id,
+                            });
+                            ui.close();
+                        }
+                    }
+                },
+            );
+        }
         if clip.link.is_some() {
             if ui
-                .button(lang.t("Unlink Clips", "Развязать клипы"))
+                .button(lang.t("Detach Audio / Unlink", "Отделить звук / Развязать"))
                 .clicked()
             {
                 actions.push(AppAction::ExecuteCommand(Box::new(UnlinkClips::new(vec![

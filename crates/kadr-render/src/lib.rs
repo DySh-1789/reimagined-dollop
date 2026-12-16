@@ -4,7 +4,10 @@ pub mod effects;
 pub mod readback;
 pub mod upload;
 
-pub use compositor::{Compositor, CompositorPrecision, LayerClipInput, RenderLayer};
+pub use compositor::{
+    Compositor, CompositorPrecision, LayerClipInput, RenderLayer, clip_uses_fast_path,
+    layer_uses_fast_path,
+};
 pub use context::{GpuContext, RenderError, adapter_supports_rgba16float};
 pub use effects::EffectRegistry;
 pub use egui_wgpu::wgpu;

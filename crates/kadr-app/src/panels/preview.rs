@@ -7,7 +7,7 @@ use egui::{
 };
 use kadr_core::{
     ActiveVideoSource, Clip, ClipId, ClipPropsSnapshot, Project, SetClipProps, Time, TitleAlign,
-    TitleAnimation, TitleOverlay, TitlePreset, Transform,
+    TitleAnimation, TitleId, TitleOverlay, TitlePreset, Transform,
 };
 use kadr_playback::{PlaybackEngine, PlaybackState};
 
@@ -96,11 +96,21 @@ enum GizmoDrag {
 pub struct PreviewGizmoState {
     drag: Option<GizmoDrag>,
     next_merge_key: u64,
+    dragging_title: Option<(TitleId, f32, f32, Pos2)>,
+    editing_title_id: Option<TitleId>,
+    editing_title_buf: String,
+    editing_title_needs_focus: bool,
+    selected_title_hint: Option<TitleId>,
 }
 
 impl PreviewGizmoState {
     pub fn clear(&mut self) {
         self.drag = None;
+        self.dragging_title = None;
+        self.editing_title_id = None;
+        self.editing_title_buf.clear();
+        self.editing_title_needs_focus = false;
+        self.selected_title_hint = None;
     }
 
     fn alloc_merge_key(&mut self) -> u64 {
@@ -281,9 +291,248 @@ pub fn show(
     let playhead = playback.playhead();
     if video_rect.is_positive() {
         let clipped_painter = ui.painter().with_clip_rect(video_rect);
-        // Active Title Overlays with FadeInOut / SlideUp / Typewriter animation
-        for title in project.timeline.titles_at(playhead) {
-            draw_title_overlay(&clipped_painter, video_rect, seq_h, title, playhead);
+        let ui_enabled = ui.is_enabled();
+        let (primary_down, ptr_pos) = if ui_enabled {
+            ui.input(|i| {
+                (
+                    i.pointer.primary_down(),
+                    i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()),
+                )
+            })
+        } else {
+            (false, None)
+        };
+
+        if selected_clip.is_some()
+            && gizmo_state.dragging_title.is_none()
+            && gizmo_state.editing_title_id.is_none()
+        {
+            gizmo_state.selected_title_hint = None;
+        }
+        let active_titles = project.timeline.titles_at(playhead);
+        if !ui_enabled {
+            gizmo_state.dragging_title = None;
+        } else if let Some((drag_id, ..)) = gizmo_state.dragging_title
+            && !active_titles.iter().any(|t| t.id == drag_id)
+        {
+            gizmo_state.dragging_title = None;
+        }
+        if let Some(edit_id) = gizmo_state.editing_title_id
+            && !active_titles.iter().any(|t| t.id == edit_id)
+        {
+            gizmo_state.editing_title_id = None;
+            gizmo_state.editing_title_buf.clear();
+            gizmo_state.editing_title_needs_focus = false;
+        }
+
+        // Active Title Overlays with FadeInOut / SlideUp / Typewriter animation + live drag preview
+        let mut drawn_titles: Vec<(&TitleOverlay, Rect)> = Vec::with_capacity(active_titles.len());
+        for &title in &active_titles {
+            let live_pos = if let Some((drag_id, orig_x, orig_y, grab_pos)) =
+                gizmo_state.dragging_title
+                && drag_id == title.id
+                && let Some(ptr) = ptr_pos
+            {
+                let dx = (ptr.x - grab_pos.x) / video_rect.width().max(1.0);
+                let dy = (ptr.y - grab_pos.y) / video_rect.height().max(1.0);
+                Some((
+                    (orig_x + dx).clamp(0.02, 0.98),
+                    (orig_y + dy).clamp(0.02, 0.98),
+                ))
+            } else {
+                None
+            };
+            let is_editing = gizmo_state.editing_title_id == Some(title.id);
+            if let Some(title_rect) = draw_title_overlay(
+                &clipped_painter,
+                video_rect,
+                seq_h,
+                title,
+                playhead,
+                live_pos,
+                is_editing,
+            ) {
+                drawn_titles.push((title, title_rect));
+            }
+        }
+
+        // Direct on-preview title interaction: click to select, drag to move, double-click to edit
+        let mut title_consumed_pointer = false;
+        if ui_enabled {
+            for &(title, title_rect) in drawn_titles.iter().rev() {
+                if gizmo_state.editing_title_id == Some(title.id) {
+                    title_consumed_pointer = true;
+                    continue;
+                }
+                let resp = ui.interact(
+                    title_rect,
+                    ui.make_persistent_id(("preview_title_hit", title.id.0)),
+                    Sense::click_and_drag(),
+                );
+                let is_dragging_this = gizmo_state
+                    .dragging_title
+                    .is_some_and(|(id, ..)| id == title.id);
+                let is_hovered = resp.hovered();
+                let is_selected =
+                    gizmo_state.selected_title_hint == Some(title.id) || is_dragging_this;
+
+                if is_hovered || is_dragging_this || resp.clicked() || resp.double_clicked() {
+                    title_consumed_pointer = true;
+                }
+                if is_dragging_this {
+                    ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+                } else if is_hovered {
+                    ui.ctx().set_cursor_icon(CursorIcon::Move);
+                }
+
+                if is_selected {
+                    clipped_painter.rect_stroke(
+                        title_rect.expand(2.0),
+                        CornerRadius::same(4),
+                        Stroke::new(1.5, theme::ACCENT_PURPLE),
+                        egui::StrokeKind::Outside,
+                    );
+                } else if is_hovered {
+                    clipped_painter.rect_stroke(
+                        title_rect.expand(2.0),
+                        CornerRadius::same(4),
+                        Stroke::new(1.0, Color32::from_rgba_unmultiplied(168, 85, 247, 180)),
+                        egui::StrokeKind::Outside,
+                    );
+                }
+
+                if resp.double_clicked() {
+                    gizmo_state.dragging_title = None;
+                    gizmo_state.drag = None;
+                    gizmo_state.editing_title_id = Some(title.id);
+                    gizmo_state.editing_title_buf = title.text.clone();
+                    gizmo_state.editing_title_needs_focus = true;
+                    gizmo_state.selected_title_hint = Some(title.id);
+                    actions.push(AppAction::SelectTitle(Some(title.id)));
+                } else if resp.drag_started_by(PointerButton::Primary)
+                    && let Some(grab_pos) = resp.interact_pointer_pos()
+                {
+                    gizmo_state.dragging_title =
+                        Some((title.id, title.pos_x, title.pos_y, grab_pos));
+                    gizmo_state.selected_title_hint = Some(title.id);
+                    gizmo_state.drag = None;
+                    actions.push(AppAction::SelectTitle(Some(title.id)));
+                } else if resp.clicked() {
+                    gizmo_state.selected_title_hint = Some(title.id);
+                    actions.push(AppAction::SelectTitle(Some(title.id)));
+                }
+
+                if is_dragging_this
+                    && (resp.drag_stopped_by(PointerButton::Primary) || !primary_down)
+                    && let Some((_, orig_x, orig_y, grab_pos)) = gizmo_state.dragging_title.take()
+                    && let Some(ptr) = ptr_pos
+                {
+                    let dx = (ptr.x - grab_pos.x) / video_rect.width().max(1.0);
+                    let dy = (ptr.y - grab_pos.y) / video_rect.height().max(1.0);
+                    let new_x = (orig_x + dx).clamp(0.02, 0.98);
+                    let new_y = (orig_y + dy).clamp(0.02, 0.98);
+                    if (new_x - title.pos_x).abs() > 1e-4 || (new_y - title.pos_y).abs() > 1e-4 {
+                        let mut updated = title.clone();
+                        updated.pos_x = new_x;
+                        updated.pos_y = new_y;
+                        actions.push(AppAction::UpdateTitle(updated));
+                    }
+                }
+            }
+        }
+
+        if ui_enabled
+            && !title_consumed_pointer
+            && gizmo_state.editing_title_id.is_none()
+            && ptr_pos.is_some_and(|p| video_rect.contains(p))
+            && ui.input(|i| i.pointer.primary_clicked())
+        {
+            gizmo_state.selected_title_hint = None;
+        }
+
+        // Inline floating text editor when double-clicking a title on the preview
+        if let Some(edit_id) = gizmo_state.editing_title_id {
+            if let Some((edit_title, edit_rect)) =
+                drawn_titles.iter().find(|(t, _)| t.id == edit_id)
+            {
+                title_consumed_pointer = true;
+                let editor_w = edit_rect
+                    .width()
+                    .clamp(210.0, (video_rect.width() - 16.0).max(210.0));
+                let min_x = video_rect.left() + 8.0;
+                let max_x = (video_rect.right() - editor_w - 8.0).max(min_x);
+                let area_x = edit_rect.left().clamp(min_x, max_x);
+                let min_y = video_rect.top() + 8.0;
+                let max_y = (video_rect.bottom() - 96.0).max(min_y);
+                let area_y = edit_rect.top().clamp(min_y, max_y);
+
+                let mut commit = false;
+                let mut cancel = false;
+                egui::Area::new(egui::Id::unique(("preview_title_inline_editor", edit_id.0)))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(Pos2::new(area_x, area_y))
+                    .show(ui.ctx(), |ui| {
+                        egui::Frame::NONE
+                            .fill(Color32::from_rgba_unmultiplied(15, 23, 42, 242))
+                            .stroke(Stroke::new(1.5, theme::ACCENT_PURPLE))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(egui::Margin::same(6))
+                            .show(ui, |ui| {
+                                ui.set_width(editor_w);
+                                let te_resp = ui.add(
+                                    egui::TextEdit::multiline(&mut gizmo_state.editing_title_buf)
+                                        .desired_rows(2)
+                                        .desired_width(editor_w)
+                                        .font(egui::TextStyle::Body),
+                                );
+                                if gizmo_state.editing_title_needs_focus {
+                                    te_resp.request_focus();
+                                    gizmo_state.editing_title_needs_focus = false;
+                                }
+                                let (ctrl_enter, esc) = ui.input(|i| {
+                                    (
+                                        (i.modifiers.ctrl || i.modifiers.command)
+                                            && i.key_pressed(egui::Key::Enter),
+                                        i.key_pressed(egui::Key::Escape),
+                                    )
+                                });
+                                if ctrl_enter {
+                                    commit = true;
+                                } else if esc {
+                                    cancel = true;
+                                }
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .small_button(lang.t("OK (Ctrl+Enter)", "ОК (Ctrl+Enter)"))
+                                        .clicked()
+                                    {
+                                        commit = true;
+                                    }
+                                    if ui.small_button(lang.t("Esc", "Отмена")).clicked() {
+                                        cancel = true;
+                                    }
+                                });
+                            });
+                    });
+
+                if commit {
+                    let mut updated = TitleOverlay::clone(edit_title);
+                    updated.text = gizmo_state.editing_title_buf.clone();
+                    actions.push(AppAction::UpdateTitle(updated));
+                    gizmo_state.editing_title_id = None;
+                    gizmo_state.editing_title_buf.clear();
+                    gizmo_state.editing_title_needs_focus = false;
+                } else if cancel {
+                    gizmo_state.editing_title_id = None;
+                    gizmo_state.editing_title_buf.clear();
+                    gizmo_state.editing_title_needs_focus = false;
+                }
+            } else {
+                gizmo_state.editing_title_id = None;
+                gizmo_state.editing_title_buf.clear();
+                gizmo_state.editing_title_needs_focus = false;
+            }
         }
 
         if let Some(caption_text) = active_caption {
@@ -318,6 +567,9 @@ pub fn show(
                 Color32::WHITE,
             );
         }
+        let allow_clip_gizmo_interact = !title_consumed_pointer
+            && gizmo_state.dragging_title.is_none()
+            && gizmo_state.editing_title_id.is_none();
         if *show_gizmos {
             handle_and_draw_gizmo(
                 ui,
@@ -327,6 +579,7 @@ pub fn show(
                 playhead,
                 selected_clip,
                 gizmo_state,
+                allow_clip_gizmo_interact,
                 actions,
             );
         } else {
@@ -590,10 +843,15 @@ fn draw_title_overlay(
     seq_h: f32,
     title: &TitleOverlay,
     playhead: Time,
-) {
+    pos_override: Option<(f32, f32)>,
+    hide_text: bool,
+) -> Option<Rect> {
+    if !video_rect.is_positive() {
+        return None;
+    }
     let raw = title.text.trim();
-    if raw.is_empty() || !video_rect.is_positive() {
-        return;
+    if raw.is_empty() && !hide_text {
+        return None;
     }
 
     let elapsed = (playhead - title.start).as_secs_f64().max(0.0) as f32;
@@ -602,34 +860,38 @@ fn draw_title_overlay(
 
     let mut alpha_mul = 1.0_f32;
     let mut y_offset_px = 0.0_f32;
-    let display_text: String = match title.animation {
-        TitleAnimation::None => raw.to_string(),
-        TitleAnimation::FadeInOut => {
-            let ramp = (dur * 0.25).clamp(0.05, 0.45);
-            let fade_in = (elapsed / ramp).clamp(0.0, 1.0);
-            let fade_out = (remaining / ramp).clamp(0.0, 1.0);
-            alpha_mul = fade_in.min(fade_out);
-            raw.to_string()
-        }
-        TitleAnimation::SlideUp => {
-            let ramp = (dur * 0.30).clamp(0.05, 0.45);
-            let p = (elapsed / ramp).clamp(0.0, 1.0);
-            let ease_out = 1.0 - (1.0 - p) * (1.0 - p);
-            alpha_mul = ease_out;
-            y_offset_px = (1.0 - ease_out) * (video_rect.height() * 0.08);
-            raw.to_string()
-        }
-        TitleAnimation::Typewriter => {
-            let reveal_dur = (dur * 0.75).clamp(0.2, 2.5);
-            let frac = (elapsed / reveal_dur).clamp(0.0, 1.0);
-            let total_chars = raw.chars().count();
-            let visible = ((total_chars as f32 * frac).ceil() as usize).clamp(1, total_chars);
-            raw.chars().take(visible).collect()
+    let display_text: String = if raw.is_empty() {
+        " ".to_string()
+    } else {
+        match title.animation {
+            TitleAnimation::None => raw.to_string(),
+            TitleAnimation::FadeInOut => {
+                let ramp = (dur * 0.25).clamp(0.05, 0.45);
+                let fade_in = (elapsed / ramp).clamp(0.0, 1.0);
+                let fade_out = (remaining / ramp).clamp(0.0, 1.0);
+                alpha_mul = fade_in.min(fade_out);
+                raw.to_string()
+            }
+            TitleAnimation::SlideUp => {
+                let ramp = (dur * 0.30).clamp(0.05, 0.45);
+                let p = (elapsed / ramp).clamp(0.0, 1.0);
+                let ease_out = 1.0 - (1.0 - p) * (1.0 - p);
+                alpha_mul = ease_out;
+                y_offset_px = (1.0 - ease_out) * (video_rect.height() * 0.08);
+                raw.to_string()
+            }
+            TitleAnimation::Typewriter => {
+                let reveal_dur = (dur * 0.75).clamp(0.2, 2.5);
+                let frac = (elapsed / reveal_dur).clamp(0.0, 1.0);
+                let total_chars = raw.chars().count();
+                let visible = ((total_chars as f32 * frac).ceil() as usize).clamp(1, total_chars);
+                raw.chars().take(visible).collect()
+            }
         }
     };
 
-    if alpha_mul <= 0.01 {
-        return;
+    if alpha_mul <= 0.01 && !hide_text && pos_override.is_none() {
+        return None;
     }
 
     let scale = video_rect.height() / seq_h.max(1.0);
@@ -651,9 +913,9 @@ fn draw_title_overlay(
     let galley = painter.layout(display_text.clone(), font.clone(), text_col, wrap_w);
     let text_size = galley.size();
 
-    let anchor_x = video_rect.left() + title.pos_x.clamp(0.0, 1.0) * video_rect.width();
-    let anchor_y =
-        video_rect.top() + title.pos_y.clamp(0.0, 1.0) * video_rect.height() + y_offset_px;
+    let (norm_x, norm_y) = pos_override.unwrap_or((title.pos_x, title.pos_y));
+    let anchor_x = video_rect.left() + norm_x.clamp(0.0, 1.0) * video_rect.width();
+    let anchor_y = video_rect.top() + norm_y.clamp(0.0, 1.0) * video_rect.height() + y_offset_px;
 
     let left_x = match title.align {
         TitleAlign::Left => anchor_x,
@@ -663,48 +925,54 @@ fn draw_title_overlay(
     let top_y = anchor_y - text_size.y * 0.5;
     let text_pos = Pos2::new(left_x, top_y);
 
-    if bg_alpha > 0 {
-        let pad = Vec2::new(
-            (font_px * 0.45).clamp(6.0, 18.0),
-            (font_px * 0.25).clamp(4.0, 12.0),
-        );
-        let bg_rect = Rect::from_min_size(text_pos - pad, text_size + pad * 2.0);
-        painter.rect_filled(
-            bg_rect,
-            CornerRadius::same(6),
-            Color32::from_rgba_unmultiplied(
-                title.bg_rgba[0],
-                title.bg_rgba[1],
-                title.bg_rgba[2],
-                bg_alpha,
-            ),
-        );
-    }
+    let pad = Vec2::new(
+        (font_px * 0.45).clamp(6.0, 18.0),
+        (font_px * 0.25).clamp(4.0, 12.0),
+    );
+    let bg_rect = Rect::from_min_size(text_pos - pad, text_size + pad * 2.0);
+    let hit_size = Vec2::new(bg_rect.width().max(48.0), bg_rect.height().max(24.0));
+    let title_rect = Rect::from_center_size(bg_rect.center(), hit_size);
 
-    let outline_px = (title.outline_px * scale).clamp(0.0, 6.0);
-    if outline_px >= 0.4 {
-        let outline_col = Color32::from_rgba_unmultiplied(0, 0, 0, (220.0 * alpha_mul) as u8);
-        let outline_galley =
-            painter.layout(display_text.clone(), font.clone(), outline_col, wrap_w);
-        for (ox, oy) in [
-            (-outline_px, 0.0),
-            (outline_px, 0.0),
-            (0.0, -outline_px),
-            (0.0, outline_px),
-        ] {
-            painter.galley(
-                text_pos + Vec2::new(ox, oy),
-                outline_galley.clone(),
-                outline_col,
+    if !hide_text && alpha_mul > 0.01 {
+        if bg_alpha > 0 {
+            painter.rect_filled(
+                bg_rect,
+                CornerRadius::same(6),
+                Color32::from_rgba_unmultiplied(
+                    title.bg_rgba[0],
+                    title.bg_rgba[1],
+                    title.bg_rgba[2],
+                    bg_alpha,
+                ),
             );
         }
+
+        let outline_px = (title.outline_px * scale).clamp(0.0, 6.0);
+        if outline_px >= 0.4 {
+            let outline_col = Color32::from_rgba_unmultiplied(0, 0, 0, (220.0 * alpha_mul) as u8);
+            let outline_galley = painter.layout(display_text, font, outline_col, wrap_w);
+            for (ox, oy) in [
+                (-outline_px, 0.0),
+                (outline_px, 0.0),
+                (0.0, -outline_px),
+                (0.0, outline_px),
+            ] {
+                painter.galley(
+                    text_pos + Vec2::new(ox, oy),
+                    outline_galley.clone(),
+                    outline_col,
+                );
+            }
+        }
+
+        // Faux-bold reinforcement when bold is enabled
+        if title.bold {
+            painter.galley(text_pos + Vec2::new(0.6, 0.0), galley.clone(), text_col);
+        }
+        painter.galley(text_pos, galley, text_col);
     }
 
-    // Faux-bold reinforcement when bold is enabled
-    if title.bold {
-        painter.galley(text_pos + Vec2::new(0.6, 0.0), galley.clone(), text_col);
-    }
-    painter.galley(text_pos, galley, text_col);
+    Some(title_rect)
 }
 
 fn draw_rule_of_thirds(painter: &egui::Painter, rect: Rect) {
@@ -804,6 +1072,7 @@ fn handle_and_draw_gizmo(
     playhead: Time,
     selected_clip: Option<ClipId>,
     state: &mut PreviewGizmoState,
+    allow_interact: bool,
     actions: &mut Vec<AppAction>,
 ) {
     // Only show gizmo when the selected clip is currently visible on a video track at playhead
@@ -876,14 +1145,17 @@ fn handle_and_draw_gizmo(
     }
     let rot_handle = top_mid + up_dir * 22.0;
 
-    // Interactive region covering the preview area + handle margin
-    let resp = ui.interact(
-        video_rect.expand(26.0),
-        ui.make_persistent_id("preview_transform_gizmo"),
-        Sense::click_and_drag(),
-    );
-
-    let enabled = ui.is_enabled();
+    let enabled = ui.is_enabled() && allow_interact;
+    // Interactive region covering the preview area + handle margin (skipped when a title owns pointer)
+    let resp = if enabled {
+        Some(ui.interact(
+            video_rect.expand(26.0),
+            ui.make_persistent_id("preview_transform_gizmo"),
+            Sense::click_and_drag(),
+        ))
+    } else {
+        None
+    };
     let (primary_down, shift_down, ptr_pos) = if enabled {
         ui.input(|i| {
             (
@@ -902,8 +1174,9 @@ fn handle_and_draw_gizmo(
 
     const HANDLE_HIT_R: f32 = 10.0;
     if enabled
-        && resp.drag_started_by(PointerButton::Primary)
-        && let Some(ptr) = resp.interact_pointer_pos()
+        && let Some(resp_ref) = &resp
+        && resp_ref.drag_started_by(PointerButton::Primary)
+        && let Some(ptr) = resp_ref.interact_pointer_pos()
     {
         if (ptr - rot_handle).length() <= HANDLE_HIT_R + 2.0 {
             let start_angle = (ptr.y - center.y).atan2(ptr.x - center.x);
@@ -945,7 +1218,8 @@ fn handle_and_draw_gizmo(
     let mut snap_guide_x: Option<f32> = None;
     let mut snap_guide_y: Option<f32> = None;
 
-    if resp.dragged_by(PointerButton::Primary)
+    if let Some(resp_ref) = &resp
+        && resp_ref.dragged_by(PointerButton::Primary)
         && let Some(ptr) = ptr_pos
         && let Some(drag) = &mut state.drag
     {
@@ -1063,7 +1337,7 @@ fn handle_and_draw_gizmo(
             ))));
         }
     } else if let Some(ptr) = ptr_pos
-        && resp.hovered()
+        && resp.as_ref().is_some_and(egui::Response::hovered)
     {
         if (ptr - rot_handle).length() <= HANDLE_HIT_R + 2.0 {
             ui.ctx().set_cursor_icon(CursorIcon::Grab);

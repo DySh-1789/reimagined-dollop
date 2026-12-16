@@ -10,6 +10,9 @@ pub(super) const TRIM_HANDLE_PX: f32 = 7.0;
 pub(super) const HSCROLL_H: f32 = 14.0;
 pub(super) const HSCROLL_ROW_H: f32 = HSCROLL_H + 4.0;
 pub(super) const HSCROLL_MIN_THUMB_W: f32 = 28.0;
+pub(super) const AUDIO_GAIN_MIN_DB: f32 = -48.0;
+pub(super) const AUDIO_GAIN_MAX_DB: f32 = 12.0;
+pub(super) const AUDIO_FADE_MAX_SECS: f64 = 5.0;
 
 #[derive(Clone, Debug)]
 pub(super) enum ActiveTimelineDrag {
@@ -56,6 +59,24 @@ pub(super) enum ActiveTimelineDrag {
         start: Pos2,
         current: Pos2,
         additive: bool,
+    },
+    FadeIn {
+        track_id: TrackId,
+        clip_id: ClipId,
+        orig_fade: Time,
+        preview_fade: Time,
+    },
+    FadeOut {
+        track_id: TrackId,
+        clip_id: ClipId,
+        orig_fade: Time,
+        preview_fade: Time,
+    },
+    VolumeDrag {
+        clip_id: ClipId,
+        orig_gain_db: f32,
+        preview_gain_db: f32,
+        start_y: f32,
     },
 }
 
@@ -130,6 +151,9 @@ impl TimelineViewState {
             | Some(ActiveTimelineDrag::Slide { snap_secs, .. }) => *snap_secs,
             Some(ActiveTimelineDrag::Slip { .. })
             | Some(ActiveTimelineDrag::Marquee { .. })
+            | Some(ActiveTimelineDrag::FadeIn { .. })
+            | Some(ActiveTimelineDrag::FadeOut { .. })
+            | Some(ActiveTimelineDrag::VolumeDrag { .. })
             | None => None,
         }
     }
@@ -139,7 +163,10 @@ impl TimelineViewState {
             Some(ActiveTimelineDrag::Move { clip_id, .. })
             | Some(ActiveTimelineDrag::Trim { clip_id, .. })
             | Some(ActiveTimelineDrag::Slip { clip_id, .. })
-            | Some(ActiveTimelineDrag::Slide { clip_id, .. }) => Some(*clip_id),
+            | Some(ActiveTimelineDrag::Slide { clip_id, .. })
+            | Some(ActiveTimelineDrag::FadeIn { clip_id, .. })
+            | Some(ActiveTimelineDrag::FadeOut { clip_id, .. })
+            | Some(ActiveTimelineDrag::VolumeDrag { clip_id, .. }) => Some(*clip_id),
             Some(ActiveTimelineDrag::Rolling { left_clip_id, .. }) => Some(*left_clip_id),
             Some(ActiveTimelineDrag::Marquee { .. }) | None => None,
         }
@@ -206,7 +233,10 @@ pub(super) fn update_pointer_and_pan_state(
             Some(ActiveTimelineDrag::Move { clip_id, .. })
             | Some(ActiveTimelineDrag::Trim { clip_id, .. })
             | Some(ActiveTimelineDrag::Slip { clip_id, .. })
-            | Some(ActiveTimelineDrag::Slide { clip_id, .. }) => {
+            | Some(ActiveTimelineDrag::Slide { clip_id, .. })
+            | Some(ActiveTimelineDrag::FadeIn { clip_id, .. })
+            | Some(ActiveTimelineDrag::FadeOut { clip_id, .. })
+            | Some(ActiveTimelineDrag::VolumeDrag { clip_id, .. }) => {
                 project.timeline.find_clip(*clip_id).is_some()
             }
             Some(ActiveTimelineDrag::Rolling {
@@ -347,4 +377,22 @@ pub(super) fn apply_timeline_wheel(
     }
 
     WheelAction::None
+}
+
+pub(super) fn max_audio_fade_for_clip(clip_dur: Time) -> Time {
+    Time((clip_dur.0 / 2).max(0)).min(Time::from_secs_f64(AUDIO_FADE_MAX_SECS))
+}
+
+/// Maps clip audio gain in dB (`-48.0..=+12.0`, with `0.0 dB` at 60% height from the bottom
+/// of the waveform band) to a screen-space `y` coordinate inside `clip_rect`.
+pub(super) fn audio_gain_db_to_y(gain_db: f32, clip_rect: Rect) -> f32 {
+    let y_top = (clip_rect.top() + 16.0).min(clip_rect.bottom() - 2.0);
+    let y_bot = (clip_rect.bottom() - 3.0).max(y_top);
+    let db = gain_db.clamp(AUDIO_GAIN_MIN_DB, AUDIO_GAIN_MAX_DB);
+    let norm = if db >= 0.0 {
+        0.60 + (db / AUDIO_GAIN_MAX_DB) * 0.40
+    } else {
+        0.60 * (1.0 + db / AUDIO_GAIN_MIN_DB.abs())
+    };
+    y_bot - norm.clamp(0.0, 1.0) * (y_bot - y_top)
 }

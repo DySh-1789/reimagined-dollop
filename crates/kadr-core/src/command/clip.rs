@@ -3,10 +3,10 @@ use super::{
     prune_invalid_transitions_on_track,
 };
 use crate::clip::{Clip, ClipAudio, ClipId, LinkId, Transform};
-use crate::media::MediaAsset;
+use crate::media::{MediaAsset, MediaId};
 use crate::project::Project;
 use crate::time::Time;
-use crate::timeline::TrackId;
+use crate::timeline::{TrackId, TrackKind};
 use crate::transition::Transition;
 use std::collections::{BTreeSet, HashMap};
 
@@ -1101,6 +1101,335 @@ impl Command for InsertFreezeFrame {
 
     fn label(&self) -> &str {
         "Insert Freeze Frame"
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RemoveAudioOnly (v0.6.3)
+// ---------------------------------------------------------------------------
+
+/// Removes only the audio clip associated with `clip_id` (or `clip_id` itself if it is an
+/// audio clip), keeping any linked video clip intact and clearing orphaned `LinkId`s.
+#[derive(Debug)]
+pub struct RemoveAudioOnly {
+    pub clip_id: ClipId,
+    prev_delta: Option<TimelineDelta>,
+}
+
+impl RemoveAudioOnly {
+    pub fn new(clip_id: ClipId) -> Self {
+        Self {
+            clip_id,
+            prev_delta: None,
+        }
+    }
+}
+
+impl Command for RemoveAudioOnly {
+    fn apply(&mut self, project: &mut Project) -> Result<(), EditError> {
+        let (trk_kind, clip_link) = {
+            let (trk, clip) = project
+                .timeline
+                .find_clip(self.clip_id)
+                .ok_or(EditError::ClipNotFound(self.clip_id))?;
+            (trk.kind, clip.link)
+        };
+
+        let mut audio_targets: Vec<ClipId> = Vec::new();
+        match trk_kind {
+            TrackKind::Audio => audio_targets.push(self.clip_id),
+            TrackKind::Video => {
+                if let Some(link) = clip_link {
+                    for (tid, cid) in project.timeline.linked_clip_ids(link) {
+                        if project
+                            .timeline
+                            .find_track(tid)
+                            .is_some_and(|t| t.kind == TrackKind::Audio)
+                            && !audio_targets.contains(&cid)
+                        {
+                            audio_targets.push(cid);
+                        }
+                    }
+                }
+            }
+        }
+
+        if audio_targets.is_empty() {
+            return Err(EditError::InvalidEdit("clip has no audio to remove"));
+        }
+
+        for &cid in &audio_targets {
+            if let Some((trk, _)) = project.timeline.find_clip(cid)
+                && trk.locked
+            {
+                return Err(EditError::TrackLocked(trk.id));
+            }
+        }
+
+        let backup = project.timeline.clone();
+
+        for trk in &mut project.timeline.audio_tracks {
+            if trk.clips.iter().any(|c| audio_targets.contains(&c.id)) {
+                trk.clips.retain(|c| !audio_targets.contains(&c.id));
+                trk.remove_broken_transitions();
+            }
+        }
+
+        // Clear link on any remaining lone clip that belonged to the same link group
+        if let Some(link) = clip_link {
+            let remaining = project.timeline.linked_clip_ids(link);
+            if remaining.len() == 1 {
+                let (rem_tid, rem_cid) = remaining[0];
+                if let Some(rem_trk) = project.timeline.find_track_mut(rem_tid)
+                    && !rem_trk.locked
+                    && let Some(rem_clip) = rem_trk.find_clip_mut(rem_cid)
+                {
+                    rem_clip.link = None;
+                }
+            }
+        }
+
+        project.timeline.prune_orphan_clip_markers();
+        if let Err(e) = project.timeline.validate(&project.media) {
+            project.timeline = backup;
+            return Err(e.into());
+        }
+        self.prev_delta = Some(TimelineDelta::from_diff(backup, &project.timeline));
+        Ok(())
+    }
+
+    fn revert(&mut self, project: &mut Project) {
+        if let Some(delta) = self.prev_delta.take() {
+            delta.restore(&mut project.timeline);
+        }
+    }
+
+    fn label(&self) -> &str {
+        "Remove Audio Only"
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ReplaceClipAudio (v0.6.3)
+// ---------------------------------------------------------------------------
+
+/// Replaces the audio source of an audio clip or of the audio clip linked to a video clip.
+/// If a video clip has no linked audio clip yet, attaches a new linked audio clip on the first
+/// free audio track (creating a new audio track if all existing tracks overlap).
+#[derive(Debug)]
+pub struct ReplaceClipAudio {
+    pub clip_id: ClipId,
+    pub new_media: MediaId,
+    pub preferred_track: Option<TrackId>,
+    pub resulting_audio_clip: Option<ClipId>,
+    created_track_id: Option<TrackId>,
+    prev_delta: Option<TimelineDelta>,
+}
+
+impl ReplaceClipAudio {
+    pub fn new(clip_id: ClipId, new_media: MediaId) -> Self {
+        Self {
+            clip_id,
+            new_media,
+            preferred_track: None,
+            resulting_audio_clip: None,
+            created_track_id: None,
+            prev_delta: None,
+        }
+    }
+}
+
+impl Command for ReplaceClipAudio {
+    fn apply(&mut self, project: &mut Project) -> Result<(), EditError> {
+        let asset = project
+            .media
+            .get(self.new_media)
+            .ok_or(EditError::MediaNotFound(self.new_media))?
+            .clone();
+        let audio_info = asset
+            .audio
+            .as_ref()
+            .ok_or(EditError::InvalidEdit("selected media has no audio stream"))?;
+        if asset.duration <= Time::ZERO {
+            return Err(EditError::InvalidEdit("audio asset has zero duration"));
+        }
+
+        let (trk_id, trk_kind, trk_locked, clip_start, clip_dur, clip_link) = {
+            let (trk, clip) = project
+                .timeline
+                .find_clip(self.clip_id)
+                .ok_or(EditError::ClipNotFound(self.clip_id))?;
+            (
+                trk.id,
+                trk.kind,
+                trk.locked,
+                clip.timeline_start,
+                clip.duration,
+                clip.link,
+            )
+        };
+
+        let min_dur = Time::from_millis(40).min(asset.duration);
+        let next_dur = clip_dur.min(asset.duration).max(min_dur);
+        let backup = project.timeline.clone();
+        self.created_track_id = None;
+
+        match trk_kind {
+            TrackKind::Audio => {
+                if trk_locked {
+                    return Err(EditError::TrackLocked(trk_id));
+                }
+                let trk = project
+                    .timeline
+                    .find_track_mut(trk_id)
+                    .ok_or(EditError::TrackNotFound(trk_id))?;
+                let c = trk
+                    .find_clip_mut(self.clip_id)
+                    .ok_or(EditError::ClipNotFound(self.clip_id))?;
+                c.source = self.new_media;
+                c.stream = audio_info.stream_index;
+                c.source_in = Time::ZERO;
+                c.duration = next_dur;
+                c.speed = crate::time::Rational::new(1, 1);
+                trk.sort_clips();
+                trk.remove_broken_transitions();
+                self.resulting_audio_clip = Some(self.clip_id);
+            }
+            TrackKind::Video => {
+                let linked_audio = clip_link.and_then(|link| {
+                    project
+                        .timeline
+                        .linked_clip_ids(link)
+                        .into_iter()
+                        .find(|(tid, _)| {
+                            project
+                                .timeline
+                                .find_track(*tid)
+                                .is_some_and(|t| t.kind == TrackKind::Audio)
+                        })
+                });
+
+                if let Some((a_trk_id, a_clip_id)) = linked_audio {
+                    let a_trk = project
+                        .timeline
+                        .find_track_mut(a_trk_id)
+                        .ok_or(EditError::TrackNotFound(a_trk_id))?;
+                    if a_trk.locked {
+                        return Err(EditError::TrackLocked(a_trk_id));
+                    }
+                    let c = a_trk
+                        .find_clip_mut(a_clip_id)
+                        .ok_or(EditError::ClipNotFound(a_clip_id))?;
+                    c.source = self.new_media;
+                    c.stream = audio_info.stream_index;
+                    c.source_in = Time::ZERO;
+                    c.duration = next_dur;
+                    c.speed = crate::time::Rational::new(1, 1);
+                    a_trk.sort_clips();
+                    a_trk.remove_broken_transitions();
+                    self.resulting_audio_clip = Some(a_clip_id);
+                } else {
+                    if trk_locked {
+                        return Err(EditError::TrackLocked(trk_id));
+                    }
+                    let track_is_free = |t: &crate::timeline::Track| -> bool {
+                        !t.locked
+                            && !t.clips.iter().any(|c| {
+                                !(clip_start + next_dur <= c.timeline_start
+                                    || clip_start >= c.timeline_end())
+                            })
+                    };
+                    let target_audio_trk_id = self
+                        .preferred_track
+                        .and_then(|pid| {
+                            project
+                                .timeline
+                                .audio_tracks
+                                .iter()
+                                .find(|t| t.id == pid && track_is_free(t))
+                                .map(|t| t.id)
+                        })
+                        .or_else(|| {
+                            project
+                                .timeline
+                                .audio_tracks
+                                .iter()
+                                .find(|t| track_is_free(t))
+                                .map(|t| t.id)
+                        });
+
+                    let a_trk_id = if let Some(id) = target_audio_trk_id {
+                        id
+                    } else {
+                        let name = format!("A{}", project.timeline.audio_tracks.len() + 1);
+                        let new_trk = crate::timeline::Track::new(name, TrackKind::Audio);
+                        let new_id = new_trk.id;
+                        project.timeline.audio_tracks.push(new_trk);
+                        self.created_track_id = Some(new_id);
+                        new_id
+                    };
+
+                    let link = clip_link.unwrap_or_else(LinkId::new);
+                    if let Some(v_trk) = project.timeline.find_track_mut(trk_id)
+                        && let Some(v_clip) = v_trk.find_clip_mut(self.clip_id)
+                    {
+                        v_clip.link = Some(link);
+                    }
+
+                    let mut new_audio = Clip::new(
+                        self.new_media,
+                        audio_info.stream_index,
+                        clip_start,
+                        Time::ZERO,
+                        next_dur,
+                    );
+                    if let Some(prev_id) = self.resulting_audio_clip {
+                        new_audio.id = prev_id;
+                    }
+                    new_audio.link = Some(link);
+                    let new_audio_id = new_audio.id;
+
+                    let a_trk = project
+                        .timeline
+                        .find_track_mut(a_trk_id)
+                        .ok_or(EditError::TrackNotFound(a_trk_id))?;
+                    a_trk.clips.push(new_audio);
+                    a_trk.sort_clips();
+                    self.resulting_audio_clip = Some(new_audio_id);
+                }
+            }
+        }
+
+        if let Err(e) = project.timeline.validate(&project.media) {
+            if let Some(tid) = self.created_track_id.take() {
+                project.timeline.audio_tracks.retain(|t| t.id != tid);
+            }
+            project.timeline = backup;
+            return Err(e.into());
+        }
+        self.prev_delta = Some(TimelineDelta::from_diff(backup, &project.timeline));
+        Ok(())
+    }
+
+    fn revert(&mut self, project: &mut Project) {
+        if let Some(tid) = self.created_track_id.take() {
+            project.timeline.audio_tracks.retain(|t| t.id != tid);
+        }
+        if let Some(delta) = self.prev_delta.take() {
+            delta.restore(&mut project.timeline);
+        }
+    }
+
+    fn label(&self) -> &str {
+        "Replace Clip Audio"
     }
 
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {

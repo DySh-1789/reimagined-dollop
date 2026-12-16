@@ -705,15 +705,49 @@ pub fn show(
     let mut default_easing =
         easing_from_u8(ui.ctx().data(|d| d.get_temp::<u8>(easing_id).unwrap_or(0)));
 
+    let linked_audio_target: Option<(TrackId, &kadr_core::Clip)> =
+        if trk.kind == kadr_core::TrackKind::Audio {
+            Some((track_id, clip))
+        } else {
+            clip.link.and_then(|link| {
+                project
+                    .timeline
+                    .linked_clip_ids(link)
+                    .into_iter()
+                    .find_map(|(tid, cid)| {
+                        project
+                            .timeline
+                            .find_track(tid)
+                            .filter(|t| t.kind == kadr_core::TrackKind::Audio)
+                            .and_then(|t| t.find_clip(cid).map(|c| (tid, c)))
+                    })
+            })
+        };
+
     let mut transform = clip.eval_transform(local_t);
     let mut opacity = clip.eval_opacity(local_t);
-    let mut audio = clip.audio;
-    audio.gain_db = clip.eval_gain_db(local_t);
     let (mut brightness, mut contrast, mut saturation) = clip.eval_color_adjust(local_t);
     let mut effects = clip.effects_params();
-    let mut dsp = clip.audio_dsp();
+
+    let (audio_target_track_id, audio_target_clip_id, audio_local_t, mut audio, mut dsp) =
+        if let Some((a_tid, a_clip)) = linked_audio_target {
+            let a_local =
+                Time((playhead.0 - a_clip.timeline_start.0).clamp(0, a_clip.duration.0.max(0)));
+            let mut a_props = a_clip.audio;
+            a_props.gain_db = a_clip.eval_gain_db(a_local);
+            (
+                Some(a_tid),
+                Some(a_clip.id),
+                a_local,
+                a_props,
+                a_clip.audio_dsp(),
+            )
+        } else {
+            (None, None, local_t, clip.audio, clip.audio_dsp())
+        };
 
     let mut changed = false;
+    let mut audio_props_changed = false;
     let mut reset_transform = false;
     let mut reset_color = false;
     let mut reset_audio = false;
@@ -1307,163 +1341,266 @@ pub fn show(
         }
 
         InspectorTab::Audio => {
-            let level_modified = audio.gain_db.abs() > 1e-3
-                || audio.pan.abs() > 1e-3
-                || !clip.keyframes.volume_db.is_empty();
-            if theme::section_card(
+            // Audio source management card: Replace Audio, Detach Audio, Remove Audio Only
+            theme::section_card(
                 ui,
-                lang.t("Volume & Pan", "Громкость и панорама"),
-                level_modified,
-                Some(lang.t("Reset volume & pan", "Сбросить громкость и панораму")),
+                lang.t("Clip Audio Track", "Аудиодорожка клипа"),
+                linked_audio_target.is_some(),
+                None,
                 |ui| {
-                    changed |= keyframed_slider_row(
-                        ui,
-                        clip,
-                        KeyframeParam::VolumeDb,
-                        local_t,
-                        default_easing,
-                        &mut audio.gain_db,
-                        -48.0..=12.0,
-                        0.0,
-                        lang.t("Gain (dB)", "Громк. (дБ)"),
-                        lang,
-                        actions,
-                    );
-                    changed |= slider_f32_reset(
-                        ui,
-                        &mut audio.pan,
-                        -1.0..=1.0,
-                        0.0,
-                        lang.t("Pan", "Панорама"),
-                        Some(2),
-                    );
-                },
-            ) {
-                audio.gain_db = 0.0;
-                audio.pan = 0.0;
-                reset_audio = true;
-                changed = true;
-                if !clip.keyframes.volume_db.is_empty() {
-                    actions.push(AppAction::ClearKeyframes {
-                        clip_id,
-                        param: KeyframeParam::VolumeDb,
+                    if let Some((a_tid, a_clip)) = linked_audio_target {
+                        let a_trk_name = project
+                            .timeline
+                            .find_track(a_tid)
+                            .map(|t| t.name.as_str())
+                            .unwrap_or("A");
+                        let a_asset_name = project
+                            .media
+                            .get(a_clip.source)
+                            .map(|a| a.name.as_str())
+                            .unwrap_or(lang.t("Unknown", "Неизвестно"));
+                        ui.label(
+                            RichText::new(format!("{a_trk_name} · {a_asset_name}"))
+                                .size(11.0)
+                                .color(theme::TEXT_MUTED),
+                        );
+                        ui.add_space(4.0);
+                    } else {
+                        ui.label(
+                            RichText::new(lang.t(
+                                "No audio attached to this video clip.",
+                                "У этого видеоклипа нет звука.",
+                            ))
+                            .size(11.0)
+                            .color(theme::TEXT_MUTED),
+                        );
+                        ui.add_space(4.0);
+                    }
+
+                    ui.horizontal_wrapped(|ui| {
+                        let replace_lbl = if linked_audio_target.is_some() {
+                            lang.t("Replace Audio...", "Заменить звук...")
+                        } else {
+                            lang.t("Add Audio...", "Добавить звук...")
+                        };
+                        if ui.small_button(replace_lbl).clicked() {
+                            actions.push(AppAction::ReplaceClipAudioFromFile(clip_id));
+                        }
+                        if linked_audio_target.is_some()
+                            && clip.link.is_some()
+                            && ui
+                                .small_button(lang.t("Detach Audio", "Отделить звук"))
+                                .clicked()
+                        {
+                            actions.push(AppAction::ExecuteCommand(Box::new(UnlinkClips::new(
+                                vec![clip_id],
+                            ))));
+                        }
+                        if linked_audio_target.is_some()
+                            && ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(lang.t("Remove Audio", "Удалить звук"))
+                                            .size(11.0)
+                                            .color(Color32::WHITE),
+                                    )
+                                    .fill(theme::ACCENT_RED)
+                                    .small(),
+                                )
+                                .clicked()
+                        {
+                            actions.push(AppAction::RemoveAudioOnly(clip_id));
+                        }
                     });
+
+                    let mut audio_assets: Vec<_> = project
+                        .media
+                        .assets
+                        .values()
+                        .filter(|a| a.audio.is_some())
+                        .collect();
+                    audio_assets.sort_by(|a, b| a.name.cmp(&b.name));
+                    if !audio_assets.is_empty() {
+                        ui.add_space(4.0);
+                        egui::ComboBox::from_id_salt(("insp_replace_audio_pool", clip_id))
+                            .width(190.0)
+                            .selected_text(
+                                lang.t("Replace from Media Pool...", "Заменить из медиатеки..."),
+                            )
+                            .show_ui(ui, |ui| {
+                                for asset in audio_assets {
+                                    if ui.selectable_label(false, &asset.name).clicked() {
+                                        actions.push(AppAction::ReplaceClipAudioWithAsset {
+                                            clip_id,
+                                            media_id: asset.id,
+                                        });
+                                    }
+                                }
+                            });
+                    }
+                },
+            );
+
+            if let Some((_, a_clip)) = linked_audio_target {
+                let a_clip_id = a_clip.id;
+                let level_modified = audio.gain_db.abs() > 1e-3
+                    || audio.pan.abs() > 1e-3
+                    || !a_clip.keyframes.volume_db.is_empty();
+                if theme::section_card(
+                    ui,
+                    lang.t("Volume & Pan", "Громкость и панорама"),
+                    level_modified,
+                    Some(lang.t("Reset volume & pan", "Сбросить громкость и панораму")),
+                    |ui| {
+                        audio_props_changed |= keyframed_slider_row(
+                            ui,
+                            a_clip,
+                            KeyframeParam::VolumeDb,
+                            audio_local_t,
+                            default_easing,
+                            &mut audio.gain_db,
+                            -48.0..=12.0,
+                            0.0,
+                            lang.t("Gain (dB)", "Громк. (дБ)"),
+                            lang,
+                            actions,
+                        );
+                        audio_props_changed |= slider_f32_reset(
+                            ui,
+                            &mut audio.pan,
+                            -1.0..=1.0,
+                            0.0,
+                            lang.t("Pan", "Панорама"),
+                            Some(2),
+                        );
+                    },
+                ) {
+                    audio.gain_db = 0.0;
+                    audio.pan = 0.0;
+                    reset_audio = true;
+                    audio_props_changed = true;
+                    if !a_clip.keyframes.volume_db.is_empty() {
+                        actions.push(AppAction::ClearKeyframes {
+                            clip_id: a_clip_id,
+                            param: KeyframeParam::VolumeDb,
+                        });
+                    }
                 }
-            }
 
-            if theme::section_card(
-                ui,
-                lang.t("Fade In / Out (ms)", "Фейды (мс)"),
-                dsp.has_fades(),
-                Some(lang.t("Reset fades", "Сбросить фейды")),
-                |ui| {
-                    let mut fade_in_ms = (dsp.fade_in.as_secs_f64() * 1000.0).round() as i64;
-                    let r_in = ui.add(
-                        egui::Slider::new(&mut fade_in_ms, 0..=5000)
-                            .text(lang.t("Fade In", "Появление")),
-                    );
-                    if r_in.double_clicked() && fade_in_ms != 0 {
-                        dsp.fade_in = Time::ZERO;
-                        dsp_changed = true;
-                    } else if r_in.changed() {
-                        dsp.fade_in = Time::from_millis(fade_in_ms.max(0));
-                        dsp_changed = true;
-                    }
+                if theme::section_card(
+                    ui,
+                    lang.t("Fade In / Out (ms)", "Фейды (мс)"),
+                    dsp.has_fades(),
+                    Some(lang.t("Reset fades", "Сбросить фейды")),
+                    |ui| {
+                        let mut fade_in_ms = (dsp.fade_in.as_secs_f64() * 1000.0).round() as i64;
+                        let r_in = ui.add(
+                            egui::Slider::new(&mut fade_in_ms, 0..=5000)
+                                .text(lang.t("Fade In", "Появление")),
+                        );
+                        if r_in.double_clicked() && fade_in_ms != 0 {
+                            dsp.fade_in = Time::ZERO;
+                            dsp_changed = true;
+                        } else if r_in.changed() {
+                            dsp.fade_in = Time::from_millis(fade_in_ms.max(0));
+                            dsp_changed = true;
+                        }
 
-                    let mut fade_out_ms = (dsp.fade_out.as_secs_f64() * 1000.0).round() as i64;
-                    let r_out = ui.add(
-                        egui::Slider::new(&mut fade_out_ms, 0..=5000)
-                            .text(lang.t("Fade Out", "Затухание")),
-                    );
-                    if r_out.double_clicked() && fade_out_ms != 0 {
-                        dsp.fade_out = Time::ZERO;
-                        dsp_changed = true;
-                    } else if r_out.changed() {
-                        dsp.fade_out = Time::from_millis(fade_out_ms.max(0));
-                        dsp_changed = true;
-                    }
-                },
-            ) {
-                dsp.fade_in = Time::ZERO;
-                dsp.fade_out = Time::ZERO;
-                dsp_changed = true;
-            }
+                        let mut fade_out_ms = (dsp.fade_out.as_secs_f64() * 1000.0).round() as i64;
+                        let r_out = ui.add(
+                            egui::Slider::new(&mut fade_out_ms, 0..=5000)
+                                .text(lang.t("Fade Out", "Затухание")),
+                        );
+                        if r_out.double_clicked() && fade_out_ms != 0 {
+                            dsp.fade_out = Time::ZERO;
+                            dsp_changed = true;
+                        } else if r_out.changed() {
+                            dsp.fade_out = Time::from_millis(fade_out_ms.max(0));
+                            dsp_changed = true;
+                        }
+                    },
+                ) {
+                    dsp.fade_in = Time::ZERO;
+                    dsp.fade_out = Time::ZERO;
+                    dsp_changed = true;
+                }
 
-            if theme::section_card(
-                ui,
-                lang.t("3-Band EQ (dB)", "3-полосный EQ (дБ)"),
-                dsp.has_eq(),
-                Some(lang.t("Reset 3-band EQ", "Сбросить эквалайзер")),
-                |ui| {
-                    dsp_changed |= slider_f32_reset(
-                        ui,
-                        &mut dsp.low_db,
-                        -18.0..=18.0,
-                        0.0,
-                        lang.t("Low", "Низкие"),
-                        Some(1),
-                    );
-                    dsp_changed |= slider_f32_reset(
-                        ui,
-                        &mut dsp.mid_db,
-                        -18.0..=18.0,
-                        0.0,
-                        lang.t("Mid", "Средние"),
-                        Some(1),
-                    );
-                    dsp_changed |= slider_f32_reset(
-                        ui,
-                        &mut dsp.high_db,
-                        -18.0..=18.0,
-                        0.0,
-                        lang.t("High", "Высокие"),
-                        Some(1),
-                    );
-                },
-            ) {
-                dsp.low_db = 0.0;
-                dsp.mid_db = 0.0;
-                dsp.high_db = 0.0;
-                dsp_changed = true;
-            }
+                if theme::section_card(
+                    ui,
+                    lang.t("3-Band EQ (dB)", "3-полосный EQ (дБ)"),
+                    dsp.has_eq(),
+                    Some(lang.t("Reset 3-band EQ", "Сбросить эквалайзер")),
+                    |ui| {
+                        dsp_changed |= slider_f32_reset(
+                            ui,
+                            &mut dsp.low_db,
+                            -18.0..=18.0,
+                            0.0,
+                            lang.t("Low", "Низкие"),
+                            Some(1),
+                        );
+                        dsp_changed |= slider_f32_reset(
+                            ui,
+                            &mut dsp.mid_db,
+                            -18.0..=18.0,
+                            0.0,
+                            lang.t("Mid", "Средние"),
+                            Some(1),
+                        );
+                        dsp_changed |= slider_f32_reset(
+                            ui,
+                            &mut dsp.high_db,
+                            -18.0..=18.0,
+                            0.0,
+                            lang.t("High", "Высокие"),
+                            Some(1),
+                        );
+                    },
+                ) {
+                    dsp.low_db = 0.0;
+                    dsp.mid_db = 0.0;
+                    dsp.high_db = 0.0;
+                    dsp_changed = true;
+                }
 
-            if theme::section_card(
-                ui,
-                lang.t("Gate & Compressor", "Шумоподавление и компрессор"),
-                dsp.has_dynamics(),
-                Some(lang.t("Reset dynamics", "Сбросить динамику")),
-                |ui| {
-                    dsp_changed |= slider_f32_reset(
-                        ui,
-                        &mut dsp.gate_threshold_db,
-                        -80.0..=0.0,
-                        -80.0,
-                        lang.t("Noise Gate (dB)", "Шумоподав. (дБ)"),
-                        Some(1),
-                    );
-                    dsp_changed |= slider_f32_reset(
-                        ui,
-                        &mut dsp.comp_threshold_db,
-                        -60.0..=0.0,
-                        0.0,
-                        lang.t("Comp Thresh (dB)", "Порог компр."),
-                        Some(1),
-                    );
-                    dsp_changed |= slider_f32_reset(
-                        ui,
-                        &mut dsp.comp_ratio,
-                        1.0..=20.0,
-                        1.0,
-                        lang.t("Comp Ratio", "Степень компр."),
-                        Some(1),
-                    );
-                },
-            ) {
-                let def = ClipAudioDsp::default();
-                dsp.gate_threshold_db = def.gate_threshold_db;
-                dsp.comp_threshold_db = def.comp_threshold_db;
-                dsp.comp_ratio = def.comp_ratio;
-                dsp_changed = true;
+                if theme::section_card(
+                    ui,
+                    lang.t("Gate & Compressor", "Шумоподавление и компрессор"),
+                    dsp.has_dynamics(),
+                    Some(lang.t("Reset dynamics", "Сбросить динамику")),
+                    |ui| {
+                        dsp_changed |= slider_f32_reset(
+                            ui,
+                            &mut dsp.gate_threshold_db,
+                            -80.0..=0.0,
+                            -80.0,
+                            lang.t("Noise Gate (dB)", "Шумоподав. (дБ)"),
+                            Some(1),
+                        );
+                        dsp_changed |= slider_f32_reset(
+                            ui,
+                            &mut dsp.comp_threshold_db,
+                            -60.0..=0.0,
+                            0.0,
+                            lang.t("Comp Thresh (dB)", "Порог компр."),
+                            Some(1),
+                        );
+                        dsp_changed |= slider_f32_reset(
+                            ui,
+                            &mut dsp.comp_ratio,
+                            1.0..=20.0,
+                            1.0,
+                            lang.t("Comp Ratio", "Степень компр."),
+                            Some(1),
+                        );
+                    },
+                ) {
+                    let def = ClipAudioDsp::default();
+                    dsp.gate_threshold_db = def.gate_threshold_db;
+                    dsp.comp_threshold_db = def.comp_threshold_db;
+                    dsp.comp_ratio = def.comp_ratio;
+                    dsp_changed = true;
+                }
             }
         }
     });
@@ -1493,10 +1630,6 @@ pub fn show(
         } else {
             clip.opacity
         };
-        let mut base_audio = audio;
-        if !reset_audio && !clip.keyframes.volume_db.is_empty() {
-            base_audio.gain_db = clip.audio.gain_db;
-        }
         let (orig_b, orig_c, orig_s) = clip.color_adjust();
         let base_color = (
             if reset_color || clip.keyframes.brightness.is_empty() {
@@ -1520,10 +1653,30 @@ pub fn show(
             ClipPropsSnapshot {
                 transform: base_transform,
                 opacity: base_opacity,
-                audio: base_audio,
+                audio: clip.audio,
                 color_adjust: base_color,
             },
             Some(clip_id.0.as_u128() as u64),
+        ))));
+    }
+
+    if audio_props_changed
+        && let Some((_, a_clip)) = linked_audio_target
+        && let Some(a_cid) = audio_target_clip_id
+    {
+        let mut base_audio = audio;
+        if !reset_audio && !a_clip.keyframes.volume_db.is_empty() {
+            base_audio.gain_db = a_clip.audio.gain_db;
+        }
+        actions.push(AppAction::ExecuteCommand(Box::new(SetClipProps::new(
+            a_cid,
+            ClipPropsSnapshot {
+                transform: a_clip.transform,
+                opacity: a_clip.opacity,
+                audio: base_audio,
+                color_adjust: a_clip.color_adjust(),
+            },
+            Some(a_cid.0.as_u128() as u64),
         ))));
     }
 
@@ -1531,10 +1684,11 @@ pub fn show(
         actions.push(AppAction::SetClipEffects { clip_id, effects });
     }
 
-    if dsp_changed {
+    if dsp_changed && let (Some(a_tid), Some(a_cid)) = (audio_target_track_id, audio_target_clip_id)
+    {
         actions.push(AppAction::SetClipAudioDsp {
-            track_id,
-            clip_id,
+            track_id: a_tid,
+            clip_id: a_cid,
             dsp,
         });
     }
