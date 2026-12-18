@@ -5,6 +5,91 @@ const MIN_FREQ_HZ: f64 = 10.0;
 const DENORMAL_FLOOR: f32 = 1e-24;
 const DENORMAL_FLOOR_F64: f64 = 1e-24;
 const LINEAR_FLOOR: f32 = 1e-6;
+const DB_PER_LOG2: f32 = 6.020_6;
+const LOG2_OF_10_DIV_20: f32 = 0.166_096_4;
+
+/// RAII guard enabling Flush-To-Zero (FTZ) and Denormals-Are-Zero (DAZ) on x86_64.
+/// No-op on other architectures.
+#[cfg(target_arch = "x86_64")]
+struct FtzDazGuard {
+    prev_mxcsr: u32,
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(deprecated)]
+impl FtzDazGuard {
+    #[inline(always)]
+    fn new() -> Self {
+        // SAFETY: MXCSR is a thread-local control register on x86_64 where SSE is baseline.
+        let prev_mxcsr = unsafe { std::arch::x86_64::_mm_getcsr() };
+        let desired = prev_mxcsr | 0x8040;
+        if desired != prev_mxcsr {
+            unsafe { std::arch::x86_64::_mm_setcsr(desired) };
+        }
+        Self { prev_mxcsr }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(deprecated)]
+impl Drop for FtzDazGuard {
+    #[inline(always)]
+    fn drop(&mut self) {
+        // SAFETY: Restores the exact MXCSR value captured in `new()`.
+        let cur = unsafe { std::arch::x86_64::_mm_getcsr() };
+        if cur != self.prev_mxcsr {
+            unsafe { std::arch::x86_64::_mm_setcsr(self.prev_mxcsr) };
+        }
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+struct FtzDazGuard;
+
+#[cfg(not(target_arch = "x86_64"))]
+impl FtzDazGuard {
+    #[inline(always)]
+    fn new() -> Self {
+        Self
+    }
+}
+
+/// Fast IEEE-754 bit-trick base-2 logarithm (`error < 0.001 dB`).
+/// Safely clamps zero, subnormal, and non-finite inputs.
+#[inline(always)]
+fn fast_log2(x: f32) -> f32 {
+    if !x.is_finite() || x <= LINEAR_FLOOR {
+        return -19.931_568;
+    }
+    let bits = x.to_bits();
+    let mut e = ((bits >> 23) as i32) - 127;
+    let mut m = f32::from_bits((bits & 0x007F_FFFF) | 0x3F80_0000);
+    if m > std::f32::consts::SQRT_2 {
+        m *= 0.5;
+        e += 1;
+    }
+    let t = (m - 1.0) / (m + 1.0);
+    let t2 = t * t;
+    let p = (((1.0 / 7.0) * t2 + (1.0 / 5.0)) * t2 + (1.0 / 3.0)) * t2 + 1.0;
+    e as f32 + (2.0 * std::f32::consts::LOG2_E) * t * p
+}
+
+/// Fast IEEE-754 bit-trick base-2 exponential (`error < 0.001 dB`).
+/// Clamps exponent to `[-126.0, 126.0]` to prevent NaN, Inf, and subnormals.
+#[inline(always)]
+fn fast_exp2(y: f32) -> f32 {
+    if !y.is_finite() {
+        return if y.is_sign_negative() { 0.0 } else { 1.0 };
+    }
+    let yc = y.clamp(-126.0, 126.0);
+    let k = yc.round_ties_even();
+    let ki = k as i32;
+    let u = (yc - k) * std::f32::consts::LN_2;
+    let p =
+        (((((1.0 / 120.0) * u + (1.0 / 24.0)) * u + (1.0 / 6.0)) * u + 0.5) * u + 1.0) * u + 1.0;
+    let scale = f32::from_bits(((ki + 127) as u32) << 23);
+    p * scale
+}
 
 #[inline(always)]
 fn sanitize(x: f32) -> f32 {
@@ -372,6 +457,7 @@ impl ClipDspState {
         if buf.len() < 2 || sample_rate == 0 || dsp.is_default() {
             return;
         }
+        let _ftz = FtzDazGuard::new();
         self.sync_coeffs(sample_rate, dsp);
 
         if dsp.has_eq() {
@@ -426,7 +512,7 @@ impl ClipDspState {
                 let env_db = if env <= LINEAR_FLOOR {
                     -120.0_f32
                 } else {
-                    20.0 * env.log10()
+                    DB_PER_LOG2 * fast_log2(env)
                 };
 
                 let gate_target = if gate_active {
@@ -446,7 +532,7 @@ impl ClipDspState {
                     let excess = env_db - comp_thresh;
                     let reduced = comp_thresh + excess / comp_ratio;
                     let gr_db = reduced - env_db;
-                    10.0_f32.powf(gr_db / 20.0)
+                    fast_exp2(gr_db * LOG2_OF_10_DIV_20)
                 } else {
                     1.0_f32
                 };
@@ -480,6 +566,7 @@ pub fn process_block_dsp(buf: &mut [f32], sample_rate: u32, dsp: &ClipAudioDsp) 
     if buf.len() < 2 || sample_rate == 0 || dsp.is_default() {
         return;
     }
+    let _ftz = FtzDazGuard::new();
 
     if dsp.has_eq() {
         if dsp.low_db.is_finite() && dsp.low_db.abs() > 1e-3 {
@@ -534,7 +621,7 @@ pub fn process_block_dsp(buf: &mut [f32], sample_rate: u32, dsp: &ClipAudioDsp) 
             let env_db = if env <= LINEAR_FLOOR {
                 -120.0_f32
             } else {
-                20.0 * env.log10()
+                DB_PER_LOG2 * fast_log2(env)
             };
 
             let gate_target = if gate_active {
@@ -554,7 +641,7 @@ pub fn process_block_dsp(buf: &mut [f32], sample_rate: u32, dsp: &ClipAudioDsp) 
                 let excess = env_db - comp_thresh;
                 let reduced = comp_thresh + excess / comp_ratio;
                 let gr_db = reduced - env_db;
-                10.0_f32.powf(gr_db / 20.0)
+                fast_exp2(gr_db * LOG2_OF_10_DIV_20)
             } else {
                 1.0_f32
             };
@@ -569,6 +656,105 @@ pub fn process_block_dsp(buf: &mut [f32], sample_rate: u32, dsp: &ClipAudioDsp) 
 
             frame[0] = flush_denormal(l * gain);
             frame[1] = flush_denormal(r * gain);
+        }
+    }
+}
+
+const LIMITER_MAX_DELAY_FRAMES: usize = 256;
+
+/// Real-time safe, zero-allocation stereo lookahead peak limiter for master-bus limiting.
+/// Uses a fixed 256-frame ring buffer (~5 ms at 48 kHz) with smooth attack/release gain
+/// ballistics and an exact safety clamp guaranteeing output never exceeds `ceiling_db`.
+#[derive(Clone, Debug)]
+pub struct LookaheadLimiter {
+    ring_l: [f32; LIMITER_MAX_DELAY_FRAMES],
+    ring_r: [f32; LIMITER_MAX_DELAY_FRAMES],
+    write_idx: usize,
+    delay_frames: usize,
+    ceiling_lin: f32,
+    gain: f32,
+    attack_coeff: f32,
+    release_coeff: f32,
+}
+
+impl LookaheadLimiter {
+    /// Creates a new lookahead limiter targeting `ceiling_db` (clamped to `[-24.0, 0.0]`)
+    /// at `sample_rate`.
+    pub fn new(sample_rate: u32, ceiling_db: f32) -> Self {
+        let sr = (sample_rate.max(1)) as f64;
+        let delay_frames =
+            ((sample_rate as usize).saturating_mul(5) / 1000).clamp(1, LIMITER_MAX_DELAY_FRAMES);
+        let db = if ceiling_db.is_finite() {
+            ceiling_db.clamp(-24.0, 0.0)
+        } else {
+            -1.0
+        };
+        let ceiling_lin = 10.0_f32.powf(db / 20.0);
+        let attack_coeff = (-1.0 / (0.001 * sr).max(1e-6)).exp() as f32;
+        let release_coeff = (-1.0 / (0.050 * sr).max(1e-6)).exp() as f32;
+
+        Self {
+            ring_l: [0.0; LIMITER_MAX_DELAY_FRAMES],
+            ring_r: [0.0; LIMITER_MAX_DELAY_FRAMES],
+            write_idx: 0,
+            delay_frames,
+            ceiling_lin,
+            gain: 1.0,
+            attack_coeff,
+            release_coeff,
+        }
+    }
+
+    /// Clears the lookahead delay line and resets gain reduction to unity.
+    pub fn reset(&mut self) {
+        self.ring_l = [0.0; LIMITER_MAX_DELAY_FRAMES];
+        self.ring_r = [0.0; LIMITER_MAX_DELAY_FRAMES];
+        self.write_idx = 0;
+        self.gain = 1.0;
+    }
+
+    /// Processes an interleaved stereo block `[L0, R0, L1, R1, ...]` in-place with zero
+    /// heap allocations.
+    pub fn process_block(&mut self, buf: &mut [f32]) {
+        let _ftz = FtzDazGuard::new();
+        for frame in buf.as_chunks_mut::<2>().0 {
+            let in_l = sanitize(frame[0]);
+            let in_r = sanitize(frame[1]);
+            let in_peak = in_l.abs().max(in_r.abs());
+
+            let target_gain = if in_peak > self.ceiling_lin {
+                self.ceiling_lin / in_peak
+            } else {
+                1.0
+            };
+            let coeff = if target_gain < self.gain {
+                self.attack_coeff
+            } else {
+                self.release_coeff
+            };
+            self.gain = flush_denormal(coeff * self.gain + (1.0 - coeff) * target_gain).min(1.0);
+
+            let read_idx = (self.write_idx + LIMITER_MAX_DELAY_FRAMES - self.delay_frames)
+                % LIMITER_MAX_DELAY_FRAMES;
+            let del_l = self.ring_l[read_idx];
+            let del_r = self.ring_r[read_idx];
+
+            self.ring_l[self.write_idx] = in_l;
+            self.ring_r[self.write_idx] = in_r;
+            self.write_idx = (self.write_idx + 1) % LIMITER_MAX_DELAY_FRAMES;
+
+            let mut out_l = del_l * self.gain;
+            let mut out_r = del_r * self.gain;
+            let out_peak = out_l.abs().max(out_r.abs());
+            if out_peak > self.ceiling_lin && out_peak.is_finite() {
+                let clamp_gain = self.ceiling_lin / out_peak;
+                out_l *= clamp_gain;
+                out_r *= clamp_gain;
+                self.gain = self.gain.min(clamp_gain);
+            }
+
+            frame[0] = flush_denormal(out_l);
+            frame[1] = flush_denormal(out_r);
         }
     }
 }

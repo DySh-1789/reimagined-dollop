@@ -15,16 +15,13 @@ pub fn load_image_frame_capped(
     max_w: u32,
     max_h: u32,
 ) -> Result<Arc<VideoFrame>, MediaError> {
-    let (header_w, header_h) = image::ImageReader::open(path)?
-        .with_guessed_format()?
-        .into_dimensions()?;
-    if header_w == 0 || header_h == 0 {
-        return Err(MediaError::InvalidDimensions(header_w, header_h));
-    }
     let dyn_img = image::ImageReader::open(path)?
         .with_guessed_format()?
         .decode()?;
     let (orig_w, orig_h) = (dyn_img.width(), dyn_img.height());
+    if orig_w == 0 || orig_h == 0 {
+        return Err(MediaError::InvalidDimensions(orig_w, orig_h));
+    }
     let img = if orig_w > max_w || orig_h > max_h {
         dyn_img
             .resize(

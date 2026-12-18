@@ -6,6 +6,7 @@ pub mod silence;
 pub mod sink;
 pub mod waveform;
 
+pub use dsp::LookaheadLimiter;
 pub use loudness::{LoudnessStats, measure_loudness};
 pub use meter::{AudioMeterState, CLIP_THRESHOLD, METER_MIN_DB, MeterSnapshot, linear_to_dbfs};
 pub use mixer::{
@@ -930,6 +931,107 @@ mod tests {
             assert!(
                 (d - s).abs() < 1e-5,
                 "sample {i}: direct={d} vs streaming={s}"
+            );
+        }
+    }
+
+    #[test]
+    fn v082_streaming_lufs_matches_known_sine_level() {
+        use std::f64::consts::TAU;
+
+        let sr = 48_000_u32;
+        let frames = sr as usize * 2; // 2 seconds
+        let amp = 0.5_f64; // -6.02 dBFS peak, ~-9.03 dBFS RMS per channel
+        let mut tone = vec![0.0_f32; frames * 2];
+        for i in 0..frames {
+            let s = (TAU * 1000.0 * i as f64 / sr as f64).sin() * amp;
+            tone[i * 2] = s as f32;
+            tone[i * 2 + 1] = s as f32;
+        }
+        let stats = measure_loudness(&tone, sr, -14.0);
+        // Dual-mono 1 kHz sine at -6.02 dBFS peak reads ~-6.02 LUFS (BS.1770 sums L+R power, +3 dB over mono RMS).
+        assert!(
+            (stats.integrated_lufs - (-6.02)).abs() < 0.35,
+            "expected ~-6.02 LUFS, got {}",
+            stats.integrated_lufs
+        );
+    }
+
+    #[test]
+    fn v082_polyphase_fir_true_peak_fs_over_4() {
+        use std::f64::consts::PI;
+
+        let sr = 48_000_u32;
+        let frames = sr as usize; // 1 second
+        let mut buf = vec![0.0_f32; frames * 2];
+        // fs/4 sine shifted by pi/4: sample peak is cos(pi/4) = 0.7071 (-3.01 dBFS),
+        // true inter-sample peak is 1.0 (0.0 dBTP).
+        for i in 0..frames {
+            let s = (2.0 * PI * (i as f64 + 0.5) / 4.0).sin() as f32;
+            buf[i * 2] = s;
+            buf[i * 2 + 1] = s;
+        }
+        let sample_peak = buf.iter().map(|v| v.abs()).fold(0.0_f32, f32::max);
+        assert!(sample_peak < 0.72, "sample_peak={sample_peak}");
+
+        let stats = measure_loudness(&buf, sr, -14.0);
+        assert!(
+            stats.true_peak_dbtp > -0.5 && stats.true_peak_dbtp < 0.5,
+            "expected ~0.0 dBTP inter-sample peak, got {}",
+            stats.true_peak_dbtp
+        );
+    }
+
+    #[test]
+    fn v082_silence_hysteresis_prevents_chatter() {
+        let sr = 48_000_u32;
+        let win = (sr as usize * 20) / 1000; // 20 ms
+        let mut buf = Vec::new();
+        // Start with 40 ms well below threshold (-40 dB => open_lin = 0.01)
+        buf.resize(win * 2 * 2, 0.001_f32);
+        // Alternate 40 windows between -39.0 dB (0.01122) and -38.0 dB (0.01259):
+        // both are inside the hysteresis band [-40 dB, -37 dB].
+        for w in 0..40 {
+            let amp = if w % 2 == 0 { 0.01122_f32 } else { 0.01259_f32 };
+            buf.resize(buf.len() + win * 2, amp);
+        }
+        let cfg = SilenceConfig {
+            threshold_db: -40.0,
+            min_duration_secs: 0.2,
+            padding_secs: 0.0,
+        };
+        let silences = detect_silences(&buf, sr, cfg);
+        assert_eq!(
+            silences.len(),
+            1,
+            "expected 1 merged interval without chatter, got {silences:?}"
+        );
+    }
+
+    #[test]
+    fn v082_lookahead_limiter_respects_ceiling() {
+        let sr = 48_000_u32;
+        let ceiling_db = -3.0_f32;
+        let ceiling_lin = 10.0_f32.powf(ceiling_db / 20.0);
+        let mut limiter = LookaheadLimiter::new(sr, ceiling_db);
+
+        let frames = 2048_usize;
+        let mut buf = vec![0.0_f32; frames * 2];
+        for i in 0..frames {
+            let v = if i < 200 {
+                0.0
+            } else {
+                2.0_f32 * ((i as f32) * 0.1).sin()
+            };
+            buf[i * 2] = v;
+            buf[i * 2 + 1] = -v;
+        }
+        limiter.process_block(&mut buf);
+        for &s in &buf {
+            assert!(s.is_finite(), "non-finite output");
+            assert!(
+                s.abs() <= ceiling_lin + 1e-5,
+                "sample exceeded ceiling: |{s}| > {ceiling_lin}"
             );
         }
     }

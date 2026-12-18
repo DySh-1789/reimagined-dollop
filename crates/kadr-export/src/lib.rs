@@ -2,7 +2,8 @@ use crossbeam_channel::{Receiver, Sender, unbounded};
 use kadr_audio::render_timeline_audio_block_streaming;
 use kadr_core::{
     ActiveVideoSource, BlendMode, ClipEffectsParams, ClipId, MediaId, Project, Rational,
-    SequenceSettings, Time, TransitionKind, VideoFrame, is_opaque_fullscreen_geometry,
+    SequenceSettings, TICKS_PER_SECOND, Time, TransitionKind, VideoFrame,
+    is_opaque_fullscreen_geometry,
 };
 use kadr_media::{
     ExportCodecConfig, MediaError, Mp4Encoder, PtsIndex, StreamingAudioDecoder, VideoDecoder,
@@ -13,6 +14,8 @@ use kadr_render::{
     RgbaReadback, Yuv420pPlanes, YuvReadback, rgba8_to_yuv420p_bt709,
 };
 use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -21,9 +24,11 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use thiserror::Error;
 
-const PROGRESS_THROTTLE_MS: u64 = 66;
+const PROGRESS_THROTTLE_MS: u64 = 180;
 const MAX_EXPORT_HW_DECODERS: usize = 4;
-const WAV_STREAM_BLOCK_FRAMES: usize = 4096;
+const WAV_STREAM_BLOCK_FRAMES: usize = 16384;
+const EVICT_INTERVAL_FRAMES: u64 = 30;
+static SILENCE_PCM_BYTES: [u8; WAV_STREAM_BLOCK_FRAMES * 4] = [0; WAV_STREAM_BLOCK_FRAMES * 4];
 
 static EXPORT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -110,14 +115,23 @@ fn rename_with_retry(src: &std::path::Path, dst: &std::path::Path) -> std::io::R
     Err(last_err.unwrap_or_else(|| std::io::Error::other("rename failed")))
 }
 
-fn write_file_atomic(dst: &std::path::Path, content: &[u8]) -> std::io::Result<()> {
+fn stage_temp_file_synced(
+    dst: &std::path::Path,
+    content: &[u8],
+) -> std::io::Result<(PathBuf, TempFileGuard)> {
     let tmp = temp_export_path(dst);
-    let mut guard = TempFileGuard::new(tmp.clone());
+    let guard = TempFileGuard::new(tmp.clone());
     {
         let mut file = std::fs::File::create(&tmp)?;
         file.write_all(content)?;
         file.sync_all()?;
     }
+    Ok((tmp, guard))
+}
+
+#[cfg(test)]
+fn write_file_atomic(dst: &std::path::Path, content: &[u8]) -> std::io::Result<()> {
+    let (tmp, mut guard) = stage_temp_file_synced(dst, content)?;
     rename_with_retry(&tmp, dst)?;
     guard.disarm();
     Ok(())
@@ -595,6 +609,87 @@ enum DecodedLayerMeta {
     },
 }
 
+fn samples_to_time_floor(samples: u64, sample_rate: u32) -> Time {
+    let sr = u128::from(sample_rate.max(1));
+    let ticks = (u128::from(samples) * u128::from(TICKS_PER_SECOND as u64)) / sr;
+    Time(ticks.min(i64::MAX as u128) as i64)
+}
+
+fn samples_to_time_ceil(samples: u64, sample_rate: u32) -> Time {
+    let sr = u128::from(sample_rate.max(1));
+    let ticks = u128::from(samples)
+        .saturating_mul(u128::from(TICKS_PER_SECOND as u64))
+        .saturating_add(sr - 1)
+        / sr;
+    Time(ticks.min(i64::MAX as u128) as i64)
+}
+
+/// Returns `true` when the timeline consists of a single un-transformed, un-effected video clip
+/// with no transitions or title overlays whose source stream matches the target export dimensions
+/// and frame rate — establishing eligibility for future GOP smart-pass-through.
+pub fn is_passthrough_eligible(project: &Project, settings: &ExportSettings) -> bool {
+    if settings.audio_only_wav
+        || settings.fps.num <= 0
+        || settings.fps.den <= 0
+        || !project.timeline.titles.is_empty()
+    {
+        return false;
+    }
+
+    let mut found_clip: Option<&kadr_core::Clip> = None;
+    for trk in project.timeline.visible_video_tracks() {
+        if !trk.transitions.is_empty() {
+            return false;
+        }
+        for clip in &trk.clips {
+            if found_clip.is_some() {
+                return false;
+            }
+            found_clip = Some(clip);
+        }
+    }
+    let Some(clip) = found_clip else {
+        return false;
+    };
+
+    let Some(asset) = project.media.get(clip.source) else {
+        return false;
+    };
+    if asset.is_image {
+        return false;
+    }
+    let Some(video) = &asset.video else {
+        return false;
+    };
+
+    let dims_match = video.width == settings.width && video.height == settings.height;
+    let fps_match = video.fps.num > 0
+        && video.fps.den > 0
+        && (video.fps.num as i128) * (settings.fps.den as i128)
+            == (settings.fps.num as i128) * (video.fps.den as i128);
+    let rotation_clean = video.rotation_deg.rem_euclid(360) == 0;
+    let speed_unity = clip.speed.num > 0 && clip.speed.den > 0 && clip.speed.num == clip.speed.den;
+    let t = clip.transform;
+    let transform_identity = t.x.abs() <= 1e-6
+        && t.y.abs() <= 1e-6
+        && (t.scale_x - 1.0).abs() <= 1e-6
+        && (t.scale_y - 1.0).abs() <= 1e-6
+        && t.rotation_deg.abs() <= 1e-6;
+    let opacity_full = (clip.opacity - 1.0).abs() <= 1e-6;
+    let effects_default = clip.effects_params().is_default();
+    let keyframes_empty = clip.keyframes.is_empty();
+
+    dims_match
+        && fps_match
+        && rotation_clean
+        && !video.is_vfr
+        && speed_unity
+        && transform_identity
+        && opacity_full
+        && effects_default
+        && keyframes_empty
+}
+
 fn has_audible_audio_in_window(
     timeline: &kadr_core::Timeline,
     block_t0: Time,
@@ -806,7 +901,8 @@ impl ExportMediaPool {
                     1,
                     use_hw,
                 )?;
-                &mut v.insert((opened, use_hw)).0
+                let hw_active = opened.active_backend().is_hardware();
+                &mut v.insert((opened, hw_active)).0
             }
         };
         match dec.decode_at(src_t) {
@@ -1025,10 +1121,61 @@ impl ExportMediaPool {
     }
 }
 
-fn build_render_layers(owned_layers: &[DecodedLayerMeta]) -> Vec<RenderLayer<'_>> {
-    owned_layers
-        .iter()
-        .map(|m| match m {
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct FrameFingerprint(u64);
+
+#[inline]
+fn hash_f32<H: Hasher>(v: f32, state: &mut H) {
+    v.to_bits().hash(state);
+}
+
+fn hash_transform<H: Hasher>(t: &kadr_core::Transform, state: &mut H) {
+    hash_f32(t.x, state);
+    hash_f32(t.y, state);
+    hash_f32(t.scale_x, state);
+    hash_f32(t.scale_y, state);
+    hash_f32(t.rotation_deg, state);
+}
+
+fn hash_effects<H: Hasher>(fx: &ClipEffectsParams, state: &mut H) {
+    hash_f32(fx.vignette, state);
+    hash_f32(fx.temperature, state);
+    hash_f32(fx.tint, state);
+    fx.chroma_key_enabled.hash(state);
+    for c in fx.chroma_key_rgb {
+        hash_f32(c, state);
+    }
+    hash_f32(fx.chroma_key_similarity, state);
+    hash_f32(fx.chroma_key_smoothness, state);
+    hash_f32(fx.crop_left, state);
+    hash_f32(fx.crop_right, state);
+    hash_f32(fx.crop_top, state);
+    hash_f32(fx.crop_bottom, state);
+    fx.flip_h.hash(state);
+    fx.flip_v.hash(state);
+    hash_f32(fx.hue_shift_deg, state);
+    hash_f32(fx.blur_radius, state);
+    hash_f32(fx.sharpen_amount, state);
+    for c in fx.lift {
+        hash_f32(c, state);
+    }
+    for c in fx.gamma {
+        hash_f32(c, state);
+    }
+    for c in fx.gain {
+        hash_f32(c, state);
+    }
+    fx.blend_mode.hash(state);
+}
+
+fn compute_frame_fingerprint(owned_layers: &[DecodedLayerMeta]) -> (FrameFingerprint, u64) {
+    let mut hasher = DefaultHasher::new();
+    let mut clip_set_hasher = DefaultHasher::new();
+    owned_layers.len().hash(&mut hasher);
+    owned_layers.len().hash(&mut clip_set_hasher);
+
+    for layer in owned_layers {
+        match layer {
             DecodedLayerMeta::Single {
                 frame,
                 transform,
@@ -1036,14 +1183,20 @@ fn build_render_layers(owned_layers: &[DecodedLayerMeta]) -> Vec<RenderLayer<'_>
                 opacity,
                 color_adjust,
                 effects,
-            } => RenderLayer::Single(LayerClipInput {
-                frame,
-                transform: *transform,
-                base_rotation_deg: *base_rot,
-                opacity: *opacity,
-                color_adjust: *color_adjust,
-                effects: *effects,
-            }),
+            } => {
+                0u8.hash(&mut hasher);
+                let ptr = Arc::as_ptr(frame) as usize;
+                ptr.hash(&mut hasher);
+                ptr.hash(&mut clip_set_hasher);
+                frame.pts.0.hash(&mut hasher);
+                hash_transform(transform, &mut hasher);
+                base_rot.hash(&mut hasher);
+                hash_f32(*opacity, &mut hasher);
+                hash_f32(color_adjust.0, &mut hasher);
+                hash_f32(color_adjust.1, &mut hasher);
+                hash_f32(color_adjust.2, &mut hasher);
+                hash_effects(effects, &mut hasher);
+            }
             DecodedLayerMeta::Transition {
                 left_frame,
                 left_transform,
@@ -1059,28 +1212,93 @@ fn build_render_layers(owned_layers: &[DecodedLayerMeta]) -> Vec<RenderLayer<'_>
                 right_effects,
                 progress,
                 kind,
-            } => RenderLayer::Transition {
-                left: LayerClipInput {
-                    frame: left_frame,
-                    transform: *left_transform,
-                    base_rotation_deg: *left_rot,
-                    opacity: *left_opacity,
-                    color_adjust: *left_color,
-                    effects: *left_effects,
-                },
-                right: LayerClipInput {
-                    frame: right_frame,
-                    transform: *right_transform,
-                    base_rotation_deg: *right_rot,
-                    opacity: *right_opacity,
-                    color_adjust: *right_color,
-                    effects: *right_effects,
-                },
-                progress: *progress,
-                kind: *kind,
+            } => {
+                1u8.hash(&mut hasher);
+                let lptr = Arc::as_ptr(left_frame) as usize;
+                let rptr = Arc::as_ptr(right_frame) as usize;
+                lptr.hash(&mut hasher);
+                rptr.hash(&mut hasher);
+                lptr.hash(&mut clip_set_hasher);
+                rptr.hash(&mut clip_set_hasher);
+                left_frame.pts.0.hash(&mut hasher);
+                right_frame.pts.0.hash(&mut hasher);
+                hash_transform(left_transform, &mut hasher);
+                hash_transform(right_transform, &mut hasher);
+                left_rot.hash(&mut hasher);
+                right_rot.hash(&mut hasher);
+                hash_f32(*left_opacity, &mut hasher);
+                hash_f32(*right_opacity, &mut hasher);
+                hash_f32(left_color.0, &mut hasher);
+                hash_f32(left_color.1, &mut hasher);
+                hash_f32(left_color.2, &mut hasher);
+                hash_f32(right_color.0, &mut hasher);
+                hash_f32(right_color.1, &mut hasher);
+                hash_f32(right_color.2, &mut hasher);
+                hash_effects(left_effects, &mut hasher);
+                hash_effects(right_effects, &mut hasher);
+                hash_f32(*progress, &mut hasher);
+                kind.hash(&mut hasher);
+            }
+        }
+    }
+
+    (FrameFingerprint(hasher.finish()), clip_set_hasher.finish())
+}
+
+fn fill_render_layers<'a>(owned_layers: &'a [DecodedLayerMeta], out: &mut Vec<RenderLayer<'a>>) {
+    out.clear();
+    out.extend(owned_layers.iter().map(|m| match m {
+        DecodedLayerMeta::Single {
+            frame,
+            transform,
+            base_rot,
+            opacity,
+            color_adjust,
+            effects,
+        } => RenderLayer::Single(LayerClipInput {
+            frame,
+            transform: *transform,
+            base_rotation_deg: *base_rot,
+            opacity: *opacity,
+            color_adjust: *color_adjust,
+            effects: *effects,
+        }),
+        DecodedLayerMeta::Transition {
+            left_frame,
+            left_transform,
+            left_rot,
+            left_opacity,
+            left_color,
+            left_effects,
+            right_frame,
+            right_transform,
+            right_rot,
+            right_opacity,
+            right_color,
+            right_effects,
+            progress,
+            kind,
+        } => RenderLayer::Transition {
+            left: LayerClipInput {
+                frame: left_frame,
+                transform: *left_transform,
+                base_rotation_deg: *left_rot,
+                opacity: *left_opacity,
+                color_adjust: *left_color,
+                effects: *left_effects,
             },
-        })
-        .collect()
+            right: LayerClipInput {
+                frame: right_frame,
+                transform: *right_transform,
+                base_rotation_deg: *right_rot,
+                opacity: *right_opacity,
+                color_adjust: *right_color,
+                effects: *right_effects,
+            },
+            progress: *progress,
+            kind: *kind,
+        },
+    }));
 }
 
 struct FrameEmitter<'a> {
@@ -1094,6 +1312,7 @@ struct FrameEmitter<'a> {
     last_progress: Option<&'a mut Option<ExportProgress>>,
     t_start: Instant,
     last_progress_sent: Instant,
+    last_progress_pct: u8,
     audio_samples_emitted: u64,
     audio_buf: Vec<f32>,
     audio_clip_scratch: Vec<f32>,
@@ -1124,6 +1343,7 @@ impl<'a> FrameEmitter<'a> {
             last_progress_sent: Instant::now()
                 .checked_sub(Duration::from_millis(PROGRESS_THROTTLE_MS))
                 .unwrap_or_else(Instant::now),
+            last_progress_pct: u8::MAX,
             audio_samples_emitted: 0,
             audio_buf: Vec::new(),
             audio_clip_scratch: Vec::new(),
@@ -1165,13 +1385,13 @@ impl<'a> FrameEmitter<'a> {
         let target_samples =
             (((done_idx as u128 + 1) * (self.settings.sample_rate as u128) * fps_den + fps_num / 2)
                 / fps_num) as u64;
-        let sr_f64 = self.settings.sample_rate as f64;
         let frame_audio_count = target_samples.saturating_sub(self.audio_samples_emitted) as usize;
         if frame_audio_count > 0 {
             let needed = frame_audio_count * 2;
             self.audio_buf.resize(needed, 0.0);
-            let block_t0 = Time::from_secs_f64(self.audio_samples_emitted as f64 / sr_f64);
-            let block_t1 = Time::from_secs_f64(target_samples as f64 / sr_f64);
+            let block_t0 =
+                samples_to_time_floor(self.audio_samples_emitted, self.settings.sample_rate);
+            let block_t1 = samples_to_time_ceil(target_samples, self.settings.sample_rate);
 
             if has_audible_audio_in_window(&self.project.timeline, block_t0, block_t1) {
                 media_pool.mix_audio_block(
@@ -1187,19 +1407,24 @@ impl<'a> FrameEmitter<'a> {
             }
             encoder.write_audio_interleaved(&self.audio_buf[..needed])?;
             self.audio_samples_emitted = target_samples;
-            media_pool.evict_finished_audio(self.lifetimes, block_t1);
+            if (done_idx as u64).is_multiple_of(EVICT_INTERVAL_FRAMES) {
+                media_pool.evict_finished_audio(self.lifetimes, block_t1);
+            }
         }
 
         if self.progress_tx.is_some() {
             let done_n = done_idx as u64 + 1;
+            let frac = done_n as f32 / self.total_frames as f32;
+            let pct = (frac * 100.0) as u8;
             let now = Instant::now();
             if done_n == 1
                 || done_n >= self.total_frames
+                || pct != self.last_progress_pct
                 || now.duration_since(self.last_progress_sent)
                     >= Duration::from_millis(PROGRESS_THROTTLE_MS)
             {
                 self.last_progress_sent = now;
-                let frac = done_n as f32 / self.total_frames as f32;
+                self.last_progress_pct = pct;
                 let elapsed = self.t_start.elapsed().as_secs_f64();
                 let eta = if done_n > 0 {
                     elapsed * (self.total_frames.saturating_sub(done_n) as f64 / done_n as f64)
@@ -1217,21 +1442,50 @@ fn write_caption_sidecars(project: &Project, settings: &ExportSettings) -> Resul
     if project.timeline.captions.is_empty() {
         return Ok(());
     }
+    let mut staged: Vec<(&'static str, PathBuf, PathBuf, TempFileGuard)> = Vec::new();
     if settings.export_srt_sidecar {
         let srt_path = settings.output_path.with_extension("srt");
         let srt_text = kadr_core::format_srt(&project.timeline.captions);
-        if let Err(e) = write_file_atomic(&srt_path, srt_text.as_bytes()) {
-            tracing::error!("failed to write SRT sidecar to {}: {e}", srt_path.display());
-            return Err(ExportError::Io(e));
+        match stage_temp_file_synced(&srt_path, srt_text.as_bytes()) {
+            Ok((tmp, guard)) => staged.push(("SRT", srt_path, tmp, guard)),
+            Err(e) => {
+                tracing::error!(
+                    "failed to stage SRT sidecar for {}: {e}",
+                    srt_path.display()
+                );
+                return Err(ExportError::Io(e));
+            }
         }
     }
     if settings.export_ass_sidecar {
         let ass_path = settings.output_path.with_extension("ass");
         let ass_text =
             kadr_core::format_ass(&project.timeline.captions, settings.width, settings.height);
-        if let Err(e) = write_file_atomic(&ass_path, ass_text.as_bytes()) {
-            tracing::error!("failed to write ASS sidecar to {}: {e}", ass_path.display());
+        match stage_temp_file_synced(&ass_path, ass_text.as_bytes()) {
+            Ok((tmp, guard)) => staged.push(("ASS", ass_path, tmp, guard)),
+            Err(e) => {
+                tracing::error!(
+                    "failed to stage ASS sidecar for {}: {e}",
+                    ass_path.display()
+                );
+                return Err(ExportError::Io(e));
+            }
+        }
+    }
+
+    let mut newly_created: Vec<PathBuf> = Vec::new();
+    for (kind, dst, tmp, mut guard) in staged {
+        let existed = dst.exists();
+        if let Err(e) = rename_with_retry(&tmp, &dst) {
+            tracing::error!("failed to commit {kind} sidecar to {}: {e}", dst.display());
+            for created in newly_created.drain(..) {
+                let _ = std::fs::remove_file(&created);
+            }
             return Err(ExportError::Io(e));
+        }
+        guard.disarm();
+        if !existed {
+            newly_created.push(dst);
         }
     }
     Ok(())
@@ -1324,7 +1578,7 @@ fn export_audio_only_wav(
 
     {
         let file = std::fs::File::create(&temp_path)?;
-        let mut writer = BufWriter::with_capacity(64 * 1024, file);
+        let mut writer = BufWriter::with_capacity(1024 * 1024, file);
         writer.write_all(&header)?;
 
         let mut audio_buf = vec![0.0_f32; WAV_STREAM_BLOCK_FRAMES * 2];
@@ -1334,16 +1588,18 @@ fn export_audio_only_wav(
         let mut last_progress = t_start
             .checked_sub(Duration::from_millis(PROGRESS_THROTTLE_MS))
             .unwrap_or(t_start);
+        let mut last_progress_pct: u8 = u8::MAX;
 
         let mut pos: u64 = 0;
+        let mut block_idx: u64 = 0;
         while pos < total_samples {
             if cancel.load(Ordering::Acquire) {
                 return Err(ExportError::Cancelled);
             }
             let block_frames = (total_samples - pos).min(WAV_STREAM_BLOCK_FRAMES as u64) as usize;
             let needed = block_frames * 2;
-            let block_t0 = Time::from_secs_f64(pos as f64 / sr_f64);
-            let block_t1 = Time::from_secs_f64((pos + block_frames as u64) as f64 / sr_f64);
+            let block_t0 = samples_to_time_floor(pos, sr);
+            let block_t1 = samples_to_time_ceil(pos + block_frames as u64, sr);
 
             if has_audible_audio_in_window(&project.timeline, block_t0, block_t1) {
                 media_pool.mix_audio_block(
@@ -1354,33 +1610,41 @@ fn export_audio_only_wav(
                     &mut clip_scratch,
                     &mut audio_buf[..needed],
                 )?;
+                pcm_bytes.resize(needed * 2, 0);
+                for (&sample, chunk) in audio_buf[..needed]
+                    .iter()
+                    .zip(pcm_bytes.as_chunks_mut::<2>().0.iter_mut())
+                {
+                    let clamped = if sample.is_finite() {
+                        sample.clamp(-1.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let s16 = (clamped * 32767.0) as i16;
+                    chunk.copy_from_slice(&s16.to_le_bytes());
+                }
+                writer.write_all(&pcm_bytes)?;
             } else {
-                audio_buf[..needed].fill(0.0);
+                writer.write_all(&SILENCE_PCM_BYTES[..needed * 2])?;
             }
-
-            pcm_bytes.clear();
-            for &sample in &audio_buf[..needed] {
-                let clamped = if sample.is_finite() {
-                    sample.clamp(-1.0, 1.0)
-                } else {
-                    0.0
-                };
-                let s16 = (clamped * 32767.0).round() as i16;
-                pcm_bytes.extend_from_slice(&s16.to_le_bytes());
-            }
-            writer.write_all(&pcm_bytes)?;
 
             pos += block_frames as u64;
-            media_pool.evict_finished_audio(&lifetimes, block_t1);
+            if block_idx.is_multiple_of(EVICT_INTERVAL_FRAMES) {
+                media_pool.evict_finished_audio(&lifetimes, block_t1);
+            }
+            block_idx += 1;
 
             if progress_tx.is_some() {
+                let frac = pos as f32 / total_samples as f32;
+                let pct = (frac * 100.0) as u8;
                 let now = Instant::now();
                 if pos >= total_samples
+                    || pct != last_progress_pct
                     || now.duration_since(last_progress)
                         >= Duration::from_millis(PROGRESS_THROTTLE_MS)
                 {
                     last_progress = now;
-                    let frac = pos as f32 / total_samples as f32;
+                    last_progress_pct = pct;
                     let elapsed = t_start.elapsed().as_secs_f64();
                     let eta = if pos > 0 {
                         elapsed * ((total_samples - pos) as f64 / pos as f64)
@@ -1526,6 +1790,10 @@ fn export_project_sync_inner(
 
     let mut yuv_planes = Yuv420pPlanes::default();
     let mut owned_layers: Vec<DecodedLayerMeta> = Vec::with_capacity(8);
+    let mut render_layers_storage: Vec<RenderLayer<'static>> = Vec::with_capacity(8);
+    let mut last_submitted_fp: Option<FrameFingerprint> = None;
+    let mut last_yuv_planes_valid = false;
+    let mut last_clip_set_sig: Option<u64> = None;
 
     for frame_idx in 0..total_frames {
         if cancel.load(Ordering::Acquire) {
@@ -1550,25 +1818,70 @@ fn export_project_sync_inner(
             cancel,
             &mut owned_layers,
         )?;
-        let render_layers = build_render_layers(&owned_layers);
+        let (fp, clip_set_sig) = compute_frame_fingerprint(&owned_layers);
 
-        if let Some(rb) = yuv_rb.as_mut() {
-            compositor.render_and_enqueue_yuv(
-                rb,
-                settings.width,
-                settings.height,
-                &render_layers,
-                frame_idx as i64,
-            )?;
-        } else {
-            let (tex, _) =
-                compositor.render_to_preview(settings.width, settings.height, &render_layers);
-            rgba_rb.readback_into(&gpu, tex, settings.width, settings.height, &mut rgba_buf)?;
-            rgba8_to_yuv420p_bt709(&rgba_buf, settings.width, settings.height, &mut yuv_planes);
-            emitter.emit_frame(frame_idx as i64, &yuv_planes, &mut encoder, &mut media_pool)?;
+        let mut reused_cached = false;
+        if last_submitted_fp == Some(fp) {
+            if let Some(rb) = yuv_rb.as_mut() {
+                while rb.pending_len() > 0 {
+                    if cancel.load(Ordering::Acquire) {
+                        drop(encoder);
+                        return Err(ExportError::Cancelled);
+                    }
+                    if let Some(done_idx) = rb.collect_oldest_into(&gpu, &mut yuv_planes)? {
+                        emitter.emit_frame(done_idx, &yuv_planes, &mut encoder, &mut media_pool)?;
+                        last_yuv_planes_valid = true;
+                    }
+                }
+            }
+            if last_yuv_planes_valid {
+                emitter.emit_frame(frame_idx as i64, &yuv_planes, &mut encoder, &mut media_pool)?;
+                reused_cached = true;
+            }
         }
 
-        media_pool.evict_finished_video(&lifetimes, t);
+        if !reused_cached {
+            let v_static = std::mem::take(&mut render_layers_storage);
+            // SAFETY: `v_static` is empty (len == 0), so no references of any lifetime exist inside it.
+            let mut render_layers: Vec<RenderLayer<'_>> = unsafe { std::mem::transmute(v_static) };
+            fill_render_layers(&owned_layers, &mut render_layers);
+
+            if let Some(rb) = yuv_rb.as_mut() {
+                compositor.render_and_enqueue_yuv(
+                    rb,
+                    settings.width,
+                    settings.height,
+                    &render_layers,
+                    frame_idx as i64,
+                )?;
+                last_submitted_fp = Some(fp);
+                last_yuv_planes_valid = false;
+            } else {
+                let (tex, _) =
+                    compositor.render_to_preview(settings.width, settings.height, &render_layers);
+                rgba_rb.readback_into(&gpu, tex, settings.width, settings.height, &mut rgba_buf)?;
+                rgba8_to_yuv420p_bt709(&rgba_buf, settings.width, settings.height, &mut yuv_planes);
+                emitter.emit_frame(frame_idx as i64, &yuv_planes, &mut encoder, &mut media_pool)?;
+                last_submitted_fp = Some(fp);
+                last_yuv_planes_valid = true;
+            }
+
+            render_layers.clear();
+            // SAFETY: `render_layers` is empty (len == 0), so no references to `owned_layers` remain.
+            render_layers_storage = unsafe {
+                std::mem::transmute::<
+                    Vec<kadr_render::RenderLayer<'_>>,
+                    Vec<kadr_render::RenderLayer<'_>>,
+                >(render_layers)
+            };
+        }
+
+        if frame_idx.is_multiple_of(EVICT_INTERVAL_FRAMES)
+            || last_clip_set_sig != Some(clip_set_sig)
+        {
+            media_pool.evict_finished_video(&lifetimes, t);
+            last_clip_set_sig = Some(clip_set_sig);
+        }
     }
 
     if let Some(rb) = yuv_rb.as_mut() {

@@ -22,7 +22,8 @@ pub fn pan_gains(pan: f32) -> (f32, f32) {
         0.0
     };
     let theta = (p + 1.0) * FRAC_PI_4;
-    (theta.cos() * SQRT_2, theta.sin() * SQRT_2)
+    let (s, c) = theta.sin_cos();
+    (c * SQRT_2, s * SQRT_2)
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -45,9 +46,70 @@ fn soft_limit(x: f32) -> f32 {
     if ax <= THRESH {
         x
     } else {
-        let excess = (ax - THRESH) / (1.0 - THRESH);
-        let limited = THRESH + (1.0 - THRESH) * excess.tanh();
+        // Branchless Padé [5/4] rational approximation for tanh(excess), clamped to <= 3.5.
+        let excess = ((ax - THRESH) * (1.0 / (1.0 - THRESH))).min(3.5);
+        let x2 = excess * excess;
+        let x4 = x2 * x2;
+        let t = excess * (945.0 + 105.0 * x2 + x4) / (945.0 + 420.0 * x2 + 15.0 * x4);
+        let limited = THRESH + (1.0 - THRESH) * t;
         x.signum() * limited.clamp(0.0, 1.0)
+    }
+}
+
+#[inline]
+fn soft_limit_block(buf: &mut [f32]) {
+    const THRESH: f32 = 0.95;
+    let mut peak = 0.0_f32;
+    let mut sum = 0.0_f32;
+    for &s in buf.iter() {
+        let a = s.abs();
+        sum += a;
+        if a > peak {
+            peak = a;
+        }
+    }
+    if peak <= THRESH && sum.is_finite() {
+        return;
+    }
+    for s in buf.iter_mut() {
+        *s = soft_limit(*s);
+    }
+}
+
+thread_local! {
+    static STREAMING_DSP_SCRATCH: std::cell::RefCell<Vec<f32>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+struct ThreadLocalScratchGuard(Vec<f32>);
+
+impl ThreadLocalScratchGuard {
+    #[inline]
+    fn take() -> Self {
+        let buf = STREAMING_DSP_SCRATCH
+            .try_with(|cell| {
+                cell.try_borrow_mut()
+                    .map(|mut b| std::mem::take(&mut *b))
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default();
+        Self(buf)
+    }
+}
+
+impl Drop for ThreadLocalScratchGuard {
+    fn drop(&mut self) {
+        if self.0.capacity() == 0 {
+            return;
+        }
+        let buf = std::mem::take(&mut self.0);
+        let _ = STREAMING_DSP_SCRATCH.try_with(|cell| {
+            if let Ok(mut slot) = cell.try_borrow_mut()
+                && buf.capacity() > slot.capacity()
+            {
+                *slot = buf;
+            }
+        });
     }
 }
 
@@ -94,9 +156,7 @@ pub fn mix_stereo_block(inputs: &[MixInput<'_>], out: &mut [f32]) {
         }
     }
 
-    for s in out.iter_mut() {
-        *s = soft_limit(*s);
-    }
+    soft_limit_block(out);
 }
 
 /// Sample storage format accepted by [`render_timeline_audio_block`] (`f32` for full-precision
@@ -220,8 +280,7 @@ fn eval_transition_fade_gain(
 fn mix_clip_unit_speed<S: PcmSample>(
     pcm: &[S],
     pcm_frames: usize,
-    src_base_rel: f64,
-    start_frame: u64,
+    src_f_at_lo: f64,
     i_lo: usize,
     i_hi: usize,
     gain_l: f32,
@@ -232,9 +291,8 @@ fn mix_clip_unit_speed<S: PcmSample>(
     if i_lo >= i_hi || pcm_frames == 0 {
         return;
     }
-    let first_src_f = src_base_rel + (start_frame + i_lo as u64) as f64;
-    let skip_neg = if first_src_f < 0.0 {
-        (-first_src_f).ceil() as usize
+    let skip_neg = if src_f_at_lo < 0.0 {
+        (-src_f_at_lo).ceil() as usize
     } else {
         0
     };
@@ -242,7 +300,7 @@ fn mix_clip_unit_speed<S: PcmSample>(
     if i_start >= i_hi {
         return;
     }
-    let src_f0 = src_base_rel + (start_frame + i_start as u64) as f64;
+    let src_f0 = src_f_at_lo + skip_neg as f64;
     let s0_start = src_f0.floor() as usize;
     if s0_start >= pcm_frames {
         return;
@@ -507,8 +565,8 @@ pub fn render_timeline_audio_block<'a, S, F>(
             if !src_step.is_finite() || src_step <= 0.0 {
                 continue;
             }
-            let src_base =
-                (clip.source_in.as_secs_f64() - clip.timeline_start.as_secs_f64() * src_step) * sr;
+            let clip_start_sample = clip.timeline_start.as_secs_f64() * sr;
+            let source_in_frames = clip.source_in.as_secs_f64() * sr;
 
             let block_s0 = (start_frame + i_lo as u64) as f64;
             let block_s1 = (start_frame + i_hi as u64) as f64;
@@ -553,8 +611,8 @@ pub fn render_timeline_audio_block<'a, S, F>(
                             mix_clip_unit_speed(
                                 pcm,
                                 pcm_frames,
-                                src_base,
-                                start_frame,
+                                source_in_frames
+                                    + ((start_frame + i_lo as u64) as f64 - clip_start_sample),
                                 i_lo,
                                 i_hi,
                                 gain_l,
@@ -572,8 +630,8 @@ pub fn render_timeline_audio_block<'a, S, F>(
                             mix_clip_unit_speed(
                                 pcm,
                                 pcm_frames,
-                                src_base,
-                                start_frame,
+                                source_in_frames
+                                    + ((start_frame + i_lo as u64) as f64 - clip_start_sample),
                                 i_lo,
                                 i_hi,
                                 gain_l,
@@ -589,8 +647,8 @@ pub fn render_timeline_audio_block<'a, S, F>(
                         mix_clip_unit_speed(
                             pcm,
                             pcm_frames,
-                            src_base,
-                            start_frame,
+                            source_in_frames
+                                + ((start_frame + i_lo as u64) as f64 - clip_start_sample),
                             i_lo,
                             i_hi,
                             pan_l,
@@ -606,7 +664,8 @@ pub fn render_timeline_audio_block<'a, S, F>(
                     if has_gain_ramp || clip_fade_active {
                         for i in i_lo..i_hi {
                             let sample_pos = (start_frame + i as u64) as f64;
-                            let src_f = src_base + sample_pos * src_step;
+                            let src_f =
+                                source_in_frames + (sample_pos - clip_start_sample) * src_step;
                             if src_f < 0.0 || src_f >= pcm_frames as f64 {
                                 continue;
                             }
@@ -639,7 +698,8 @@ pub fn render_timeline_audio_block<'a, S, F>(
                     } else {
                         for i in i_lo..i_hi {
                             let sample_pos = (start_frame + i as u64) as f64;
-                            let src_f = src_base + sample_pos * src_step;
+                            let src_f =
+                                source_in_frames + (sample_pos - clip_start_sample) * src_step;
                             if src_f < 0.0 || src_f >= pcm_frames as f64 {
                                 continue;
                             }
@@ -668,9 +728,7 @@ pub fn render_timeline_audio_block<'a, S, F>(
         }
     }
 
-    for s in out_interleaved[..frame_count * 2].iter_mut() {
-        *s = soft_limit(*s);
-    }
+    soft_limit_block(&mut out_interleaved[..frame_count * 2]);
 }
 
 /// Mixes `[start_frame .. start_frame + frame_count)` of `timeline` into `out_interleaved`
@@ -703,8 +761,8 @@ pub fn render_timeline_audio_block_streaming<F>(
     let block_t1 = kadr_core::Time::from_secs_f64((start_frame + frame_count as u64) as f64 / sr);
     let inv_n = 1.0 / (frame_count - 1).max(1) as f32;
 
-    // Lazily allocated only if at least one active clip has EQ or dynamics enabled (0 allocs on fast path).
-    let mut dsp_scratch: Vec<f32> = Vec::new();
+    // Lazily borrows a thread-local scratch buffer only if at least one active clip has EQ or dynamics enabled.
+    let mut dsp_guard: Option<ThreadLocalScratchGuard> = None;
 
     for trk in timeline.audible_audio_tracks() {
         let max_tr_pad = trk
@@ -787,11 +845,13 @@ pub fn render_timeline_audio_block_streaming<F>(
             if !src_step.is_finite() || src_step <= 0.0 {
                 continue;
             }
-            let src_base =
-                (clip.source_in.as_secs_f64() - clip.timeline_start.as_secs_f64() * src_step) * sr;
+            let clip_start_sample = clip.timeline_start.as_secs_f64() * sr;
+            let source_in_frames = clip.source_in.as_secs_f64() * sr;
 
-            let src_f_lo = src_base + (start_frame + i_lo as u64) as f64 * src_step;
-            let src_f_hi = src_base + (start_frame + (i_hi - 1) as u64) as f64 * src_step;
+            let src_f_lo = source_in_frames
+                + ((start_frame + i_lo as u64) as f64 - clip_start_sample) * src_step;
+            let src_f_hi = source_in_frames
+                + ((start_frame + (i_hi - 1) as u64) as f64 - clip_start_sample) * src_step;
             if src_f_hi + src_step < 0.0 {
                 continue;
             }
@@ -851,6 +911,9 @@ pub fn render_timeline_audio_block_streaming<F>(
 
             {
                 let dst: &mut [f32] = if needs_dsp {
+                    let dsp_scratch = &mut dsp_guard
+                        .get_or_insert_with(ThreadLocalScratchGuard::take)
+                        .0;
                     let needed_out = frame_count * 2;
                     if dsp_scratch.len() < needed_out {
                         dsp_scratch.resize(needed_out, 0.0);
@@ -863,14 +926,14 @@ pub fn render_timeline_audio_block_streaming<F>(
 
                 let mut mixed_fast = false;
                 if !clip_fade_active && (src_step - 1.0).abs() < 1e-9 {
-                    let src_base_rel = src_base - s_min as f64;
+                    let src_f_at_lo = (source_in_frames - s_min as f64)
+                        + ((start_frame + i_lo as u64) as f64 - clip_start_sample);
                     if !has_gain_ramp {
                         if left_fade.is_none() && right_fade.is_none() {
                             mix_clip_unit_speed(
                                 win_buf,
                                 win_frames,
-                                src_base_rel,
-                                start_frame,
+                                src_f_at_lo,
                                 i_lo,
                                 i_hi,
                                 gain_l,
@@ -888,8 +951,7 @@ pub fn render_timeline_audio_block_streaming<F>(
                             mix_clip_unit_speed(
                                 win_buf,
                                 win_frames,
-                                src_base_rel,
-                                start_frame,
+                                src_f_at_lo,
                                 i_lo,
                                 i_hi,
                                 gain_l,
@@ -905,8 +967,7 @@ pub fn render_timeline_audio_block_streaming<F>(
                         mix_clip_unit_speed(
                             win_buf,
                             win_frames,
-                            src_base_rel,
-                            start_frame,
+                            src_f_at_lo,
                             i_lo,
                             i_hi,
                             pan_l,
@@ -922,7 +983,8 @@ pub fn render_timeline_audio_block_streaming<F>(
                     if has_gain_ramp || clip_fade_active {
                         for i in i_lo..i_hi {
                             let sample_pos = (start_frame + i as u64) as f64;
-                            let src_f = src_base + sample_pos * src_step;
+                            let src_f =
+                                source_in_frames + (sample_pos - clip_start_sample) * src_step;
                             let rel_f = src_f - s_min as f64;
                             if rel_f < 0.0 || rel_f >= win_frames as f64 {
                                 continue;
@@ -957,7 +1019,8 @@ pub fn render_timeline_audio_block_streaming<F>(
                     } else {
                         for i in i_lo..i_hi {
                             let sample_pos = (start_frame + i as u64) as f64;
-                            let src_f = src_base + sample_pos * src_step;
+                            let src_f =
+                                source_in_frames + (sample_pos - clip_start_sample) * src_step;
                             let rel_f = src_f - s_min as f64;
                             if rel_f < 0.0 || rel_f >= win_frames as f64 {
                                 continue;
@@ -976,6 +1039,9 @@ pub fn render_timeline_audio_block_streaming<F>(
             }
 
             if needs_dsp {
+                let dsp_scratch = &mut dsp_guard
+                    .get_or_insert_with(ThreadLocalScratchGuard::take)
+                    .0;
                 let slice = &mut dsp_scratch[i_lo * 2..i_hi * 2];
                 crate::dsp::process_block_dsp(slice, sample_rate, &dsp);
                 for (out_s, &dsp_s) in out_interleaved[i_lo * 2..i_hi * 2]
@@ -988,7 +1054,5 @@ pub fn render_timeline_audio_block_streaming<F>(
         }
     }
 
-    for s in out_interleaved[..frame_count * 2].iter_mut() {
-        *s = soft_limit(*s);
-    }
+    soft_limit_block(&mut out_interleaved[..frame_count * 2]);
 }

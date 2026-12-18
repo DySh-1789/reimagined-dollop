@@ -62,12 +62,14 @@ pub struct Mp4Encoder {
     v_ost_tb: ffmpeg_next::Rational,
     v_pix_fmt: format::Pixel,
     v_frame: frame::Video,
+    v_pkt: Packet,
     v_last_dts: Option<i64>,
     a_stream_idx: usize,
     a_encoder: encoder::Audio,
     a_enc_tb: ffmpeg_next::Rational,
     a_ost_tb: ffmpeg_next::Rational,
     a_frame: frame::Audio,
+    a_pkt: Packet,
     a_frame_size: usize,
     a_pending_interleaved: Vec<f32>,
     a_pending_offset: usize,
@@ -172,12 +174,14 @@ impl Mp4Encoder {
             v_ost_tb,
             v_pix_fmt,
             v_frame,
+            v_pkt: Packet::empty(),
             v_last_dts: None,
             a_stream_idx,
             a_encoder: a_opened,
             a_enc_tb,
             a_ost_tb,
             a_frame,
+            a_pkt: Packet::empty(),
             a_frame_size,
             a_pending_interleaved: Vec::new(),
             a_pending_offset: 0,
@@ -262,6 +266,7 @@ impl Mp4Encoder {
                 &self.a_pending_interleaved[off..off + chunk_len],
                 self.a_frame_size,
                 &mut self.a_frame,
+                &mut self.a_pkt,
                 &mut self.a_encoder,
                 &mut self.a_samples_written,
                 &mut self.a_last_pts,
@@ -287,9 +292,9 @@ impl Mp4Encoder {
     }
 
     fn drain_video_packets(&mut self) -> Result<(), MediaError> {
-        let mut pkt = Packet::empty();
+        let pkt = &mut self.v_pkt;
         loop {
-            match self.v_encoder.receive_packet(&mut pkt) {
+            match self.v_encoder.receive_packet(pkt) {
                 Ok(()) => {
                     if pkt.duration() <= 0 {
                         pkt.set_duration(1);
@@ -324,6 +329,7 @@ impl Mp4Encoder {
     fn drain_audio_packets(&mut self) -> Result<(), MediaError> {
         drain_audio_packets_inner(
             &mut self.a_encoder,
+            &mut self.a_pkt,
             self.a_stream_idx,
             self.a_enc_tb,
             self.a_ost_tb,
@@ -344,6 +350,7 @@ impl Mp4Encoder {
                 &padded,
                 self.a_frame_size,
                 &mut self.a_frame,
+                &mut self.a_pkt,
                 &mut self.a_encoder,
                 &mut self.a_samples_written,
                 &mut self.a_last_pts,
@@ -384,6 +391,7 @@ fn encode_audio_slice(
     interleaved: &[f32],
     samples: usize,
     a_frame: &mut frame::Audio,
+    a_pkt: &mut Packet,
     a_encoder: &mut encoder::Audio,
     a_samples_written: &mut i64,
     a_last_pts: &mut Option<i64>,
@@ -410,22 +418,31 @@ fn encode_audio_slice(
     a_frame.set_pts(Some(*a_samples_written));
     *a_samples_written += samples as i64;
 
-    {
-        let left = a_frame.plane_mut::<f32>(0);
-        for i in 0..samples {
-            left[i] = interleaved[i * 2];
-        }
-    }
-    {
-        let right = a_frame.plane_mut::<f32>(1);
-        for i in 0..samples {
-            right[i] = interleaved[i * 2 + 1];
+    // Single-pass stereo deinterleaving into planar f32 L/R planes.
+    assert!(a_frame.samples() >= samples && interleaved.len() >= samples * 2);
+    unsafe {
+        let ptr = a_frame.as_mut_ptr();
+        let data0 = (*ptr).data[0] as *mut f32;
+        let data1 = (*ptr).data[1] as *mut f32;
+        assert!(!data0.is_null() && !data1.is_null() && data0 != data1);
+        let left = std::slice::from_raw_parts_mut(data0, samples);
+        let right = std::slice::from_raw_parts_mut(data1, samples);
+        for (i, lr) in interleaved
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .take(samples)
+            .enumerate()
+        {
+            left[i] = lr[0];
+            right[i] = lr[1];
         }
     }
 
     a_encoder.send_frame(a_frame)?;
     drain_audio_packets_inner(
         a_encoder,
+        a_pkt,
         a_stream_idx,
         a_enc_tb,
         a_ost_tb,
@@ -435,8 +452,10 @@ fn encode_audio_slice(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn drain_audio_packets_inner(
     a_encoder: &mut encoder::Audio,
+    pkt: &mut Packet,
     a_stream_idx: usize,
     a_enc_tb: ffmpeg_next::Rational,
     a_ost_tb: ffmpeg_next::Rational,
@@ -444,9 +463,8 @@ fn drain_audio_packets_inner(
     last_dts: &mut Option<i64>,
     octx: &mut format::context::Output,
 ) -> Result<(), MediaError> {
-    let mut pkt = Packet::empty();
     loop {
-        match a_encoder.receive_packet(&mut pkt) {
+        match a_encoder.receive_packet(pkt) {
             Ok(()) => {
                 pkt.set_stream(a_stream_idx);
                 pkt.rescale_ts(a_enc_tb, a_ost_tb);
@@ -605,6 +623,15 @@ fn open_video_encoder(
                     opts.set("preset", &cfg.preset);
                     if cfg.bitrate_kbps.is_none() {
                         opts.set("crf", &cfg.crf.to_string());
+                    }
+                    if matches!(
+                        cfg.preset.as_str(),
+                        "ultrafast" | "superfast" | "veryfast" | "faster"
+                    ) {
+                        opts.set(
+                            "x264-params",
+                            "rc-lookahead=10:me=hex:subme=4:trellis=0:slices=4",
+                        );
                     }
                 }
                 "h264_nvenc" => {

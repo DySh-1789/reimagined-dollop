@@ -313,7 +313,7 @@ impl Project {
             }
         }
         self.timeline
-            .validate(&self.media)
+            .validate_with_clips(&self.media, &seen_clip_ids)
             .map_err(|e| e.to_string())?;
         Ok(())
     }

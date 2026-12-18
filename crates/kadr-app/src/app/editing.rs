@@ -6,12 +6,12 @@ use crate::shortcuts::{self, ShortcutAction};
 use crate::workspace::WorkspacePreset;
 use kadr_core::{
     AddClips, AddMarker, AddTitle, AddTrack, AspectPreset, CaptionStyle, ClearKeyframes, Clip,
-    ClipAttributesClipboard, ClipId, ClipPropsSnapshot, ColorPreset, Command, EditError,
-    InsertFreezeFrame, LinkId, LutGradeParams, Marker, MarkerColor, MediaId, PasteClipAttributes,
-    Project, Rational, RemoveAudioOnly, RemoveClips, RemoveKeyframe, RemoveTitle, RemoveTransition,
-    ReplaceClipAudio, RippleDelete, SetClipAudioDsp, SetClipEffects, SetClipProps, SetKeyframe,
-    SetSequenceSettings, SetTransitionKind, SplitAt, Time, TitlePreset, Track, TrackId, TrackKind,
-    UnlinkClips, UpdateTitle, format_youtube_chapters, remove_autosave,
+    ClipAttributesClipboard, ClipId, ClipPropsSnapshot, ColorPreset, Command, CompoundCommand,
+    EditError, InsertFreezeFrame, LinkId, LutGradeParams, Marker, MarkerColor, MediaId,
+    PasteClipAttributes, Project, Rational, RemoveAudioOnly, RemoveClips, RemoveKeyframe,
+    RemoveTitle, RemoveTransition, ReplaceClipAudio, RippleDelete, SetClipAudioDsp, SetClipEffects,
+    SetClipProps, SetKeyframe, SetSequenceSettings, SetTransitionKind, SplitAt, Time, TitlePreset,
+    Track, TrackId, TrackKind, UnlinkClips, UpdateTitle, format_youtube_chapters, remove_autosave,
 };
 use kadr_playback::PlaybackState;
 use std::any::Any;
@@ -755,12 +755,16 @@ impl KadrApp {
             }
         }
 
-        // Process strictly from end to start (.rev()) so each RippleDelete never shifts earlier timestamps.
+        // Stage all split/ripple-delete commands strictly from end to start (.rev()) on a scratch
+        // project clone so earlier timestamps never shift and every generated SplitAt ClipId is
+        // captured inside one atomic CompoundCommand undo step.
         const BOUNDARY_SNAP_TICKS: i64 = 10_000; // 10 ms tolerance against degenerate sliver splits
+        let mut staging = self.project.clone();
+        let mut cmds: Vec<Box<dyn Command>> = Vec::new();
         let mut cut_count = 0usize;
         for (mut tl_s, mut tl_e) in merged.into_iter().rev() {
             // Find the clip covering this silence span on the same track
-            let Some(cur_id) = self.project.timeline.find_track(trk_id).and_then(|t| {
+            let Some(cur_id) = staging.timeline.find_track(trk_id).and_then(|t| {
                 t.clips
                     .iter()
                     .find(|c| tl_s >= c.timeline_start && tl_e <= c.timeline_end())
@@ -768,7 +772,7 @@ impl KadrApp {
             }) else {
                 continue;
             };
-            let Some((_, cur_clip)) = self.project.timeline.find_clip(cur_id) else {
+            let Some((_, cur_clip)) = staging.timeline.find_clip(cur_id) else {
                 continue;
             };
             let cur_start = cur_clip.timeline_start;
@@ -787,50 +791,84 @@ impl KadrApp {
 
             // If the entire remaining clip is silent, ripple-delete it directly without splitting
             if tl_s <= cur_start && tl_e >= cur_end {
-                let before_rev = self.history.revision();
-                self.execute_command(Box::new(RippleDelete::new(vec![cur_id], false)));
-                if self.history.revision() != before_rev {
+                let mut del_cmd: Box<dyn Command> =
+                    Box::new(RippleDelete::new(vec![cur_id], false));
+                if del_cmd.apply(&mut staging).is_ok() {
+                    cmds.push(del_cmd);
                     cut_count += 1;
                 }
                 continue;
             }
 
+            let interval_start_len = cmds.len();
+            let mut interval_ok = true;
+
             // Split right boundary first if strictly inside (leaves left piece with cur_id)
             if tl_e < cur_end {
-                let before_rev = self.history.revision();
-                self.execute_command(Box::new(SplitAt::new(cur_id, tl_e, false)));
-                if self.history.revision() == before_rev {
-                    continue;
+                let mut split_right: Box<dyn Command> = Box::new(SplitAt::new(cur_id, tl_e, false));
+                if split_right.apply(&mut staging).is_ok() {
+                    cmds.push(split_right);
+                } else {
+                    interval_ok = false;
                 }
             }
             // Split left boundary if strictly inside
-            if tl_s > cur_start {
-                let before_rev = self.history.revision();
-                self.execute_command(Box::new(SplitAt::new(cur_id, tl_s, false)));
-                if self.history.revision() == before_rev {
-                    continue;
+            if interval_ok && tl_s > cur_start {
+                let mut split_left: Box<dyn Command> = Box::new(SplitAt::new(cur_id, tl_s, false));
+                if split_left.apply(&mut staging).is_ok() {
+                    cmds.push(split_left);
+                } else {
+                    interval_ok = false;
                 }
             }
 
             // Locate the exact silent segment starting at tl_s and ripple-delete it
-            if let Some(seg_id) = self.project.timeline.find_track(trk_id).and_then(|t| {
-                t.clips
-                    .iter()
-                    .find(|c| {
-                        (c.timeline_start.0 - tl_s.0).abs() <= BOUNDARY_SNAP_TICKS
-                            && (c.timeline_end().0 - tl_e.0).abs() <= BOUNDARY_SNAP_TICKS
-                    })
-                    .map(|c| c.id)
-            }) {
-                let before_rev = self.history.revision();
-                self.execute_command(Box::new(RippleDelete::new(vec![seg_id], false)));
-                if self.history.revision() != before_rev {
+            if interval_ok
+                && let Some(seg_id) = staging.timeline.find_track(trk_id).and_then(|t| {
+                    t.clips
+                        .iter()
+                        .find(|c| {
+                            (c.timeline_start.0 - tl_s.0).abs() <= BOUNDARY_SNAP_TICKS
+                                && (c.timeline_end().0 - tl_e.0).abs() <= BOUNDARY_SNAP_TICKS
+                        })
+                        .map(|c| c.id)
+                })
+            {
+                let mut del_cmd: Box<dyn Command> =
+                    Box::new(RippleDelete::new(vec![seg_id], false));
+                if del_cmd.apply(&mut staging).is_ok() {
+                    cmds.push(del_cmd);
                     cut_count += 1;
+                } else {
+                    interval_ok = false;
+                }
+            } else {
+                interval_ok = false;
+            }
+
+            if !interval_ok {
+                while cmds.len() > interval_start_len {
+                    if let Some(mut prev) = cmds.pop() {
+                        prev.revert(&mut staging);
+                    }
                 }
             }
         }
+
+        if !cmds.is_empty() {
+            let before_rev = self.history.revision();
+            self.execute_command(Box::new(CompoundCommand::new("Cut Silences", cmds)));
+            if self.history.revision() != before_rev {
+                self.set_status(format!(
+                    "{}: {cut_count}",
+                    self.lang
+                        .t("Removed silent segments", "Удалено пауз тишины")
+                ));
+                return;
+            }
+        }
         self.set_status(format!(
-            "{}: {cut_count}",
+            "{}: 0",
             self.lang
                 .t("Removed silent segments", "Удалено пауз тишины")
         ));

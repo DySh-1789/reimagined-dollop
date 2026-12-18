@@ -181,6 +181,7 @@ pub fn layer_uses_fast_path(layer: &RenderLayer<'_>) -> bool {
 struct RenderTarget {
     width: u32,
     height: u32,
+    format: wgpu::TextureFormat,
     texture: wgpu::Texture,
     view: wgpu::TextureView,
 }
@@ -224,6 +225,7 @@ impl RenderTarget {
         Self {
             width,
             height,
+            format,
             texture,
             view,
         }
@@ -252,7 +254,7 @@ impl RenderTarget {
         usage: wgpu::TextureUsages,
         view_formats: &[wgpu::TextureFormat],
     ) -> bool {
-        if self.width != width || self.height != height {
+        if self.width != width || self.height != height || self.format != format {
             *self = Self::new_with_view_formats(
                 device,
                 label,
@@ -862,16 +864,24 @@ impl Compositor {
         h: u32,
         layers: &[RenderLayer<'_>],
     ) {
-        let has_transition = layers
+        // CPU occlusion culling: skip layers completely covered by a later opaque fullscreen layer
+        // before FrameUploader::upload() and draw encoding.
+        let cull_start = layers
+            .iter()
+            .rposition(|l| layer_fully_occludes_canvas(l, w, h))
+            .unwrap_or(0);
+        let visible_layers = &layers[cull_start..];
+
+        let has_transition = visible_layers
             .iter()
             .any(|l| matches!(l, RenderLayer::Transition { .. }));
         self.begin_frame(has_transition);
 
         let mut canvas_cleared = false;
-        let mut pending_draws: Vec<CanvasDraw> = Vec::with_capacity(layers.len());
+        let mut pending_draws: Vec<CanvasDraw> = Vec::with_capacity(visible_layers.len());
         let mut tr_a_in_pending = false;
 
-        for layer in layers {
+        for layer in visible_layers {
             match layer {
                 RenderLayer::Single(clip) => {
                     let fast_path = layer_uses_fast_path(layer);
@@ -1299,20 +1309,13 @@ impl Compositor {
             "comp_u",
             bytemuck::bytes_of(&u),
         );
-        self.prune_evicted_bind_groups();
         let fid = clip.frame.frame_id;
-        if fid != 0 {
-            if uploaded.cache_hit
-                && let Some(cached_bg) = self.comp_bg_cache.get(&(fid, ubuf_slot))
-            {
-                self.comp_bg_hits = self.comp_bg_hits.saturating_add(1);
-                return cached_bg.clone();
-            }
-            if !uploaded.cache_hit {
-                self.comp_bg_cache.retain(|&(cached_fid, _), _| {
-                    cached_fid != fid && self.uploader.has_cached_frame(cached_fid)
-                });
-            }
+        if fid != 0
+            && uploaded.cache_hit
+            && let Some(cached_bg) = self.comp_bg_cache.get(&(fid, ubuf_slot))
+        {
+            self.comp_bg_hits = self.comp_bg_hits.saturating_add(1);
+            return cached_bg.clone();
         }
         let bg = self
             .ctx
@@ -1349,6 +1352,57 @@ impl Compositor {
         }
         bg
     }
+}
+
+/// Returns `true` when `layer` is an opaque, uncropped, non-rotated, non-RGBA8,
+/// `BlendMode::Normal` single clip covering the entire `canvas_w x canvas_h` viewport.
+fn layer_fully_occludes_canvas(layer: &RenderLayer<'_>, canvas_w: u32, canvas_h: u32) -> bool {
+    let RenderLayer::Single(clip) = layer else {
+        return false;
+    };
+    if clip.frame.format == PixelFormat::Rgba8
+        || clip.effects.blend_mode != BlendMode::Normal
+        || clip.effects.chroma_key_enabled
+        || finite_clamp(clip.opacity, 0.0, 1.0, 1.0) < 0.999
+    {
+        return false;
+    }
+    if finite_clamp(clip.effects.crop_left, 0.0, 1.0, 0.0) > 1e-4
+        || finite_clamp(clip.effects.crop_right, 0.0, 1.0, 0.0) > 1e-4
+        || finite_clamp(clip.effects.crop_top, 0.0, 1.0, 0.0) > 1e-4
+        || finite_clamp(clip.effects.crop_bottom, 0.0, 1.0, 0.0) > 1e-4
+    {
+        return false;
+    }
+    if finite_or(clip.transform.rotation_deg, 0.0).abs() > 1e-4
+        || clip.base_rotation_deg.rem_euclid(90) != 0
+    {
+        return false;
+    }
+    let src_w = clip.frame.width as f32;
+    let src_h = clip.frame.height as f32;
+    let cw = canvas_w as f32;
+    let ch = canvas_h as f32;
+    if src_w < 1.0 || src_h < 1.0 || cw < 1.0 || ch < 1.0 {
+        return false;
+    }
+    let base_rad = (clip.base_rotation_deg as f32).to_radians();
+    let cos_b = base_rad.cos().abs();
+    let sin_b = base_rad.sin().abs();
+    let base_w = src_w * cos_b + src_h * sin_b;
+    let base_h = src_w * sin_b + src_h * cos_b;
+    let fit = (cw / base_w.max(1.0)).min(ch / base_h.max(1.0));
+    let scale_x = finite_or(clip.transform.scale_x, 1.0).abs();
+    let scale_y = finite_or(clip.transform.scale_y, 1.0).abs();
+    let ndc_half_x = (base_w * fit * scale_x) / cw;
+    let ndc_half_y = (base_h * fit * scale_y) / ch;
+    let ox = finite_or(clip.transform.x, 0.0);
+    let oy = finite_or(clip.transform.y, 0.0);
+    const EPS: f32 = 1e-4;
+    ox - ndc_half_x <= -1.0 + EPS
+        && ox + ndc_half_x >= 1.0 - EPS
+        && oy - ndc_half_y <= -1.0 + EPS
+        && oy + ndc_half_y >= 1.0 - EPS
 }
 
 #[inline]

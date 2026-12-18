@@ -98,7 +98,13 @@ pub fn show(ui: &mut egui::Ui, meter: &AudioMeterState, wide: bool, lang: Langua
         draw_channel_bar(painter, right_bar, snap.peak_r, snap.rms_r, snap.hold_r);
 
         // dB tick marks (and labels in wide mode)
-        for db in [0.0_f32, -6.0, -12.0, -24.0, -48.0] {
+        for (db, label) in [
+            (0.0_f32, "0"),
+            (-6.0, "-6"),
+            (-12.0, "-12"),
+            (-24.0, "-24"),
+            (-48.0, "-48"),
+        ] {
             let norm = db_to_meter_norm(db);
             let y = inner_bot - norm * inner_h;
             let tick_col = if db >= -0.1 {
@@ -116,7 +122,7 @@ pub fn show(ui: &mut egui::Ui, meter: &AudioMeterState, wide: bool, lang: Langua
                 painter.text(
                     Pos2::new(meter_rect.right() - 3.0, y),
                     egui::Align2::RIGHT_CENTER,
-                    format!("{db:.0}"),
+                    label,
                     FontId::monospace(8.5),
                     tick_col,
                 );

@@ -56,7 +56,7 @@ pub fn load_or_generate_thumbnail(asset: &MediaAsset) -> Result<Thumbnail, Media
     };
 
     if let Some(cache_path) = cache_file_for(&asset.path, "thumb_v2.png") {
-        save_png(&cache_path, &thumb);
+        save_png(&cache_path, thumb.width, thumb.height, &thumb.rgba8);
     }
     Ok(thumb)
 }
@@ -80,6 +80,11 @@ fn decode_single_video_thumb(
         kind: codec::threading::Type::Frame,
         count: 1,
     });
+    unsafe {
+        let avctx = ctx.as_mut_ptr();
+        (*avctx).skip_frame = ffmpeg_next::ffi::AVDiscard::AVDISCARD_NONKEY;
+        (*avctx).skip_loop_filter = ffmpeg_next::ffi::AVDiscard::AVDISCARD_ALL;
+    }
     let mut decoder = ctx.decoder().video()?;
     discard_other_streams(&mut ictx, stream_index);
 
@@ -168,12 +173,9 @@ fn decode_single_video_thumb(
     })
 }
 
-fn save_png(path: &Path, thumb: &Thumbnail) {
-    if let Some(img) = image::ImageBuffer::<image::Rgba<u8>, &[u8]>::from_raw(
-        thumb.width,
-        thumb.height,
-        thumb.rgba8.as_slice(),
-    ) {
+fn save_png(path: &Path, width: u32, height: u32, rgba8: &[u8]) {
+    if let Some(img) = image::ImageBuffer::<image::Rgba<u8>, &[u8]>::from_raw(width, height, rgba8)
+    {
         let mut buf = std::io::Cursor::new(Vec::new());
         if img.write_to(&mut buf, image::ImageFormat::Png).is_ok() {
             let _ = crate::pts_index::atomic_write_bytes(path, buf.get_ref());
@@ -252,12 +254,12 @@ pub fn load_or_generate_scrub_strip_cancellable(
         cancel,
     )?;
     if let Some(cache_path) = cache_file_for(&asset.path, "scrub_strip_v2.png") {
-        let thumb_view = Thumbnail {
-            width: strip.total_width(),
-            height: strip.frame_height,
-            rgba8: strip.rgba8.clone(),
-        };
-        save_png(&cache_path, &thumb_view);
+        save_png(
+            &cache_path,
+            strip.total_width(),
+            strip.frame_height,
+            &strip.rgba8,
+        );
     }
     Ok(strip)
 }
@@ -268,17 +270,25 @@ fn decode_video_scrub_strip(
     duration_us: i64,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<ScrubStrip, MediaError> {
+    const HYBRID_SEEK_GAP_US: i64 = 30_000_000;
+
     crate::init();
     let mut ictx = format::input(path)?;
     let origin_us = crate::ts::resolve_container_origin(path, &ictx, stream_index).to_micros();
     let stream = ictx
         .stream(stream_index)
         .ok_or(MediaError::InvalidStream(stream_index))?;
+    let stream_tb = stream.time_base();
     let mut ctx = codec::context::Context::from_parameters(stream.parameters())?;
     ctx.set_threading(codec::threading::Config {
         kind: codec::threading::Type::Frame,
         count: 1,
     });
+    unsafe {
+        let avctx = ctx.as_mut_ptr();
+        (*avctx).skip_frame = ffmpeg_next::ffi::AVDiscard::AVDISCARD_NONKEY;
+        (*avctx).skip_loop_filter = ffmpeg_next::ffi::AVDiscard::AVDISCARD_ALL;
+    }
     let mut decoder = ctx.decoder().video()?;
     discard_other_streams(&mut ictx, stream_index);
 
@@ -287,10 +297,48 @@ fn decode_video_scrub_strip(
     let mut strip_rgba = vec![0u8; (total_w * dst_h * 4) as usize];
     let mut scaler: Option<(format::Pixel, u32, u32, software::scaling::Context)> = None;
     let mut ff_frame = frame::Video::empty();
-    let mut rgba_frame = frame::Video::empty();
     let mut pkt = Packet::empty();
     let mut got_any = false;
     let mut last_valid_tile: Option<u32> = None;
+    let mut last_frame_us: Option<i64> = None;
+
+    let frame_us = |f: &frame::Video| -> Option<i64> {
+        f.timestamp()
+            .or_else(|| f.pts())
+            .map(|raw| crate::ts::ff_ts_to_time(raw, stream_tb).to_micros())
+    };
+
+    let decode_next_keyframe = |ictx: &mut format::context::Input,
+                                decoder: &mut codec::decoder::Video,
+                                pkt: &mut Packet,
+                                ff_frame: &mut frame::Video|
+     -> Result<bool, MediaError> {
+        while crate::read_packet(ictx, pkt).is_ok() {
+            if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                return Err(MediaError::Cancelled);
+            }
+            if pkt.stream() != stream_index {
+                continue;
+            }
+            match decoder.send_packet(pkt) {
+                Ok(()) => {}
+                Err(ffmpeg_next::Error::Other { errno }) if errno == ffmpeg_next::error::EAGAIN => {
+                    if decoder.receive_frame(ff_frame).is_ok() {
+                        return Ok(true);
+                    }
+                    if decoder.send_packet(pkt).is_err() {
+                        continue;
+                    }
+                }
+                Err(_) => continue,
+            }
+            if decoder.receive_frame(ff_frame).is_ok() {
+                return Ok(true);
+            }
+        }
+        let _ = decoder.send_eof();
+        Ok(decoder.receive_frame(ff_frame).is_ok())
+    };
 
     for idx in 0..SCRUB_STRIP_FRAMES {
         if cancel.load(std::sync::atomic::Ordering::Acquire) {
@@ -299,78 +347,46 @@ fn decode_video_scrub_strip(
         let frac = (idx as f64 + 0.5) / SCRUB_STRIP_FRAMES as f64;
         let rel_us = ((duration_us as f64) * frac).round().max(0.0) as i64;
         let sample_us = origin_us.saturating_add(rel_us);
-        crate::seek_with_fallback(&mut ictx, sample_us);
-        decoder.flush();
 
         let mut decoded = false;
-        while crate::read_packet(&mut ictx, &mut pkt).is_ok() {
-            if cancel.load(std::sync::atomic::Ordering::Acquire) {
-                return Err(MediaError::Cancelled);
-            }
-            if pkt.stream() != stream_index {
-                continue;
-            }
-            match decoder.send_packet(&pkt) {
-                Ok(()) => {}
-                Err(ffmpeg_next::Error::Other { errno }) if errno == ffmpeg_next::error::EAGAIN => {
-                    if decoder.receive_frame(&mut ff_frame).is_ok() {
-                        decoded = true;
-                        break;
-                    }
-                    if decoder.send_packet(&pkt).is_err() {
-                        continue;
-                    }
-                }
-                Err(_) => continue,
-            }
-            if decoder.receive_frame(&mut ff_frame).is_ok() {
-                decoded = true;
-                break;
-            }
-        }
-        if !decoded {
-            let _ = decoder.send_eof();
-            if decoder.receive_frame(&mut ff_frame).is_ok() {
-                decoded = true;
-            }
-        }
-        if !decoded {
-            crate::seek_with_fallback(&mut ictx, origin_us);
+        let need_seek = match last_frame_us {
+            None => true,
+            Some(cur) if cur >= sample_us => false,
+            Some(cur) => sample_us.saturating_sub(cur) > HYBRID_SEEK_GAP_US,
+        };
+
+        if need_seek {
+            crate::seek_with_fallback(&mut ictx, sample_us);
             decoder.flush();
-            while crate::read_packet(&mut ictx, &mut pkt).is_ok() {
-                if cancel.load(std::sync::atomic::Ordering::Acquire) {
-                    return Err(MediaError::Cancelled);
-                }
-                if pkt.stream() != stream_index {
-                    continue;
-                }
-                match decoder.send_packet(&pkt) {
-                    Ok(()) => {}
-                    Err(ffmpeg_next::Error::Other { errno })
-                        if errno == ffmpeg_next::error::EAGAIN =>
-                    {
-                        if decoder.receive_frame(&mut ff_frame).is_ok() {
-                            decoded = true;
-                            break;
-                        }
-                        if decoder.send_packet(&pkt).is_err() {
-                            continue;
-                        }
-                    }
-                    Err(_) => continue,
-                }
-                if decoder.receive_frame(&mut ff_frame).is_ok() {
-                    decoded = true;
+            last_frame_us = None;
+            decoded = decode_next_keyframe(&mut ictx, &mut decoder, &mut pkt, &mut ff_frame)?;
+            if decoded {
+                last_frame_us = frame_us(&ff_frame);
+            }
+        } else if last_frame_us.is_some_and(|cur| cur >= sample_us) {
+            decoded = true;
+        } else {
+            // Single-pass forward scan to the next keyframe at or after `sample_us`.
+            while decode_next_keyframe(&mut ictx, &mut decoder, &mut pkt, &mut ff_frame)? {
+                decoded = true;
+                let cur = frame_us(&ff_frame);
+                last_frame_us = cur;
+                if cur.is_none_or(|us| us >= sample_us) {
                     break;
                 }
             }
-            if !decoded {
-                let _ = decoder.send_eof();
-                if decoder.receive_frame(&mut ff_frame).is_ok() {
-                    decoded = true;
-                }
+        }
+
+        if !decoded && !got_any {
+            crate::seek_with_fallback(&mut ictx, origin_us);
+            decoder.flush();
+            last_frame_us = None;
+            decoded = decode_next_keyframe(&mut ictx, &mut decoder, &mut pkt, &mut ff_frame)?;
+            if decoded {
+                last_frame_us = frame_us(&ff_frame);
             }
         }
+
         if !decoded {
             if let Some(prev_idx) = last_valid_tile {
                 let row_bytes = (dst_w * 4) as usize;
@@ -408,19 +424,39 @@ fn decode_video_scrub_strip(
             scaler = Some((ffmt, fw, fh, s));
         }
         let (_, _, _, s) = scaler.as_mut().ok_or(MediaError::FrameNotFound)?;
-        s.run(&ff_frame, &mut rgba_frame)?;
 
-        let src_stride = rgba_frame.stride(0);
-        let src_data = rgba_frame.data(0);
         let row_bytes = (dst_w * 4) as usize;
         let dst_stride = (total_w * 4) as usize;
         let x_off = (idx * dst_w * 4) as usize;
-        for r in 0..dst_h as usize {
-            let s0 = r * src_stride;
-            let s1 = (s0 + row_bytes).min(src_data.len());
-            let d0 = r * dst_stride + x_off;
-            if s0 < src_data.len() && d0 + (s1 - s0) <= strip_rgba.len() {
-                strip_rgba[d0..d0 + (s1 - s0)].copy_from_slice(&src_data[s0..s1]);
+        let last_byte = (dst_h.saturating_sub(1) as usize)
+            .saturating_mul(dst_stride)
+            .saturating_add(x_off)
+            .saturating_add(row_bytes);
+        if dst_h > 0
+            && dst_w > 0
+            && dst_stride <= std::ffi::c_int::MAX as usize
+            && fh <= std::ffi::c_int::MAX as u32
+            && last_byte <= strip_rgba.len()
+        {
+            unsafe {
+                let src_ptr = ff_frame.as_ptr();
+                let dst_ptr = strip_rgba.as_mut_ptr().add(x_off);
+                let dst_data: [*mut u8; 4] = [
+                    dst_ptr,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                ];
+                let dst_linesize: [std::ffi::c_int; 4] = [dst_stride as std::ffi::c_int, 0, 0, 0];
+                ffmpeg_next::ffi::sws_scale(
+                    s.as_mut_ptr(),
+                    (*src_ptr).data.as_ptr() as *const *const u8,
+                    (*src_ptr).linesize.as_ptr(),
+                    0,
+                    fh as std::ffi::c_int,
+                    dst_data.as_ptr(),
+                    dst_linesize.as_ptr(),
+                );
             }
         }
         last_valid_tile = Some(idx);

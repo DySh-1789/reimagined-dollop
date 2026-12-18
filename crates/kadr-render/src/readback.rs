@@ -7,7 +7,6 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 const MAP_POLL_TIMEOUT: Duration = Duration::from_secs(10);
-const MAP_POLL_STEP: Duration = Duration::from_millis(1);
 
 pub fn align_bytes_per_row(unaligned: u32) -> u32 {
     let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
@@ -800,11 +799,15 @@ fn await_map_rx(
                 return Err(RenderError::BufferAsync(wgpu::BufferAsyncError));
             }
             Err(mpsc::TryRecvError::Empty) => {
-                if Instant::now() >= deadline {
+                let now = Instant::now();
+                if now >= deadline {
                     return Err(RenderError::BufferAsync(wgpu::BufferAsyncError));
                 }
-                ctx.device.poll(wgpu::PollType::Poll)?;
-                std::thread::sleep(MAP_POLL_STEP);
+                let remaining = deadline.saturating_duration_since(now);
+                ctx.device.poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: Some(remaining),
+                })?;
             }
         }
     }

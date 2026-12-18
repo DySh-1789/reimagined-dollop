@@ -94,12 +94,9 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
     return out;
 }
 
-fn srgb_to_linear_ch(c: f32) -> f32 {
-    let x = clamp(select(0.0, c, c == c), 0.0, 1.0);
-    if x <= 0.04045 {
-        return x / 12.92;
-    }
-    return pow((x + 0.055) / 1.055, 2.4);
+fn srgb_to_linear_ch(x: f32) -> f32 {
+    let c = clamp(select(0.0, x, x == x), 0.0, 1.0);
+    return c * (c * (c * 0.305306011 + 0.682171111) + 0.012522878);
 }
 
 fn sample_source_srgb(uv_in: vec2<f32>) -> vec4<f32> {
@@ -161,13 +158,18 @@ fn sample_source_srgb(uv_in: vec2<f32>) -> vec4<f32> {
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    if in.uv.x < 0.0 || in.uv.x > 1.0 || in.uv.y < 0.0 || in.uv.y > 1.0 {
+    // Screen-space UV footprint computed in uniform control flow before any discard.
+    let aa_w = max(fwidth(in.uv), vec2<f32>(1e-5));
+    let sd_xy = min(in.uv, vec2<f32>(1.0) - in.uv);
+    let cov_xy = clamp(vec2<f32>(0.5) + sd_xy / aa_w, vec2<f32>(0.0), vec2<f32>(1.0));
+    let edge_alpha = cov_xy.x * cov_xy.y;
+    if edge_alpha <= 0.001 {
         discard;
     }
 
     let gamma_rgba = sample_source_srgb(in.uv);
-    let alpha = clamp(gamma_rgba.a * params.opacity, 0.0, 1.0);
-    if alpha <= 0.0 {
+    let out_a = clamp(gamma_rgba.a * params.opacity, 0.0, 1.0) * edge_alpha;
+    if out_a <= 0.0 {
         discard;
     }
 
@@ -177,5 +179,5 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         srgb_to_linear_ch(gamma_rgba.b),
     );
 
-    return vec4<f32>(rgb, alpha);
+    return vec4<f32>(rgb, out_a);
 }

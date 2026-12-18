@@ -4,6 +4,11 @@ use std::f64::consts::PI;
 const SILENCE_FLOOR_LUFS: f32 = -120.0;
 const SILENCE_FLOOR_DBTP: f32 = -120.0;
 const ABSOLUTE_GATE_LUFS: f64 = -70.0;
+const HIST_MIN_LUFS: f64 = -70.0;
+const HIST_RES_LU: f64 = 0.1;
+const HIST_BINS: usize = 900; // [-70.0, +20.0) LUFS at 0.1 LU resolution
+const TP_PHASES: usize = 4;
+const TP_TAPS: usize = 12;
 
 /// Integrated loudness (ITU-R BS.1770 / EBU R128) and true-peak measurement summary.
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -26,6 +31,59 @@ impl Default for LoudnessStats {
 #[inline(always)]
 fn sanitize(x: f32) -> f32 {
     if x.is_finite() { x } else { 0.0 }
+}
+
+/// Builds a 4-phase × 12-tap (48-tap) Blackman-windowed sinc polyphase FIR bank
+/// normalized to unity DC gain per phase (ITU-R BS.1770-4 style 4× oversampling).
+fn build_true_peak_fir() -> [[f64; TP_TAPS]; TP_PHASES] {
+    let mut bank = [[0.0_f64; TP_TAPS]; TP_PHASES];
+    let center = (TP_TAPS / 2 - 1) as f64;
+    let half = TP_TAPS as f64 * 0.5;
+
+    for (p, taps) in bank.iter_mut().enumerate() {
+        let frac = p as f64 / TP_PHASES as f64;
+        let mut sum = 0.0_f64;
+        for (k, tap) in taps.iter_mut().enumerate() {
+            let x = (k as f64 - center) - frac;
+            let sinc = if x.abs() < 1e-12 {
+                1.0
+            } else {
+                (PI * x).sin() / (PI * x)
+            };
+            let window = if x.abs() < half {
+                let u = PI * x / half;
+                0.42 + 0.5 * u.cos() + 0.08 * (2.0 * u).cos()
+            } else {
+                0.0
+            };
+            let w = sinc * window;
+            *tap = w;
+            sum += w;
+        }
+        if sum.abs() > 1e-12 {
+            let inv = 1.0 / sum;
+            for tap in taps.iter_mut() {
+                *tap *= inv;
+            }
+        }
+    }
+    bank
+}
+
+#[inline]
+fn eval_polyphase_peak(hist: &[f32], fir: &[[f64; TP_TAPS]; TP_PHASES]) -> f32 {
+    let mut max_p = 0.0_f32;
+    for taps in fir.iter().skip(1) {
+        let mut acc = 0.0_f64;
+        for (&s, &h) in hist.iter().zip(taps.iter()) {
+            acc += s as f64 * h;
+        }
+        let v = acc.abs() as f32;
+        if v.is_finite() && v > max_p {
+            max_p = v;
+        }
+    }
+    max_p
 }
 
 /// Builds the two-stage ITU-R BS.1770 K-weighting biquad filter pair for `sample_rate`.
@@ -97,19 +155,33 @@ fn k_weighting_filters(sample_rate: u32) -> (StereoBiquad, StereoBiquad) {
     (StereoBiquad::new(pre), StereoBiquad::new(rlb))
 }
 
-/// Evaluates Catmull-Rom 4-point cubic interpolation at `t in (0, 1)` to estimate inter-sample peaks.
 #[inline]
-fn catmull_rom(y0: f32, y1: f32, y2: f32, y3: f32, t: f32) -> f32 {
-    let t2 = t * t;
-    let t3 = t2 * t;
-    0.5 * ((2.0 * y1)
-        + (-y0 + y2) * t
-        + (2.0 * y0 - 5.0 * y1 + 4.0 * y2 - y3) * t2
-        + (-y0 + 3.0 * y1 - 3.0 * y2 + y3) * t3)
+fn record_gated_block(
+    z: f64,
+    hist_count: &mut [u64; HIST_BINS],
+    hist_energy: &mut [f64; HIST_BINS],
+    abs_sum: &mut f64,
+    abs_count: &mut u64,
+) {
+    if z <= 1e-12 || !z.is_finite() {
+        return;
+    }
+    let lufs = -0.691 + 10.0 * z.log10();
+    if lufs > ABSOLUTE_GATE_LUFS {
+        *abs_sum += z;
+        *abs_count += 1;
+        let idx = (((lufs - HIST_MIN_LUFS) / HIST_RES_LU).floor() as isize)
+            .clamp(0, (HIST_BINS - 1) as isize) as usize;
+        hist_count[idx] += 1;
+        hist_energy[idx] += z;
+    }
 }
 
-/// Measures integrated loudness (LUFS via K-weighting + ITU-R BS.1770 400 ms / 75% overlap gating),
-/// 4x interpolated true peak (dBTP), and recommended normalization gain towards `target_lufs`.
+/// Measures integrated loudness (LUFS via K-weighting + streaming O(1)-memory ITU-R BS.1770
+/// 400 ms / 75% overlap gating using a fixed 900-bucket histogram), 4× 12-tap windowed-sinc
+/// polyphase FIR true peak (dBTP), and recommended normalization gain towards `target_lufs`.
+///
+/// Strictly O(1) memory with zero heap allocations regardless of input length.
 pub fn measure_loudness(
     stereo_interleaved: &[f32],
     sample_rate: u32,
@@ -121,55 +193,86 @@ pub fn measure_loudness(
     }
 
     let (mut pre, mut rlb) = k_weighting_filters(sample_rate);
-    let mut k_energy = Vec::with_capacity(frames);
+    let fir = build_true_peak_fir();
+
+    // Doubled delay lines avoid rotate_left memmove per sample while keeping contiguous slices.
+    let mut hl = [0.0_f32; TP_TAPS * 2];
+    let mut hr = [0.0_f32; TP_TAPS * 2];
+    let mut hpos = 0_usize;
     let mut peak_lin = 0.0_f32;
 
-    // Track 4-sample history per channel for 4x inter-sample true-peak estimation.
-    let mut hl = [0.0_f32; 4];
-    let mut hr = [0.0_f32; 4];
+    let step_frames = ((sample_rate as u64 * 100) / 1000).max(1) as usize;
+    let block_frames = step_frames * 4;
+    let inv_block_frames = 1.0 / block_frames as f64;
+
+    let mut slot_energy = [0.0_f64; 4];
+    let mut slot_idx = 0_usize;
+    let mut slot_fill = 0_usize;
+    let mut slots_completed = 0_usize;
+    let mut total_energy = 0.0_f64;
+
+    let mut hist_count = [0_u64; HIST_BINS];
+    let mut hist_energy = [0.0_f64; HIST_BINS];
+    let mut abs_sum = 0.0_f64;
+    let mut abs_count = 0_u64;
 
     for i in 0..frames {
         let l = sanitize(stereo_interleaved[i * 2]);
         let r = sanitize(stereo_interleaved[i * 2 + 1]);
         peak_lin = peak_lin.max(l.abs()).max(r.abs());
 
-        hl = [hl[1], hl[2], hl[3], l];
-        hr = [hr[1], hr[2], hr[3], r];
-        if i >= 3 {
-            for t in [0.25_f32, 0.5_f32, 0.75_f32] {
-                let pl = catmull_rom(hl[0], hl[1], hl[2], hl[3], t).abs();
-                let pr = catmull_rom(hr[0], hr[1], hr[2], hr[3], t).abs();
-                if pl.is_finite() {
-                    peak_lin = peak_lin.max(pl);
-                }
-                if pr.is_finite() {
-                    peak_lin = peak_lin.max(pr);
-                }
-            }
+        hl[hpos] = l;
+        hl[hpos + TP_TAPS] = l;
+        hr[hpos] = r;
+        hr[hpos + TP_TAPS] = r;
+        hpos += 1;
+        if hpos == TP_TAPS {
+            hpos = 0;
         }
+
+        peak_lin = peak_lin.max(eval_polyphase_peak(&hl[hpos..hpos + TP_TAPS], &fir));
+        peak_lin = peak_lin.max(eval_polyphase_peak(&hr[hpos..hpos + TP_TAPS], &fir));
 
         let (pl, pr) = pre.process_frame(l, r);
         let (kl, kr) = rlb.process_frame(pl, pr);
         let e = (kl as f64) * (kl as f64) + (kr as f64) * (kr as f64);
-        k_energy.push(if e.is_finite() { e } else { 0.0 });
+        let e = if e.is_finite() { e } else { 0.0 };
+
+        total_energy += e;
+        slot_energy[slot_idx] += e;
+        slot_fill += 1;
+
+        if slot_fill == step_frames {
+            slots_completed += 1;
+            if slots_completed >= 4 {
+                let sum_e = slot_energy[0] + slot_energy[1] + slot_energy[2] + slot_energy[3];
+                record_gated_block(
+                    sum_e * inv_block_frames,
+                    &mut hist_count,
+                    &mut hist_energy,
+                    &mut abs_sum,
+                    &mut abs_count,
+                );
+            }
+            slot_idx = (slot_idx + 1) & 3;
+            slot_energy[slot_idx] = 0.0;
+            slot_fill = 0;
+        }
     }
 
-    // Flush trailing 2 zero-padded samples so the final inter-sample intervals at EOF are evaluated.
-    if frames >= 2 {
-        for _ in 0..2 {
-            hl = [hl[1], hl[2], hl[3], 0.0];
-            hr = [hr[1], hr[2], hr[3], 0.0];
-            for t in [0.25_f32, 0.5_f32, 0.75_f32] {
-                let pl = catmull_rom(hl[0], hl[1], hl[2], hl[3], t).abs();
-                let pr = catmull_rom(hr[0], hr[1], hr[2], hr[3], t).abs();
-                if pl.is_finite() {
-                    peak_lin = peak_lin.max(pl);
-                }
-                if pr.is_finite() {
-                    peak_lin = peak_lin.max(pr);
-                }
-            }
+    // Exact tail padding: flush TP_TAPS - 1 zeros so final inter-sample peaks at EOF are never dropped.
+    for _ in 0..(TP_TAPS - 1) {
+        hl[hpos] = 0.0;
+        hl[hpos + TP_TAPS] = 0.0;
+        hr[hpos] = 0.0;
+        hr[hpos + TP_TAPS] = 0.0;
+        hpos += 1;
+        if hpos == TP_TAPS {
+            hpos = 0;
         }
+
+        peak_lin = peak_lin.max(eval_polyphase_peak(&hl[hpos..hpos + TP_TAPS], &fir));
+        peak_lin = peak_lin.max(eval_polyphase_peak(&hr[hpos..hpos + TP_TAPS], &fir));
     }
 
     let true_peak_dbtp = if peak_lin <= 1e-9 || !peak_lin.is_finite() {
@@ -178,44 +281,15 @@ pub fn measure_loudness(
         (20.0 * peak_lin.log10()).max(SILENCE_FLOOR_DBTP)
     };
 
-    // Prefix sum for O(1) 400 ms gating block mean-square energy queries.
-    let mut prefix = Vec::with_capacity(frames + 1);
-    prefix.push(0.0_f64);
-    let mut acc = 0.0_f64;
-    for &e in &k_energy {
-        acc += e;
-        prefix.push(acc);
-    }
-
-    let block_frames = ((sample_rate as u64 * 400) / 1000).max(1) as usize;
-    let step_frames = ((sample_rate as u64 * 100) / 1000).max(1) as usize;
-
-    let mut block_z = Vec::new();
-    if frames >= block_frames {
-        let mut start = 0;
-        while start + block_frames <= frames {
-            let sum_e = (prefix[start + block_frames] - prefix[start]).max(0.0);
-            let z = sum_e / block_frames as f64;
-            block_z.push(z);
-            start += step_frames;
-        }
-    } else {
-        // Short clip (< 400 ms): fall back to single full-clip RMS block.
-        let z = acc / frames as f64;
-        block_z.push(z);
-    }
-
-    // Stage 1: Absolute gate at -70 LUFS.
-    let mut abs_sum = 0.0_f64;
-    let mut abs_count = 0_usize;
-    for &z in &block_z {
-        if z > 1e-12 {
-            let lufs = -0.691 + 10.0 * z.log10();
-            if lufs > ABSOLUTE_GATE_LUFS {
-                abs_sum += z;
-                abs_count += 1;
-            }
-        }
+    // Short clip (< 400 ms): fall back to single full-clip mean-square block.
+    if slots_completed < 4 {
+        record_gated_block(
+            total_energy / frames as f64,
+            &mut hist_count,
+            &mut hist_energy,
+            &mut abs_sum,
+            &mut abs_count,
+        );
     }
 
     if abs_count == 0 {
@@ -229,16 +303,18 @@ pub fn measure_loudness(
     let ungated_mean = abs_sum / abs_count as f64;
     let rel_threshold = -0.691 + 10.0 * ungated_mean.log10() - 10.0;
 
-    // Stage 2: Relative gate at (ungated_lufs - 10 LU).
+    // Stage 2: Relative gate at (ungated_lufs - 10 LU) using the fixed 900-bucket histogram.
     let mut rel_sum = 0.0_f64;
-    let mut rel_count = 0_usize;
-    for &z in &block_z {
-        if z > 1e-12 {
-            let lufs = -0.691 + 10.0 * z.log10();
-            if lufs > ABSOLUTE_GATE_LUFS && lufs > rel_threshold {
-                rel_sum += z;
-                rel_count += 1;
-            }
+    let mut rel_count = 0_u64;
+    for b in 0..HIST_BINS {
+        let count = hist_count[b];
+        if count == 0 {
+            continue;
+        }
+        let bin_center_lufs = HIST_MIN_LUFS + (b as f64 + 0.5) * HIST_RES_LU;
+        if bin_center_lufs > rel_threshold {
+            rel_sum += hist_energy[b];
+            rel_count += count;
         }
     }
 

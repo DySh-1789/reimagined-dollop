@@ -94,12 +94,9 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
     return out;
 }
 
-fn srgb_to_linear_ch(c: f32) -> f32 {
-    let x = clamp(select(0.0, c, c == c), 0.0, 1.0);
-    if x <= 0.04045 {
-        return x / 12.92;
-    }
-    return pow((x + 0.055) / 1.055, 2.4);
+fn srgb_to_linear_ch(x: f32) -> f32 {
+    let c = clamp(select(0.0, x, x == x), 0.0, 1.0);
+    return c * (c * (c * 0.305306011 + 0.682171111) + 0.012522878);
 }
 
 fn rgb_to_cbcr(c: vec3<f32>) -> vec2<f32> {
@@ -108,13 +105,18 @@ fn rgb_to_cbcr(c: vec3<f32>) -> vec2<f32> {
     return vec2<f32>(cb, cr);
 }
 
-fn sample_source_srgb(uv_in: vec2<f32>) -> vec4<f32> {
+fn sample_luma_y(uv_in: vec2<f32>) -> f32 {
     let uv = clamp(uv_in, vec2<f32>(0.0), vec2<f32>(1.0));
-    if params.format_kind == 2u {
-        return textureSampleLevel(tex_p0, samp, uv, 0.0);
-    }
-
     let y_raw = textureSampleLevel(tex_p0, samp, uv, 0.0).r;
+    if params.color_range == 0u {
+        // Limited / TV range: Y [16..235]
+        return (y_raw - 16.0 / 255.0) * (255.0 / 219.0);
+    }
+    return y_raw;
+}
+
+fn sample_chroma_cbcr(uv_in: vec2<f32>) -> vec2<f32> {
+    let uv = clamp(uv_in, vec2<f32>(0.0), vec2<f32>(1.0));
     // MPEG-2 / H.264 4:2:0 chroma is sited horizontally left-aligned with the even luma column
     // (u = (2k + 0.5) / W), while chroma texel k is centered at (k + 0.5) / (W / 2) = (2k + 1) / W,
     // so sampling chroma requires shifting +0.5 luma texels (+0.5 / source_size.x).
@@ -133,20 +135,19 @@ fn sample_source_srgb(uv_in: vec2<f32>) -> vec4<f32> {
         cr_raw = uv_s.g;
     }
 
-    var y: f32;
-    var cb: f32;
-    var cr: f32;
     if params.color_range == 0u {
-        // Limited / TV range: Y [16..235], C [16..240]
-        y = (y_raw - 16.0 / 255.0) * (255.0 / 219.0);
-        cb = (cb_raw - 128.0 / 255.0) * (255.0 / 224.0);
-        cr = (cr_raw - 128.0 / 255.0) * (255.0 / 224.0);
-    } else {
-        y = y_raw;
-        cb = cb_raw - 128.0 / 255.0;
-        cr = cr_raw - 128.0 / 255.0;
+        // Limited / TV range: C [16..240]
+        return vec2<f32>(
+            (cb_raw - 128.0 / 255.0) * (255.0 / 224.0),
+            (cr_raw - 128.0 / 255.0) * (255.0 / 224.0),
+        );
     }
+    return vec2<f32>(cb_raw - 128.0 / 255.0, cr_raw - 128.0 / 255.0);
+}
 
+fn ycbcr_to_rgb(y: f32, cbcr: vec2<f32>) -> vec3<f32> {
+    let cb = cbcr.x;
+    let cr = cbcr.y;
     var r: f32;
     var g: f32;
     var b: f32;
@@ -161,21 +162,35 @@ fn sample_source_srgb(uv_in: vec2<f32>) -> vec4<f32> {
         g = y - 0.187324273 * cb - 0.468124273 * cr;
         b = y + 1.8556 * cb;
     }
+    return clamp(vec3<f32>(r, g, b), vec3<f32>(0.0), vec3<f32>(1.0));
+}
 
-    return vec4<f32>(clamp(vec3<f32>(r, g, b), vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+fn sample_source_srgb(uv_in: vec2<f32>) -> vec4<f32> {
+    let uv = clamp(uv_in, vec2<f32>(0.0), vec2<f32>(1.0));
+    if params.format_kind == 2u {
+        return textureSampleLevel(tex_p0, samp, uv, 0.0);
+    }
+    let y = sample_luma_y(uv);
+    let cbcr = sample_chroma_cbcr(uv);
+    return vec4<f32>(ycbcr_to_rgb(y, cbcr), 1.0);
 }
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    // 1. Crop in display UV space (before Flip H/V so crop edges and Wipe transitions
-    //    stay screen-aligned even on flipped clips; discard preserves dst under Darken blend).
-    if params.crop.x + params.crop.y >= 1.0
-        || params.crop.z + params.crop.w >= 1.0
-        || in.uv.x < params.crop.x
-        || in.uv.x > (1.0 - params.crop.y)
-        || in.uv.y < params.crop.z
-        || in.uv.y > (1.0 - params.crop.w)
-    {
+    // Screen-space UV footprint computed in uniform control flow before any discard/branch.
+    let aa_w = max(fwidth(in.uv), vec2<f32>(1e-5));
+
+    // 1. Analytical anti-aliased crop & quad bounds in display UV space (before Flip H/V
+    //    so crop edges and Wipe transitions stay screen-aligned even on flipped clips;
+    //    discard when fully outside preserves dst under Darken blend and skips texture fetches).
+    let crop_invalid = params.crop.x + params.crop.y >= 1.0
+        || params.crop.z + params.crop.w >= 1.0;
+    let min_uv = vec2<f32>(params.crop.x, params.crop.z);
+    let max_uv = vec2<f32>(1.0 - params.crop.y, 1.0 - params.crop.w);
+    let sd_xy = min(in.uv - min_uv, max_uv - in.uv);
+    let cov_xy = clamp(vec2<f32>(0.5) + sd_xy / aa_w, vec2<f32>(0.0), vec2<f32>(1.0));
+    let edge_alpha = select(cov_xy.x * cov_xy.y, 0.0, crop_invalid);
+    if edge_alpha <= 0.001 {
         discard;
     }
 
@@ -189,37 +204,73 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         src_uv.y = 1.0 - src_uv.y;
     }
 
-    // 3. Sample source (with optional 9-tap Gaussian blur across all 3 formats)
+    // 3. Sample source (with optional 9-tap Gaussian blur; for YUV420p/NV12, sample chroma
+    //    once at center and only luma tex_p0 for neighbor taps).
     let safe_src_size = max(params.source_size, vec2<f32>(1.0));
     let blur_radius = params.grade_misc.y;
     var gamma_rgba: vec4<f32>;
+    var blur_avg_n = vec3<f32>(0.0);
+    var center_cbcr = vec2<f32>(0.0);
     if blur_radius > 0.0001 {
         let blur_step = vec2<f32>(blur_radius * 2.0) / safe_src_size;
-        let c00 = sample_source_srgb(src_uv) * 0.25;
-        let c10 = sample_source_srgb(src_uv + vec2<f32>( blur_step.x, 0.0)) * 0.125;
-        let cm0 = sample_source_srgb(src_uv + vec2<f32>(-blur_step.x, 0.0)) * 0.125;
-        let c01 = sample_source_srgb(src_uv + vec2<f32>(0.0,  blur_step.y)) * 0.125;
-        let c0m = sample_source_srgb(src_uv + vec2<f32>(0.0, -blur_step.y)) * 0.125;
-        let c11 = sample_source_srgb(src_uv + vec2<f32>( blur_step.x,  blur_step.y)) * 0.0625;
-        let cm1 = sample_source_srgb(src_uv + vec2<f32>(-blur_step.x,  blur_step.y)) * 0.0625;
-        let c1m = sample_source_srgb(src_uv + vec2<f32>( blur_step.x, -blur_step.y)) * 0.0625;
-        let cmm = sample_source_srgb(src_uv + vec2<f32>(-blur_step.x, -blur_step.y)) * 0.0625;
-        gamma_rgba = c00 + c10 + cm0 + c01 + c0m + c11 + cm1 + c1m + cmm;
+        if params.format_kind == 2u {
+            let c00 = sample_source_srgb(src_uv) * 0.25;
+            let c10 = sample_source_srgb(src_uv + vec2<f32>( blur_step.x, 0.0)) * 0.125;
+            let cm0 = sample_source_srgb(src_uv + vec2<f32>(-blur_step.x, 0.0)) * 0.125;
+            let c01 = sample_source_srgb(src_uv + vec2<f32>(0.0,  blur_step.y)) * 0.125;
+            let c0m = sample_source_srgb(src_uv + vec2<f32>(0.0, -blur_step.y)) * 0.125;
+            let c11 = sample_source_srgb(src_uv + vec2<f32>( blur_step.x,  blur_step.y)) * 0.0625;
+            let cm1 = sample_source_srgb(src_uv + vec2<f32>(-blur_step.x,  blur_step.y)) * 0.0625;
+            let c1m = sample_source_srgb(src_uv + vec2<f32>( blur_step.x, -blur_step.y)) * 0.0625;
+            let cmm = sample_source_srgb(src_uv + vec2<f32>(-blur_step.x, -blur_step.y)) * 0.0625;
+            gamma_rgba = c00 + c10 + cm0 + c01 + c0m + c11 + cm1 + c1m + cmm;
+            blur_avg_n = (gamma_rgba.rgb - c00.rgb) * (4.0 / 3.0);
+        } else {
+            center_cbcr = sample_chroma_cbcr(src_uv);
+            let c00 = ycbcr_to_rgb(sample_luma_y(src_uv), center_cbcr) * 0.25;
+            let c10 = ycbcr_to_rgb(sample_luma_y(src_uv + vec2<f32>( blur_step.x, 0.0)), center_cbcr) * 0.125;
+            let cm0 = ycbcr_to_rgb(sample_luma_y(src_uv + vec2<f32>(-blur_step.x, 0.0)), center_cbcr) * 0.125;
+            let c01 = ycbcr_to_rgb(sample_luma_y(src_uv + vec2<f32>(0.0,  blur_step.y)), center_cbcr) * 0.125;
+            let c0m = ycbcr_to_rgb(sample_luma_y(src_uv + vec2<f32>(0.0, -blur_step.y)), center_cbcr) * 0.125;
+            let c11 = ycbcr_to_rgb(sample_luma_y(src_uv + vec2<f32>( blur_step.x,  blur_step.y)), center_cbcr) * 0.0625;
+            let cm1 = ycbcr_to_rgb(sample_luma_y(src_uv + vec2<f32>(-blur_step.x,  blur_step.y)), center_cbcr) * 0.0625;
+            let c1m = ycbcr_to_rgb(sample_luma_y(src_uv + vec2<f32>( blur_step.x, -blur_step.y)), center_cbcr) * 0.0625;
+            let cmm = ycbcr_to_rgb(sample_luma_y(src_uv + vec2<f32>(-blur_step.x, -blur_step.y)), center_cbcr) * 0.0625;
+            let rgb_sum = c00 + c10 + cm0 + c01 + c0m + c11 + cm1 + c1m + cmm;
+            gamma_rgba = vec4<f32>(rgb_sum, 1.0);
+            blur_avg_n = (rgb_sum - c00) * (4.0 / 3.0);
+        }
+    } else if params.format_kind == 2u {
+        gamma_rgba = textureSampleLevel(tex_p0, samp, clamp(src_uv, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
     } else {
-        gamma_rgba = sample_source_srgb(src_uv);
+        center_cbcr = sample_chroma_cbcr(src_uv);
+        gamma_rgba = vec4<f32>(ycbcr_to_rgb(sample_luma_y(src_uv), center_cbcr), 1.0);
     }
 
     var g = gamma_rgba.rgb;
 
-    // 4. Sharpen (5-tap Unsharp Mask; skipped while blur is active to avoid conflicting double-sampling)
+    // 4. Sharpen (5-tap Unsharp Mask; when blur is active, reuse the matched blurred
+    //    neighbor average so contrast matches the blurred center with zero inverse halo.
+    //    For YUV420p/NV12, reuse center chroma and sample only luma tex_p0 for neighbors).
     let sharpen_amount = params.grade_misc.z;
-    if sharpen_amount > 0.0001 && blur_radius <= 0.0001 {
-        let px = vec2<f32>(1.0) / safe_src_size;
-        let n1 = sample_source_srgb(src_uv + vec2<f32>( px.x, 0.0)).rgb;
-        let n2 = sample_source_srgb(src_uv + vec2<f32>(-px.x, 0.0)).rgb;
-        let n3 = sample_source_srgb(src_uv + vec2<f32>(0.0,  px.y)).rgb;
-        let n4 = sample_source_srgb(src_uv + vec2<f32>(0.0, -px.y)).rgb;
-        let avg_n = (n1 + n2 + n3 + n4) * 0.25;
+    if sharpen_amount > 0.0001 {
+        var avg_n = blur_avg_n;
+        if blur_radius <= 0.0001 {
+            let px = vec2<f32>(1.0) / safe_src_size;
+            if params.format_kind == 2u {
+                let n1 = sample_source_srgb(src_uv + vec2<f32>( px.x, 0.0)).rgb;
+                let n2 = sample_source_srgb(src_uv + vec2<f32>(-px.x, 0.0)).rgb;
+                let n3 = sample_source_srgb(src_uv + vec2<f32>(0.0,  px.y)).rgb;
+                let n4 = sample_source_srgb(src_uv + vec2<f32>(0.0, -px.y)).rgb;
+                avg_n = (n1 + n2 + n3 + n4) * 0.25;
+            } else {
+                let n1 = ycbcr_to_rgb(sample_luma_y(src_uv + vec2<f32>( px.x, 0.0)), center_cbcr);
+                let n2 = ycbcr_to_rgb(sample_luma_y(src_uv + vec2<f32>(-px.x, 0.0)), center_cbcr);
+                let n3 = ycbcr_to_rgb(sample_luma_y(src_uv + vec2<f32>(0.0,  px.y)), center_cbcr);
+                let n4 = ycbcr_to_rgb(sample_luma_y(src_uv + vec2<f32>(0.0, -px.y)), center_cbcr);
+                avg_n = (n1 + n2 + n3 + n4) * 0.25;
+            }
+        }
         g = clamp(g + sharpen_amount * (g - avg_n), vec3<f32>(0.0), vec3<f32>(1.0));
     }
 
@@ -309,9 +360,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         rgb = rgb * clamp(vig, 0.0, 1.0);
     }
 
-    if alpha <= 0.0 {
+    var out_rgb = rgb * alpha;
+    var out_a = alpha;
+    out_rgb = out_rgb * edge_alpha;
+    out_a = out_a * edge_alpha;
+    if out_a <= 0.0 {
         discard;
     }
 
-    return vec4<f32>(rgb * alpha, alpha);
+    return vec4<f32>(out_rgb, out_a);
 }

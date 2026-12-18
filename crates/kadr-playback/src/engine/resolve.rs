@@ -310,9 +310,8 @@ impl PlaybackEngine {
         let chunk_frames = self.audio_shared.chunk_frames as u64;
         let epoch = self.cache_epoch.load(Ordering::Acquire);
         let win_end = t + Time::from_secs_f64(AUDIO_CHUNK_SECS as f64 * 2.0);
-        let mut reqs = Vec::new();
+        let mut candidates = Vec::new();
         let mut active_audio = HashSet::new();
-        let chunks = self.audio_shared.audio_chunks.lock();
         let failed_audio = self.audio_shared.failed_audio.read();
 
         for trk in proj.timeline.audible_audio_tracks() {
@@ -377,20 +376,25 @@ impl PlaybackEngine {
                     .min(base_chunk + 6)
                     .min(max_chunk);
                 for c_idx in base_chunk..=end_chunk {
-                    if !chunks.contains((asset.id, c_idx)) {
-                        reqs.push(AudioChunkReq {
-                            media_id: asset.id,
-                            path: asset.path.clone(),
-                            stream_index: a.stream_index.0,
-                            chunk_idx: c_idx,
-                            epoch,
-                        });
-                    }
+                    candidates.push((asset.id, c_idx, &asset.path, a.stream_index.0));
                 }
             }
         }
         drop(failed_audio);
-        drop(chunks);
+        {
+            let chunks = self.audio_shared.audio_chunks.lock();
+            candidates.retain(|&(media_id, c_idx, _, _)| !chunks.contains((media_id, c_idx)));
+        }
+        let reqs: Vec<AudioChunkReq> = candidates
+            .into_iter()
+            .map(|(media_id, chunk_idx, path, stream_index)| AudioChunkReq {
+                media_id,
+                path: path.clone(),
+                stream_index,
+                chunk_idx,
+                epoch,
+            })
+            .collect();
         *self.audio_shared.protected_audio.write() = active_audio;
         if !reqs.is_empty() {
             self.audio_shared.audio_dec_queue.enqueue_many(reqs);

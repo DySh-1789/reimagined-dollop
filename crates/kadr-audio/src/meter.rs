@@ -103,6 +103,9 @@ fn flush_denormal(v: f32) -> f32 {
     }
 }
 
+#[repr(align(64))]
+struct CachePaddedAtomicU64(AtomicU64);
+
 /// Lock-free, allocation-free real-time stereo VU / Peak meter shared between the audio
 /// output callback and the UI thread.
 pub struct AudioMeterState {
@@ -110,9 +113,14 @@ pub struct AudioMeterState {
     peak_r: AtomicU32,
     rms_l: AtomicU32,
     rms_r: AtomicU32,
-    /// Packed `(hold_l | clip_l << 31, hold_r | clip_r << 31)` updated atomically via CAS so
-    /// concurrent UI `reset_clip()` calls have zero TOCTOU window.
+    /// Packed `(hold_l | clip_l << 31, hold_r | clip_r << 31)` updated by the RT callback
+    /// with a plain `store(Relaxed)` (no CAS loop).
     hold_and_clip: AtomicU64,
+    /// Last reset epoch acknowledged by the RT callback.
+    rt_seen_epoch: AtomicU64,
+    /// Monotonic reset epoch incremented by the UI thread, isolated on its own cache line
+    /// to avoid false sharing with RT meter writes.
+    reset_epoch: CachePaddedAtomicU64,
 }
 
 impl Default for AudioMeterState {
@@ -130,6 +138,8 @@ impl AudioMeterState {
             rms_l: AtomicU32::new(zero),
             rms_r: AtomicU32::new(zero),
             hold_and_clip: AtomicU64::new(0),
+            rt_seen_epoch: AtomicU64::new(0),
+            reset_epoch: CachePaddedAtomicU64(AtomicU64::new(0)),
         }
     }
 
@@ -153,17 +163,10 @@ impl AudioMeterState {
         let mut sum_sq_l = 0.0_f32;
         let mut sum_sq_r = 0.0_f32;
 
-        for pair in interleaved.as_chunks::<2>().0 {
-            let l = if pair[0].is_finite() {
-                pair[0].abs()
-            } else {
-                0.0
-            };
-            let r = if pair[1].is_finite() {
-                pair[1].abs()
-            } else {
-                0.0
-            };
+        let chunks = interleaved.as_chunks::<2>().0;
+        for pair in chunks {
+            let l = pair[0].abs();
+            let r = pair[1].abs();
             if l > pk_l {
                 pk_l = l;
             }
@@ -172,6 +175,33 @@ impl AudioMeterState {
             }
             sum_sq_l += l * l;
             sum_sq_r += r * r;
+        }
+
+        if !sum_sq_l.is_finite() || !sum_sq_r.is_finite() {
+            pk_l = 0.0;
+            pk_r = 0.0;
+            sum_sq_l = 0.0;
+            sum_sq_r = 0.0;
+            for pair in chunks {
+                let l = if pair[0].is_finite() {
+                    pair[0].abs()
+                } else {
+                    0.0
+                };
+                let r = if pair[1].is_finite() {
+                    pair[1].abs()
+                } else {
+                    0.0
+                };
+                if l > pk_l {
+                    pk_l = l;
+                }
+                if r > pk_r {
+                    pk_r = r;
+                }
+                sum_sq_l += l * l;
+                sum_sq_r += r * r;
+            }
         }
 
         let inv_n = 1.0 / frames as f32;
@@ -221,25 +251,22 @@ impl AudioMeterState {
         self.rms_l.store(next_rl.to_bits(), Ordering::Relaxed);
         self.rms_r.store(next_rr.to_bits(), Ordering::Relaxed);
 
-        // Lock-free bounded CAS on packed hold + clip flags prevents any TOCTOU clobbering
-        // when the UI calls `reset_clip()` concurrently.
-        let mut cur = self.hold_and_clip.load(Ordering::Acquire);
-        for _ in 0..16 {
-            let (prev_hl, prev_hr, prev_cl, prev_cr) = unpack_hold_and_clip(cur);
-            let next_hl = flush_denormal(pk_l.max(prev_hl * hold_decay));
-            let next_hr = flush_denormal(pk_r.max(prev_hr * hold_decay));
-            let next_cl = prev_cl || pk_l >= CLIP_THRESHOLD;
-            let next_cr = prev_cr || pk_r >= CLIP_THRESHOLD;
-            let next = pack_hold_and_clip(next_hl, next_hr, next_cl, next_cr);
-            match self.hold_and_clip.compare_exchange_weak(
-                cur,
-                next,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => break,
-                Err(actual) => cur = actual,
-            }
+        let cur_epoch = self.reset_epoch.0.load(Ordering::Acquire);
+        let seen_epoch = self.rt_seen_epoch.load(Ordering::Relaxed);
+        let reset_pending = cur_epoch != seen_epoch;
+        let (prev_hl, prev_hr, prev_cl, prev_cr) = if reset_pending {
+            (0.0, 0.0, false, false)
+        } else {
+            unpack_hold_and_clip(self.hold_and_clip.load(Ordering::Relaxed))
+        };
+        let next_hl = flush_denormal(pk_l.max(prev_hl * hold_decay));
+        let next_hr = flush_denormal(pk_r.max(prev_hr * hold_decay));
+        let next_cl = prev_cl || pk_l >= CLIP_THRESHOLD;
+        let next_cr = prev_cr || pk_r >= CLIP_THRESHOLD;
+        let next = pack_hold_and_clip(next_hl, next_hr, next_cl, next_cr);
+        self.hold_and_clip.store(next, Ordering::Relaxed);
+        if reset_pending {
+            self.rt_seen_epoch.store(cur_epoch, Ordering::Release);
         }
     }
 
@@ -258,8 +285,13 @@ impl AudioMeterState {
 
     /// Reads the latest meter snapshot for UI rendering.
     pub fn snapshot(&self) -> MeterSnapshot {
-        let (hold_l, hold_r, clipped_l, clipped_r) =
-            unpack_hold_and_clip(self.hold_and_clip.load(Ordering::Acquire));
+        let cur_epoch = self.reset_epoch.0.load(Ordering::Acquire);
+        let seen_epoch = self.rt_seen_epoch.load(Ordering::Acquire);
+        let (hold_l, hold_r, clipped_l, clipped_r) = if cur_epoch != seen_epoch {
+            (0.0, 0.0, false, false)
+        } else {
+            unpack_hold_and_clip(self.hold_and_clip.load(Ordering::Relaxed))
+        };
         MeterSnapshot {
             peak_l: sanitize_level(f32::from_bits(self.peak_l.load(Ordering::Relaxed))),
             peak_r: sanitize_level(f32::from_bits(self.peak_r.load(Ordering::Relaxed))),
@@ -274,6 +306,6 @@ impl AudioMeterState {
 
     /// Resets the latched clip LEDs and peak hold bars atomically against concurrent RT updates.
     pub fn reset_clip(&self) {
-        self.hold_and_clip.store(0, Ordering::Release);
+        self.reset_epoch.0.fetch_add(1, Ordering::Release);
     }
 }

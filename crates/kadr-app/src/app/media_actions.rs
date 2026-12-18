@@ -4,6 +4,7 @@ use egui::{ColorImage, TextureOptions};
 use kadr_core::{ClipId, ImportMedia, MediaAsset, MediaId, RelocateMedia};
 use kadr_media::{ProxyResolution, ProxyStatus, find_existing_proxy};
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 impl KadrApp {
     pub(super) fn refresh_missing_media(&mut self) {
@@ -204,11 +205,21 @@ impl KadrApp {
     /// Drains bounded async thumbnail, scrub-strip, waveform, proxy, import, and relocate
     /// completions while not locked by an active export or recovery modal.
     pub(super) fn drain_media_workers(&mut self, ctx: &egui::Context) {
+        const UPLOAD_BUDGET: Duration = Duration::from_micros(2_000);
         const MAX_THUMBS_PER_FRAME: usize = 4;
+        const MAX_STRIPS_PER_FRAME: usize = 2;
+
+        let upload_start = Instant::now();
         let mut thumbs_uploaded = 0usize;
-        while thumbs_uploaded < MAX_THUMBS_PER_FRAME
-            && let Ok((id, thumb)) = self.media_workers.try_recv_thumb()
-        {
+        let mut budget_hit = false;
+        while thumbs_uploaded < MAX_THUMBS_PER_FRAME {
+            if thumbs_uploaded > 0 && upload_start.elapsed() >= UPLOAD_BUDGET {
+                budget_hit = true;
+                break;
+            }
+            let Ok((id, thumb)) = self.media_workers.try_recv_thumb() else {
+                break;
+            };
             if self.project.media.assets.contains_key(&id) {
                 let img = ColorImage::from_rgba_unmultiplied(
                     [thumb.width as usize, thumb.height as usize],
@@ -220,9 +231,16 @@ impl KadrApp {
             }
         }
         let mut strips_uploaded = 0usize;
-        while strips_uploaded < 2
-            && let Ok((id, strip)) = self.media_workers.try_recv_scrub()
-        {
+        while strips_uploaded < MAX_STRIPS_PER_FRAME {
+            if (thumbs_uploaded > 0 || strips_uploaded > 0)
+                && upload_start.elapsed() >= UPLOAD_BUDGET
+            {
+                budget_hit = true;
+                break;
+            }
+            let Ok((id, strip)) = self.media_workers.try_recv_scrub() else {
+                break;
+            };
             if self.project.media.assets.contains_key(&id) {
                 let img = ColorImage::from_rgba_unmultiplied(
                     [strip.total_width() as usize, strip.frame_height as usize],
@@ -235,7 +253,10 @@ impl KadrApp {
                 strips_uploaded += 1;
             }
         }
-        if thumbs_uploaded == MAX_THUMBS_PER_FRAME || strips_uploaded == 2 {
+        if budget_hit
+            || thumbs_uploaded == MAX_THUMBS_PER_FRAME
+            || strips_uploaded == MAX_STRIPS_PER_FRAME
+        {
             ctx.request_repaint();
         }
         while let Ok((id, peaks)) = self.media_workers.try_recv_wave() {

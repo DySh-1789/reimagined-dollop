@@ -129,6 +129,103 @@ impl Track {
         self.clips.sort_by_key(|c| c.timeline_start);
     }
 
+    /// Sorts transitions by their resolved start timestamp on the timeline.
+    pub fn sort_transitions(&mut self) {
+        let clips = &self.clips;
+        self.transitions.sort_by_key(|tr| {
+            clips
+                .iter()
+                .find(|c| c.id == tr.left)
+                .map(|left| tr.span_at_junction(left.timeline_end()).0)
+                .unwrap_or(Time::from_ticks(i64::MAX))
+        });
+    }
+
+    #[inline]
+    fn transition_start(&self, tr: &Transition) -> Option<Time> {
+        let left = self.find_clip(tr.left)?;
+        Some(tr.span_at_junction(left.timeline_end()).0)
+    }
+
+    /// Matches a transition spanning `t` at either junction adjacent to `clip_idx`.
+    /// Uses binary search over `self.transitions` when sorted by start timestamp and
+    /// safely falls back to a linear scan otherwise.
+    fn active_transition_at<'a>(
+        &'a self,
+        clip_idx: usize,
+        t: Time,
+    ) -> Option<(&'a Clip, &'a Clip, &'a Transition, Time)> {
+        if self.transitions.is_empty() {
+            return None;
+        }
+        let clip = &self.clips[clip_idx];
+        let match_pair =
+            |tr: &'a Transition| -> Option<(&'a Clip, &'a Clip, &'a Transition, Time)> {
+                if tr.duration.0 <= 0 {
+                    return None;
+                }
+                let (left, right) = if clip_idx > 0
+                    && tr.left == self.clips[clip_idx - 1].id
+                    && tr.right == clip.id
+                {
+                    (&self.clips[clip_idx - 1], clip)
+                } else if clip_idx + 1 < self.clips.len()
+                    && tr.left == clip.id
+                    && tr.right == self.clips[clip_idx + 1].id
+                {
+                    (clip, &self.clips[clip_idx + 1])
+                } else {
+                    return None;
+                };
+                let (start, end) = tr.span_at_junction(left.timeline_end());
+                if t >= start && t < end {
+                    Some((left, right, tr, start))
+                } else {
+                    None
+                }
+            };
+
+        if self.transitions.len() > 8 {
+            let mut prev_start = Time::from_ticks(i64::MIN);
+            let mut sorted = true;
+            for tr in &self.transitions {
+                if let Some(s) = self.transition_start(tr) {
+                    if s < prev_start {
+                        sorted = false;
+                        break;
+                    }
+                    prev_start = s;
+                } else {
+                    sorted = false;
+                    break;
+                }
+            }
+            if sorted {
+                let pos = self
+                    .transitions
+                    .partition_point(|tr| self.transition_start(tr).is_some_and(|s| s <= t));
+                if pos > 0 {
+                    if let Some(hit) = match_pair(&self.transitions[pos - 1]) {
+                        return Some(hit);
+                    }
+                    for tr in self.transitions[..pos - 1].iter().rev() {
+                        if let Some(hit) = match_pair(tr) {
+                            return Some(hit);
+                        }
+                    }
+                }
+                return None;
+            }
+        }
+
+        for tr in &self.transitions {
+            if let Some(hit) = match_pair(tr) {
+                return Some(hit);
+            }
+        }
+        None
+    }
+
     pub fn validate(&self, pool: &MediaPool) -> Result<(), ValidationError> {
         for (i, clip) in self.clips.iter().enumerate() {
             if clip.duration.0 <= 0 {
@@ -338,21 +435,14 @@ impl Timeline {
     }
 
     /// Returns the caption cue active at timeline timestamp `t` (`start <= t < end`) in `O(log N)`
-    /// time using binary search over captions sorted by `start`, with bounded overlap fallback.
+    /// time using binary search over captions sorted by `start`, accurately scanning overlapping cues.
     #[inline]
     pub fn caption_at(&self, t: Time) -> Option<&crate::captions::CaptionCue> {
         if self.captions.is_empty() {
             return None;
         }
         let pos = self.captions.partition_point(|c| c.start <= t);
-        if pos == 0 {
-            return None;
-        }
-        let last = &self.captions[pos - 1];
-        if t >= last.start && t < last.end {
-            return Some(last);
-        }
-        self.captions[..pos - 1]
+        self.captions[..pos]
             .iter()
             .rev()
             .find(|c| t >= c.start && t < c.end)
@@ -464,15 +554,27 @@ impl Timeline {
     }
 
     pub fn validate(&self, pool: &MediaPool) -> Result<(), ValidationError> {
+        if self.markers.is_empty() {
+            let empty = std::collections::HashSet::new();
+            return self.validate_with_clips(pool, &empty);
+        }
+        let existing_clips: std::collections::HashSet<ClipId> = self
+            .all_tracks()
+            .flat_map(|t| t.clips.iter().map(|c| c.id))
+            .collect();
+        self.validate_with_clips(pool, &existing_clips)
+    }
+
+    pub(crate) fn validate_with_clips(
+        &self,
+        pool: &MediaPool,
+        existing_clips: &std::collections::HashSet<ClipId>,
+    ) -> Result<(), ValidationError> {
         for trk in self.all_tracks() {
             trk.validate(pool)?;
         }
         if !self.markers.is_empty() {
             let mut seen_markers = std::collections::HashSet::with_capacity(self.markers.len());
-            let existing_clips: std::collections::HashSet<ClipId> = self
-                .all_tracks()
-                .flat_map(|t| t.clips.iter().map(|c| c.id))
-                .collect();
             for m in &self.markers {
                 if m.time.0 < 0 {
                     return Err(ValidationError::InvalidMarkerTimestamp(m.id));
@@ -505,49 +607,20 @@ impl Timeline {
             };
             let clip = &trk.clips[idx];
 
-            // A transition spanning `t` can only sit at the left junction `(idx-1, idx)` or
-            // right junction `(idx, idx+1)` of the clip covering `t`.
-            if !trk.transitions.is_empty() {
-                let mut matched = None;
-                for tr in &trk.transitions {
-                    let pair = if idx > 0 && tr.left == trk.clips[idx - 1].id && tr.right == clip.id
-                    {
-                        Some((&trk.clips[idx - 1], clip))
-                    } else if idx + 1 < trk.clips.len()
-                        && tr.left == clip.id
-                        && tr.right == trk.clips[idx + 1].id
-                    {
-                        Some((clip, &trk.clips[idx + 1]))
-                    } else {
-                        None
-                    };
-                    if tr.duration.0 <= 0 {
-                        continue;
-                    }
-                    if let Some((left, right)) = pair {
-                        let (start, end) = tr.span_at_junction(left.timeline_end());
-                        if t >= start && t < end {
-                            let progress =
-                                ((t - start).0 as f32 / tr.duration.0 as f32).clamp(0.0, 1.0);
-                            matched = Some(ActiveVideoLayer {
-                                track_id: trk.id,
-                                source: ActiveVideoSource::Transition {
-                                    left_clip: left,
-                                    left_source_time: left.timeline_to_source(t),
-                                    right_clip: right,
-                                    right_source_time: right.timeline_to_source(t),
-                                    progress,
-                                    kind: tr.kind,
-                                },
-                            });
-                            break;
-                        }
-                    }
-                }
-                if let Some(layer) = matched {
-                    layers.push(layer);
-                    continue;
-                }
+            if let Some((left, right, tr, start)) = trk.active_transition_at(idx, t) {
+                let progress = ((t - start).0 as f32 / tr.duration.0 as f32).clamp(0.0, 1.0);
+                layers.push(ActiveVideoLayer {
+                    track_id: trk.id,
+                    source: ActiveVideoSource::Transition {
+                        left_clip: left,
+                        left_source_time: left.timeline_to_source(t),
+                        right_clip: right,
+                        right_source_time: right.timeline_to_source(t),
+                        progress,
+                        kind: tr.kind,
+                    },
+                });
+                continue;
             }
 
             layers.push(ActiveVideoLayer {
@@ -577,53 +650,29 @@ impl Timeline {
             };
             let clip = &trk.clips[idx];
 
-            let mut matched_tr = false;
-            if !trk.transitions.is_empty() {
-                for tr in &trk.transitions {
-                    let pair = if idx > 0 && tr.left == trk.clips[idx - 1].id && tr.right == clip.id
-                    {
-                        Some((&trk.clips[idx - 1], clip))
-                    } else if idx + 1 < trk.clips.len()
-                        && tr.left == clip.id
-                        && tr.right == trk.clips[idx + 1].id
-                    {
-                        Some((clip, &trk.clips[idx + 1]))
-                    } else {
-                        None
-                    };
-                    if tr.duration.0 <= 0 {
-                        continue;
-                    }
-                    if let Some((left, right)) = pair {
-                        let (start, end) = tr.span_at_junction(left.timeline_end());
-                        if t >= start && t < end {
-                            let p = ((t - start).0 as f32 / tr.duration.0 as f32).clamp(0.0, 1.0);
-                            out.push(ActiveAudioClip {
-                                track_id: trk.id,
-                                clip: left,
-                                source_time: left.timeline_to_source(t),
-                                crossfade_gain: (1.0 - p).sqrt(),
-                            });
-                            out.push(ActiveAudioClip {
-                                track_id: trk.id,
-                                clip: right,
-                                source_time: right.timeline_to_source(t),
-                                crossfade_gain: p.sqrt(),
-                            });
-                            matched_tr = true;
-                            break;
-                        }
-                    }
-                }
-            }
-            if !matched_tr {
+            if let Some((left, right, tr, start)) = trk.active_transition_at(idx, t) {
+                let p = ((t - start).0 as f32 / tr.duration.0 as f32).clamp(0.0, 1.0);
                 out.push(ActiveAudioClip {
                     track_id: trk.id,
-                    clip,
-                    source_time: clip.timeline_to_source(t),
-                    crossfade_gain: 1.0,
+                    clip: left,
+                    source_time: left.timeline_to_source(t),
+                    crossfade_gain: (1.0 - p).sqrt(),
                 });
+                out.push(ActiveAudioClip {
+                    track_id: trk.id,
+                    clip: right,
+                    source_time: right.timeline_to_source(t),
+                    crossfade_gain: p.sqrt(),
+                });
+                continue;
             }
+
+            out.push(ActiveAudioClip {
+                track_id: trk.id,
+                clip,
+                source_time: clip.timeline_to_source(t),
+                crossfade_gain: 1.0,
+            });
         }
         out
     }

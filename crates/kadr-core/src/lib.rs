@@ -25,13 +25,14 @@ pub use clip::{
 };
 pub use command::{
     AddCaption, AddClips, AddMarker, AddTitle, AddTrack, AddTransition, ClearKeyframes,
-    ClipAttributesClipboard, ClipMove, ClipPropsSnapshot, Command, EditError, History, ImportMedia,
-    InsertFreezeFrame, LinkClips, MAX_HISTORY, MoveClips, PasteClipAttributes, RelocateMedia,
-    RemoveAudioOnly, RemoveCaption, RemoveClips, RemoveKeyframe, RemoveMarker, RemoveTitle,
-    RemoveTrack, RemoveTransition, ReplaceCaptions, ReplaceClipAudio, RippleDelete, RippleTrim,
-    RollingEdit, SetClipAudioDsp, SetClipEffects, SetClipProps, SetKeyframe, SetSequenceSettings,
-    SetTrackFlags, SetTransitionDuration, SetTransitionKind, SlideClip, SlipClip, SplitAt,
-    TrimClip, TrimEdge, UnlinkClips, UpdateCaption, UpdateMarker, UpdateTitle,
+    ClipAttributesClipboard, ClipMove, ClipPropsSnapshot, Command, CompoundCommand, EditError,
+    History, ImportMedia, InsertFreezeFrame, LinkClips, MAX_HISTORY, MoveClips,
+    PasteClipAttributes, RelocateMedia, RemoveAudioOnly, RemoveCaption, RemoveClips,
+    RemoveKeyframe, RemoveMarker, RemoveTitle, RemoveTrack, RemoveTransition, ReplaceCaptions,
+    ReplaceClipAudio, RippleDelete, RippleTrim, RollingEdit, SetClipAudioDsp, SetClipEffects,
+    SetClipProps, SetKeyframe, SetSequenceSettings, SetTrackFlags, SetTransitionDuration,
+    SetTransitionKind, SlideClip, SlipClip, SplitAt, TrimClip, TrimEdge, UnlinkClips,
+    UpdateCaption, UpdateMarker, UpdateTitle,
 };
 pub use frame::{PixelFormat, Plane, VideoFrame, next_frame_id};
 pub use io::{

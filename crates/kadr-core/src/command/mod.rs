@@ -86,6 +86,63 @@ pub trait Command: Send + std::fmt::Debug {
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any;
 }
 
+/// Transactional batch command that executes sub-commands sequentially and reverts
+/// already-applied sub-commands in reverse order if any step fails.
+#[derive(Debug)]
+pub struct CompoundCommand {
+    label: String,
+    commands: Vec<Box<dyn Command>>,
+}
+
+impl CompoundCommand {
+    pub fn new(label: impl Into<String>, commands: Vec<Box<dyn Command>>) -> Self {
+        Self {
+            label: label.into(),
+            commands,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.commands.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.commands.len()
+    }
+}
+
+impl Command for CompoundCommand {
+    fn apply(&mut self, project: &mut Project) -> Result<(), EditError> {
+        for i in 0..self.commands.len() {
+            if let Err(e) = self.commands[i].apply(project) {
+                for cmd in self.commands[..i].iter_mut().rev() {
+                    cmd.revert(project);
+                }
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    fn revert(&mut self, project: &mut Project) {
+        for cmd in self.commands.iter_mut().rev() {
+            cmd.revert(project);
+        }
+    }
+
+    fn label(&self) -> &str {
+        &self.label
+    }
+
+    fn is_clip_props_only(&self) -> bool {
+        !self.commands.is_empty() && self.commands.iter().all(|c| c.is_clip_props_only())
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
 /// Compact per-track undo delta storing only the tracks and markers actually modified by a command,
 /// avoiding full `Timeline::clone()` memory amplification across `MAX_HISTORY` entries.
 #[derive(Debug, Clone)]

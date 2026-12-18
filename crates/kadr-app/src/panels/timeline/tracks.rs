@@ -1284,6 +1284,23 @@ pub(super) fn paint_and_interact_tracks(
     }
 
     for slot in track_slots {
+        let is_drag_target = matches!(
+            &state.active_drag,
+            Some(ActiveTimelineDrag::Move {
+                preview_track,
+                orig_track,
+                ..
+            }) if *preview_track == slot.id || *orig_track == slot.id
+        ) || matches!(
+            &state.active_drag,
+            Some(ActiveTimelineDrag::Rolling { track_id, .. }) if *track_id == slot.id
+        );
+        if !is_drag_target
+            && (slot.rect.bottom() < ctx.visible_canvas_rect.top()
+                || slot.rect.top() > ctx.visible_canvas_rect.bottom())
+        {
+            continue;
+        }
         let lane_bg = if slot.locked {
             Color32::from_rgb(24, 24, 28)
         } else if slot.muted {
@@ -1384,17 +1401,18 @@ pub(super) fn paint_and_interact_tracks(
                     Color32::WHITE,
                 );
                 if ctx.enabled {
-                    let tr_resp = ui
-                        .interact(
-                            tr_vis,
-                            ui.make_persistent_id(("tr_sel", tr.id)),
-                            Sense::click(),
-                        )
-                        .on_hover_text(format!(
+                    let mut tr_resp = ui.interact(
+                        tr_vis,
+                        ui.make_persistent_id(("tr_sel", tr.id)),
+                        Sense::click(),
+                    );
+                    if tr_resp.hovered() {
+                        tr_resp = tr_resp.on_hover_text(format!(
                             "{} ({:.2}s)",
                             tr.kind.name(),
                             tr.duration.as_secs_f64()
                         ));
+                    }
                     if tr_resp.clicked_by(PointerButton::Primary) {
                         any_clip_interacted = true;
                         actions.push(AppAction::SelectTransition(Some((slot.id, tr.id))));

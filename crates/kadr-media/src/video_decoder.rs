@@ -48,6 +48,8 @@ pub struct VideoDecoder {
         software::scaling::Context,
     )>,
     scaled_yuv: frame::Video,
+    ff_frame: frame::Video,
+    pkt: Packet,
     packets_decoded: u64,
 }
 
@@ -107,7 +109,10 @@ impl VideoDecoder {
         )
     }
 
-    fn open_cpu_decoder(params: codec::Parameters) -> Result<codec::decoder::Video, MediaError> {
+    fn open_cpu_decoder(
+        params: codec::Parameters,
+        scale_div: u32,
+    ) -> Result<codec::decoder::Video, MediaError> {
         let threads = thread::available_parallelism()
             .map(|n| n.get().clamp(1, 4))
             .unwrap_or(2);
@@ -116,6 +121,16 @@ impl VideoDecoder {
             kind: codec::threading::Type::Frame,
             count: threads,
         });
+        unsafe {
+            let avctx = ctx.as_mut_ptr();
+            #[allow(clippy::unnecessary_cast)]
+            {
+                (*avctx).flags2 |= ffmpeg_next::ffi::AV_CODEC_FLAG2_FAST as i32;
+            }
+            if scale_div >= 2 {
+                (*avctx).skip_loop_filter = ffmpeg_next::ffi::AVDiscard::AVDISCARD_NONREF;
+            }
+        }
         Ok(ctx.decoder().video()?)
     }
 
@@ -157,14 +172,14 @@ impl VideoDecoder {
                             hw.backend.label(),
                             path.display()
                         );
-                        (Self::open_cpu_decoder(params)?, None)
+                        (Self::open_cpu_decoder(params, scale_div)?, None)
                     }
                 }
             } else {
-                (Self::open_cpu_decoder(params)?, None)
+                (Self::open_cpu_decoder(params, scale_div)?, None)
             }
         } else {
-            (Self::open_cpu_decoder(params)?, None)
+            (Self::open_cpu_decoder(params, scale_div)?, None)
         };
         crate::pts_index::discard_other_streams(&mut ictx, stream_index);
 
@@ -205,6 +220,8 @@ impl VideoDecoder {
             default_color: ColorInfo { space, range },
             scaler: None,
             scaled_yuv: frame::Video::empty(),
+            ff_frame: frame::Video::empty(),
+            pkt: Packet::empty(),
             packets_decoded: 0,
         })
     }
@@ -221,12 +238,13 @@ impl VideoDecoder {
             .stream(self.stream_index)
             .ok_or(MediaError::InvalidStream(self.stream_index))?
             .parameters();
-        let cpu_dec = Self::open_cpu_decoder(params)?;
+        let cpu_dec = Self::open_cpu_decoder(params, self.scale_div)?;
         self.decoder = cpu_dec;
         self.hw_state = None;
         self.hw_silent_cpu_fallback = false;
         self.hw_transfer_failed = false;
         self.sw_transfer_frame = frame::Video::empty();
+        self.ff_frame = frame::Video::empty();
         self.gop_buffer.clear();
         self.gop_bytes = 0;
         self.gop_range = None;
@@ -312,8 +330,6 @@ impl VideoDecoder {
         }
 
         // 3. Decode packets until we reach target_pts (or hit EOF).
-        let mut ff_frame = frame::Video::empty();
-        let mut pkt = Packet::empty();
         let mut reached_eof = false;
         let target_entry_idx = self
             .pts_index
@@ -322,24 +338,24 @@ impl VideoDecoder {
             .saturating_sub(1);
 
         while self.last_decoded_pts.is_none_or(|p| p < target_pts) {
-            match crate::read_packet(&mut self.ictx, &mut pkt) {
+            match crate::read_packet(&mut self.ictx, &mut self.pkt) {
                 Ok(()) => {
-                    if pkt.stream() != self.stream_index {
+                    if self.pkt.stream() != self.stream_index {
                         continue;
                     }
                     self.packets_decoded += 1;
-                    match self.decoder.send_packet(&pkt) {
+                    match self.decoder.send_packet(&self.pkt) {
                         Ok(()) => {}
                         Err(e)
                             if e == ffmpeg_next::Error::Other {
                                 errno: ffmpeg_next::error::EAGAIN,
                             } =>
                         {
-                            self.drain_frames(&mut ff_frame, target_pts, target_entry_idx, seeking);
+                            self.drain_frames(target_pts, target_entry_idx, seeking);
                             if self.hw_transfer_failed {
                                 break;
                             }
-                            if let Err(retry_err) = self.decoder.send_packet(&pkt) {
+                            if let Err(retry_err) = self.decoder.send_packet(&self.pkt) {
                                 tracing::debug!(
                                     "send_packet retry after EAGAIN failed: {retry_err}"
                                 );
@@ -351,7 +367,7 @@ impl VideoDecoder {
                             continue;
                         }
                     }
-                    self.drain_frames(&mut ff_frame, target_pts, target_entry_idx, seeking);
+                    self.drain_frames(target_pts, target_entry_idx, seeking);
                     if self.hw_transfer_failed {
                         break;
                     }
@@ -370,7 +386,7 @@ impl VideoDecoder {
 
         if reached_eof && self.last_decoded_pts.is_none_or(|p| p < target_pts) {
             let _ = self.decoder.send_eof();
-            self.drain_frames(&mut ff_frame, target_pts, target_entry_idx, seeking);
+            self.drain_frames(target_pts, target_entry_idx, seeking);
             if self.hw_transfer_failed && self.hw_state.is_some() {
                 self.fallback_to_cpu()?;
                 return self.decode_at(t);
@@ -389,19 +405,9 @@ impl VideoDecoder {
         Err(MediaError::FrameNotFound)
     }
 
-    fn effective_dims(&self, w: u32, h: u32) -> (u32, u32, u32) {
-        effective_dims_for(self.scale_div, w, h)
-    }
-
-    fn drain_frames(
-        &mut self,
-        ff_frame: &mut frame::Video,
-        target_pts: Time,
-        target_entry_idx: usize,
-        seeking: bool,
-    ) {
-        while self.decoder.receive_frame(ff_frame).is_ok() {
-            let pts = match ff_frame.timestamp().or_else(|| ff_frame.pts()) {
+    fn drain_frames(&mut self, target_pts: Time, target_entry_idx: usize, seeking: bool) {
+        while self.decoder.receive_frame(&mut self.ff_frame).is_ok() {
+            let pts = match self.ff_frame.timestamp().or_else(|| self.ff_frame.pts()) {
                 Some(raw_pts) => {
                     let normalized = Time(
                         ff_ts_to_time(raw_pts, self.time_base)
@@ -426,7 +432,11 @@ impl VideoDecoder {
             // intermediate frames that would immediately be evicted from gop_buffer before we
             // even reach target_pts.
             if seeking && pts < target_pts {
-                let (dw, dh, _) = self.effective_dims(ff_frame.width(), ff_frame.height());
+                let (dw, dh, _) = effective_dims_for(
+                    self.scale_div,
+                    self.ff_frame.width(),
+                    self.ff_frame.height(),
+                );
                 let est_bytes = ((dw as usize) * (dh as usize) * 3 / 2).max(1);
                 let max_keep = (self.max_gop_bytes / est_bytes)
                     .min(self.max_gop_frames)
@@ -444,7 +454,8 @@ impl VideoDecoder {
 
             let hw_pix_fmt = self.hw_state.as_ref().map(|hw| hw.hw_pix_fmt);
             let convert_res = if let Some(hw_pix_fmt) = hw_pix_fmt {
-                match transfer_if_hw_frame(ff_frame, &mut self.sw_transfer_frame, hw_pix_fmt) {
+                match transfer_if_hw_frame(&self.ff_frame, &mut self.sw_transfer_frame, hw_pix_fmt)
+                {
                     Ok(true) => {
                         self.hw_silent_cpu_fallback = false;
                         convert_ff_frame_fields(
@@ -462,7 +473,7 @@ impl VideoDecoder {
                         self.hw_silent_cpu_fallback = true;
                         self.hw_state = None;
                         convert_ff_frame_fields(
-                            ff_frame,
+                            &self.ff_frame,
                             pts,
                             self.scale_div,
                             self.default_color,
@@ -478,7 +489,7 @@ impl VideoDecoder {
                 }
             } else {
                 convert_ff_frame_fields(
-                    ff_frame,
+                    &self.ff_frame,
                     pts,
                     self.scale_div,
                     self.default_color,
@@ -802,40 +813,90 @@ fn downsample_plane_u8(
     let mut out = vec![0u8; dw * dh];
 
     if step == 2 {
+        let interior_dw = (sw / 2).min(dw);
+        let max_sx = sw.saturating_sub(1);
         for dy in 0..dh {
             let sy0 = (dy * 2).min(sh.saturating_sub(1));
             let sy1 = (sy0 + 1).min(sh.saturating_sub(1));
             let r0 = sy0 * stride;
             let r1 = sy1 * stride;
+            if r1 + sw > data.len() || r0 + sw > data.len() {
+                continue;
+            }
+            let s0 = &data[r0..r0 + sw];
+            let s1 = &data[r1..r1 + sw];
             let dst_row = &mut out[dy * dw..(dy + 1) * dw];
-            if r1 + sw <= data.len() && r0 + sw <= data.len() {
-                let s0 = &data[r0..r0 + sw];
-                let s1 = &data[r1..r1 + sw];
-                for (dx, slot) in dst_row.iter_mut().enumerate() {
-                    let sx0 = (dx * 2).min(sw.saturating_sub(1));
-                    let sx1 = (sx0 + 1).min(sw.saturating_sub(1));
-                    let sum = s0[sx0] as u16 + s0[sx1] as u16 + s1[sx0] as u16 + s1[sx1] as u16;
+
+            let (out_chunks, out_rem) = dst_row[..interior_dw].as_chunks_mut::<8>();
+            let (s0_chunks, rem_a) = s0[..interior_dw * 2].as_chunks::<16>();
+            let (s1_chunks, rem_b) = s1[..interior_dw * 2].as_chunks::<16>();
+            for ((d, a), b) in out_chunks
+                .iter_mut()
+                .zip(s0_chunks.iter())
+                .zip(s1_chunks.iter())
+            {
+                for (i, slot) in d.iter_mut().enumerate() {
+                    let x = i * 2;
+                    let sum = a[x] as u16 + a[x + 1] as u16 + b[x] as u16 + b[x + 1] as u16;
                     *slot = ((sum + 2) >> 2) as u8;
                 }
+            }
+            for (i, slot) in out_rem.iter_mut().enumerate() {
+                let x = i * 2;
+                let sum =
+                    rem_a[x] as u16 + rem_a[x + 1] as u16 + rem_b[x] as u16 + rem_b[x + 1] as u16;
+                *slot = ((sum + 2) >> 2) as u8;
+            }
+            for (i, slot) in dst_row[interior_dw..].iter_mut().enumerate() {
+                let dx = interior_dw + i;
+                let sx0 = (dx * 2).min(max_sx);
+                let sx1 = (sx0 + 1).min(max_sx);
+                let sum = s0[sx0] as u16 + s0[sx1] as u16 + s1[sx0] as u16 + s1[sx1] as u16;
+                *slot = ((sum + 2) >> 2) as u8;
             }
         }
     } else {
         // 4x downsample: average 2x2 samples strided by 2 inside each 4x4 block (4 loads/px)
+        let interior_dw = (sw / 4).min(dw);
+        let max_sx = sw.saturating_sub(1);
         for dy in 0..dh {
             let sy0 = (dy * step).min(sh.saturating_sub(1));
             let sy1 = (sy0 + 2).min(sh.saturating_sub(1));
             let r0 = sy0 * stride;
             let r1 = sy1 * stride;
+            if r1 + sw > data.len() || r0 + sw > data.len() {
+                continue;
+            }
+            let s0 = &data[r0..r0 + sw];
+            let s1 = &data[r1..r1 + sw];
             let dst_row = &mut out[dy * dw..(dy + 1) * dw];
-            if r1 + sw <= data.len() && r0 + sw <= data.len() {
-                let s0 = &data[r0..r0 + sw];
-                let s1 = &data[r1..r1 + sw];
-                for (dx, slot) in dst_row.iter_mut().enumerate() {
-                    let sx0 = (dx * step).min(sw.saturating_sub(1));
-                    let sx1 = (sx0 + 2).min(sw.saturating_sub(1));
-                    let sum = s0[sx0] as u16 + s0[sx1] as u16 + s1[sx0] as u16 + s1[sx1] as u16;
+
+            let (out_chunks, out_rem) = dst_row[..interior_dw].as_chunks_mut::<4>();
+            let (s0_chunks, rem_a) = s0[..interior_dw * 4].as_chunks::<16>();
+            let (s1_chunks, rem_b) = s1[..interior_dw * 4].as_chunks::<16>();
+            for ((d, a), b) in out_chunks
+                .iter_mut()
+                .zip(s0_chunks.iter())
+                .zip(s1_chunks.iter())
+            {
+                for (i, slot) in d.iter_mut().enumerate() {
+                    let x = i * 4;
+                    let sum = a[x] as u16 + a[x + 2] as u16 + b[x] as u16 + b[x + 2] as u16;
                     *slot = ((sum + 2) >> 2) as u8;
                 }
+            }
+            for (i, slot) in out_rem.iter_mut().enumerate() {
+                let x = i * 4;
+                let sum =
+                    rem_a[x] as u16 + rem_a[x + 2] as u16 + rem_b[x] as u16 + rem_b[x + 2] as u16;
+                *slot = ((sum + 2) >> 2) as u8;
+            }
+            for (i, slot) in dst_row[interior_dw..].iter_mut().enumerate() {
+                let dx = interior_dw + i;
+                let sx0 = (dx * step).min(max_sx);
+                let sx1 = (sx0 + 2).min(max_sx);
+                let sum = s0[sx0] as u16 + s0[sx1] as u16 + s1[sx0] as u16 + s1[sx1] as u16;
+                *slot = ((sum + 2) >> 2) as u8;
             }
         }
     }
@@ -864,6 +925,8 @@ fn downsample_nv12_uv(
     let sub = if step == 2 { 1 } else { 2 };
     let mut out = vec![128u8; dcw * 2 * dch];
     let src_row_bytes = scw * 2;
+    let interior_cw = (scw / step).min(dcw);
+    let max_sx = scw.saturating_sub(1);
 
     for dy in 0..dch {
         let sy0 = (dy * step).min(sch.saturating_sub(1));
@@ -876,9 +939,76 @@ fn downsample_nv12_uv(
         let s0 = &data[r0..r0 + src_row_bytes];
         let s1 = &data[r1..r1 + src_row_bytes];
         let dst_row = &mut out[dy * dcw * 2..(dy + 1) * dcw * 2];
-        for dx in 0..dcw {
-            let sx0 = (dx * step).min(scw.saturating_sub(1));
-            let sx1 = (sx0 + sub).min(scw.saturating_sub(1));
+
+        if step == 2 {
+            let (out_chunks, out_rem) = dst_row[..interior_cw * 2].as_chunks_mut::<8>();
+            let (s0_chunks, rem_a) = s0[..interior_cw * 4].as_chunks::<16>();
+            let (s1_chunks, rem_b) = s1[..interior_cw * 4].as_chunks::<16>();
+            for ((d, a), b) in out_chunks
+                .iter_mut()
+                .zip(s0_chunks.iter())
+                .zip(s1_chunks.iter())
+            {
+                for i in 0..4 {
+                    let sx = i * 4;
+                    let ox = i * 2;
+                    let u_sum = a[sx] as u16 + a[sx + 2] as u16 + b[sx] as u16 + b[sx + 2] as u16;
+                    let v_sum =
+                        a[sx + 1] as u16 + a[sx + 3] as u16 + b[sx + 1] as u16 + b[sx + 3] as u16;
+                    d[ox] = ((u_sum + 2) >> 2) as u8;
+                    d[ox + 1] = ((v_sum + 2) >> 2) as u8;
+                }
+            }
+            for (i, d) in out_rem.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                let sx = i * 4;
+                let u_sum = rem_a[sx] as u16
+                    + rem_a[sx + 2] as u16
+                    + rem_b[sx] as u16
+                    + rem_b[sx + 2] as u16;
+                let v_sum = rem_a[sx + 1] as u16
+                    + rem_a[sx + 3] as u16
+                    + rem_b[sx + 1] as u16
+                    + rem_b[sx + 3] as u16;
+                d[0] = ((u_sum + 2) >> 2) as u8;
+                d[1] = ((v_sum + 2) >> 2) as u8;
+            }
+        } else {
+            let (out_chunks, out_rem) = dst_row[..interior_cw * 2].as_chunks_mut::<8>();
+            let (s0_chunks, rem_a) = s0[..interior_cw * 8].as_chunks::<32>();
+            let (s1_chunks, rem_b) = s1[..interior_cw * 8].as_chunks::<32>();
+            for ((d, a), b) in out_chunks
+                .iter_mut()
+                .zip(s0_chunks.iter())
+                .zip(s1_chunks.iter())
+            {
+                for i in 0..4 {
+                    let sx = i * 8;
+                    let ox = i * 2;
+                    let u_sum = a[sx] as u16 + a[sx + 4] as u16 + b[sx] as u16 + b[sx + 4] as u16;
+                    let v_sum =
+                        a[sx + 1] as u16 + a[sx + 5] as u16 + b[sx + 1] as u16 + b[sx + 5] as u16;
+                    d[ox] = ((u_sum + 2) >> 2) as u8;
+                    d[ox + 1] = ((v_sum + 2) >> 2) as u8;
+                }
+            }
+            for (i, d) in out_rem.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                let sx = i * 8;
+                let u_sum = rem_a[sx] as u16
+                    + rem_a[sx + 4] as u16
+                    + rem_b[sx] as u16
+                    + rem_b[sx + 4] as u16;
+                let v_sum = rem_a[sx + 1] as u16
+                    + rem_a[sx + 5] as u16
+                    + rem_b[sx + 1] as u16
+                    + rem_b[sx + 5] as u16;
+                d[0] = ((u_sum + 2) >> 2) as u8;
+                d[1] = ((v_sum + 2) >> 2) as u8;
+            }
+        }
+
+        for dx in interior_cw..dcw {
+            let sx0 = (dx * step).min(max_sx);
+            let sx1 = (sx0 + sub).min(max_sx);
             let u_sum =
                 s0[sx0 * 2] as u16 + s0[sx1 * 2] as u16 + s1[sx0 * 2] as u16 + s1[sx1 * 2] as u16;
             let v_sum = s0[sx0 * 2 + 1] as u16

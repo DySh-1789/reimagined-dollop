@@ -1,7 +1,7 @@
 mod caches;
 mod resolve;
 
-use caches::{AudioChunkCache, AudioDecQueue};
+use caches::{AudioChunkCache, AudioDecQueue, CachePadded};
 pub(crate) use caches::{AudioChunkReq, AudioSharedState, ImageCache, ImageLoadReq};
 
 use crate::workers;
@@ -53,18 +53,28 @@ pub(super) fn f32_canonical_bits(v: f32) -> u64 {
     }
 }
 
+/// Fast 64-bit SplitMix/WyHash-style non-linear avalanche mixer eliminating
+/// bit-cancellation collisions across consecutive fields.
+#[inline]
+pub(super) fn mix64(h: u64, v: u64) -> u64 {
+    let mut z = h.wrapping_add(v).wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
 #[inline]
 pub(super) fn hash_clip_visuals(mut hash: u64, c: &ResolvedClip) -> u64 {
-    hash = hash.wrapping_mul(1315423911) ^ f32_canonical_bits(c.opacity);
-    hash = hash.rotate_left(7) ^ (c.base_rotation_deg as u32 as u64);
-    hash = hash.rotate_left(7) ^ f32_canonical_bits(c.transform.x);
-    hash = hash.rotate_left(7) ^ f32_canonical_bits(c.transform.y);
-    hash = hash.rotate_left(7) ^ f32_canonical_bits(c.transform.scale_x);
-    hash = hash.rotate_left(7) ^ f32_canonical_bits(c.transform.scale_y);
-    hash = hash.rotate_left(7) ^ f32_canonical_bits(c.transform.rotation_deg);
-    hash = hash.rotate_left(7) ^ f32_canonical_bits(c.color_adjust.0);
-    hash = hash.rotate_left(7) ^ f32_canonical_bits(c.color_adjust.1);
-    hash = hash.rotate_left(7) ^ f32_canonical_bits(c.color_adjust.2);
+    hash = mix64(hash, f32_canonical_bits(c.opacity));
+    hash = mix64(hash, c.base_rotation_deg as u32 as u64);
+    hash = mix64(hash, f32_canonical_bits(c.transform.x));
+    hash = mix64(hash, f32_canonical_bits(c.transform.y));
+    hash = mix64(hash, f32_canonical_bits(c.transform.scale_x));
+    hash = mix64(hash, f32_canonical_bits(c.transform.scale_y));
+    hash = mix64(hash, f32_canonical_bits(c.transform.rotation_deg));
+    hash = mix64(hash, f32_canonical_bits(c.color_adjust.0));
+    hash = mix64(hash, f32_canonical_bits(c.color_adjust.1));
+    hash = mix64(hash, f32_canonical_bits(c.color_adjust.2));
     let ClipEffectsParams {
         vignette,
         temperature,
@@ -87,34 +97,34 @@ pub(super) fn hash_clip_visuals(mut hash: u64, c: &ResolvedClip) -> u64 {
         gain,
         blend_mode,
     } = c.effects;
-    hash = hash.rotate_left(7) ^ f32_canonical_bits(vignette);
-    hash = hash.rotate_left(7) ^ f32_canonical_bits(temperature);
-    hash = hash.rotate_left(7) ^ f32_canonical_bits(tint);
-    hash = hash.rotate_left(7) ^ (u8::from(chroma_key_enabled) as u64);
-    hash = hash.rotate_left(7) ^ f32_canonical_bits(chroma_key_rgb[0]);
-    hash = hash.rotate_left(7) ^ f32_canonical_bits(chroma_key_rgb[1]);
-    hash = hash.rotate_left(7) ^ f32_canonical_bits(chroma_key_rgb[2]);
-    hash = hash.rotate_left(7) ^ f32_canonical_bits(chroma_key_similarity);
-    hash = hash.rotate_left(7) ^ f32_canonical_bits(chroma_key_smoothness);
-    hash = hash.rotate_left(7) ^ f32_canonical_bits(crop_left);
-    hash = hash.rotate_left(7) ^ f32_canonical_bits(crop_right);
-    hash = hash.rotate_left(7) ^ f32_canonical_bits(crop_top);
-    hash = hash.rotate_left(7) ^ f32_canonical_bits(crop_bottom);
-    hash = hash.rotate_left(7) ^ (u8::from(flip_h) as u64);
-    hash = hash.rotate_left(7) ^ (u8::from(flip_v) as u64);
-    hash = hash.rotate_left(7) ^ f32_canonical_bits(hue_shift_deg);
-    hash = hash.rotate_left(7) ^ f32_canonical_bits(blur_radius);
-    hash = hash.rotate_left(7) ^ f32_canonical_bits(sharpen_amount);
-    hash = hash.rotate_left(7) ^ f32_canonical_bits(lift[0]);
-    hash = hash.rotate_left(7) ^ f32_canonical_bits(lift[1]);
-    hash = hash.rotate_left(7) ^ f32_canonical_bits(lift[2]);
-    hash = hash.rotate_left(7) ^ f32_canonical_bits(gamma[0]);
-    hash = hash.rotate_left(7) ^ f32_canonical_bits(gamma[1]);
-    hash = hash.rotate_left(7) ^ f32_canonical_bits(gamma[2]);
-    hash = hash.rotate_left(7) ^ f32_canonical_bits(gain[0]);
-    hash = hash.rotate_left(7) ^ f32_canonical_bits(gain[1]);
-    hash = hash.rotate_left(7) ^ f32_canonical_bits(gain[2]);
-    hash = hash.rotate_left(7) ^ (blend_mode.to_u32() as u64);
+    hash = mix64(hash, f32_canonical_bits(vignette));
+    hash = mix64(hash, f32_canonical_bits(temperature));
+    hash = mix64(hash, f32_canonical_bits(tint));
+    hash = mix64(hash, u8::from(chroma_key_enabled) as u64);
+    hash = mix64(hash, f32_canonical_bits(chroma_key_rgb[0]));
+    hash = mix64(hash, f32_canonical_bits(chroma_key_rgb[1]));
+    hash = mix64(hash, f32_canonical_bits(chroma_key_rgb[2]));
+    hash = mix64(hash, f32_canonical_bits(chroma_key_similarity));
+    hash = mix64(hash, f32_canonical_bits(chroma_key_smoothness));
+    hash = mix64(hash, f32_canonical_bits(crop_left));
+    hash = mix64(hash, f32_canonical_bits(crop_right));
+    hash = mix64(hash, f32_canonical_bits(crop_top));
+    hash = mix64(hash, f32_canonical_bits(crop_bottom));
+    hash = mix64(hash, u8::from(flip_h) as u64);
+    hash = mix64(hash, u8::from(flip_v) as u64);
+    hash = mix64(hash, f32_canonical_bits(hue_shift_deg));
+    hash = mix64(hash, f32_canonical_bits(blur_radius));
+    hash = mix64(hash, f32_canonical_bits(sharpen_amount));
+    hash = mix64(hash, f32_canonical_bits(lift[0]));
+    hash = mix64(hash, f32_canonical_bits(lift[1]));
+    hash = mix64(hash, f32_canonical_bits(lift[2]));
+    hash = mix64(hash, f32_canonical_bits(gamma[0]));
+    hash = mix64(hash, f32_canonical_bits(gamma[1]));
+    hash = mix64(hash, f32_canonical_bits(gamma[2]));
+    hash = mix64(hash, f32_canonical_bits(gain[0]));
+    hash = mix64(hash, f32_canonical_bits(gain[1]));
+    hash = mix64(hash, f32_canonical_bits(gain[2]));
+    hash = mix64(hash, blend_mode.to_u32() as u64);
     hash
 }
 
@@ -186,6 +196,8 @@ pub struct PlaybackEngine {
     play_origin_sample: u64,
     play_origin_instant: Option<Instant>,
     last_resolved_hash: u64,
+    /// Last `(project_gen, frame_idx, rate_bits)` tuple for which playback decode scheduling ran.
+    last_decode_schedule: Option<(u64, i64, u32)>,
     last_idle_check: Instant,
     caches_released: bool,
     cache_epoch: Arc<AtomicU64>,
@@ -289,7 +301,7 @@ impl PlaybackEngine {
             cache_epoch: Arc::clone(&cache_epoch),
             flush_gate,
             stream_failed,
-            feed_sample: AtomicU64::new(0),
+            feed_sample: CachePadded::new(AtomicU64::new(0)),
             playing_unity: AtomicBool::new(false),
             quit: AtomicBool::new(false),
             feed_lock: Mutex::new(()),
@@ -297,7 +309,7 @@ impl PlaybackEngine {
             sample_rate,
             chunk_frames,
             max_audio_decoders: AtomicUsize::new(budget.max_audio_decoders.max(1)),
-            reset_generation: AtomicU32::new(0),
+            reset_generation: CachePadded::new(AtomicU32::new(0)),
         });
 
         let (reaper_tx, reaper_thread) = workers::spawn_reaper_thread();
@@ -320,6 +332,7 @@ impl PlaybackEngine {
             play_origin_sample: 0,
             play_origin_instant: None,
             last_resolved_hash: 0,
+            last_decode_schedule: None,
             last_idle_check: Instant::now(),
             caches_released: false,
             cache_epoch,
@@ -354,7 +367,7 @@ impl PlaybackEngine {
         };
         let initial_proj = Arc::clone(&engine.project.read());
         engine.sync_workers_with_project(&initial_proj);
-        engine.schedule_decodes(Time::ZERO, false);
+        engine.schedule_decodes_forced(Time::ZERO, false);
         engine
     }
 
@@ -378,7 +391,7 @@ impl PlaybackEngine {
         self.frame_cache.lock().clear_and_bump_epoch();
         self.cached_snapshot = None;
         if !self.caches_released {
-            self.schedule_decodes(
+            self.schedule_decodes_forced(
                 self.playhead,
                 matches!(self.state, PlaybackState::Playing { .. }),
             );
@@ -495,7 +508,7 @@ impl PlaybackEngine {
         self.frame_cache.lock().clear_and_bump_epoch();
         self.cached_snapshot = None;
         if !self.caches_released {
-            self.schedule_decodes(
+            self.schedule_decodes_forced(
                 self.playhead,
                 matches!(self.state, PlaybackState::Playing { .. }),
             );
@@ -534,7 +547,7 @@ impl PlaybackEngine {
         self.frame_cache.lock().clear_and_bump_epoch();
         self.cached_snapshot = None;
         if !self.caches_released {
-            self.schedule_decodes(
+            self.schedule_decodes_forced(
                 self.playhead,
                 matches!(self.state, PlaybackState::Playing { .. }),
             );
@@ -557,7 +570,7 @@ impl PlaybackEngine {
             self.frame_cache.lock().evict_media(media_id);
             self.cached_snapshot = None;
             if !self.caches_released {
-                self.schedule_decodes(
+                self.schedule_decodes_forced(
                     self.playhead,
                     matches!(self.state, PlaybackState::Playing { .. }),
                 );
@@ -574,7 +587,7 @@ impl PlaybackEngine {
             self.frame_cache.lock().clear_and_bump_epoch();
             self.cached_snapshot = None;
             if !self.caches_released {
-                self.schedule_decodes(
+                self.schedule_decodes_forced(
                     self.playhead,
                     matches!(self.state, PlaybackState::Playing { .. }),
                 );
@@ -611,6 +624,7 @@ impl PlaybackEngine {
         self.audio_shared.audio_chunks.lock().clear();
         self.audio_shared.failed_audio.write().clear();
         self.audio_shared.audio_dec_queue.clear_all();
+        self.last_decode_schedule = None;
         self.cached_snapshot = None;
         self.caches_released = true;
     }
@@ -623,6 +637,40 @@ impl PlaybackEngine {
         }
     }
 
+    #[inline]
+    fn decode_schedule_key(&self, t: Time) -> (u64, i64, u32) {
+        let fps = self.project.read().settings.fps;
+        let frame_idx = t.to_frame_floor(fps);
+        let rate_bits = match self.state {
+            PlaybackState::Playing { rate } => {
+                if rate == 0.0 {
+                    0
+                } else {
+                    rate.to_bits()
+                }
+            }
+            PlaybackState::Paused | PlaybackState::Scrubbing => 0,
+        };
+        (self.project_gen, frame_idx, rate_bits)
+    }
+
+    #[inline]
+    fn schedule_decodes_forced(&mut self, t: Time, prefetch: bool) {
+        let key = self.decode_schedule_key(t);
+        self.last_decode_schedule = Some(key);
+        self.schedule_decodes(t, prefetch);
+    }
+
+    #[inline]
+    fn schedule_decodes_throttled(&mut self, t: Time, prefetch: bool) {
+        let key = self.decode_schedule_key(t);
+        if self.last_decode_schedule == Some(key) {
+            return;
+        }
+        self.last_decode_schedule = Some(key);
+        self.schedule_decodes(t, prefetch);
+    }
+
     /// Fast path for inspector property edits (transform, opacity, color, gain, pan) that do not
     /// add/remove clips or media assets: swaps the project snapshot without scanning tracks or
     /// touching filesystem metadata, and only schedules decodes if an opacity/transform change
@@ -632,9 +680,10 @@ impl PlaybackEngine {
             self.sync_project(project);
             return;
         }
+        let next = Arc::new(project.clone());
         {
             let mut guard = self.project.write();
-            *guard = Arc::new(project.clone());
+            *guard = next;
         }
         self.project_gen = self.project_gen.wrapping_add(1);
         self.cached_snapshot = None;
@@ -682,7 +731,7 @@ impl PlaybackEngine {
             }
         }
         if needs_decode {
-            self.schedule_decodes(
+            self.schedule_decodes_forced(
                 self.playhead,
                 matches!(self.state, PlaybackState::Playing { .. }),
             );
@@ -691,14 +740,15 @@ impl PlaybackEngine {
 
     pub fn sync_project(&mut self, project: &Project) {
         self.caches_released = false;
+        let next = Arc::new(project.clone());
         {
             let mut guard = self.project.write();
-            *guard = Arc::new(project.clone());
+            *guard = next;
         }
         self.project_gen = self.project_gen.wrapping_add(1);
         self.cached_snapshot = None;
         self.sync_workers_with_project(project);
-        self.schedule_decodes(
+        self.schedule_decodes_forced(
             self.playhead,
             matches!(self.state, PlaybackState::Playing { .. }),
         );
@@ -764,6 +814,7 @@ impl PlaybackEngine {
 
     pub fn pause(&mut self) {
         self.state = PlaybackState::Paused;
+        self.last_decode_schedule = None;
         self.play_origin_instant = None;
         self.audio_shared
             .playing_unity
@@ -816,7 +867,7 @@ impl PlaybackEngine {
             .store(unity, Ordering::Release);
         self.sink.set_playing(unity);
         self.audio_shared.notify_feed();
-        self.schedule_decodes(self.playhead, true);
+        self.schedule_decodes_forced(self.playhead, true);
         (self.repaint)();
     }
 
@@ -844,7 +895,7 @@ impl PlaybackEngine {
             .reset_generation
             .fetch_add(1, Ordering::AcqRel);
         self.audio_shared.notify_feed();
-        self.schedule_decodes(clamped, matches!(self.state, PlaybackState::Playing { .. }));
+        self.schedule_decodes_forced(clamped, matches!(self.state, PlaybackState::Playing { .. }));
         (self.repaint)();
     }
 
@@ -916,7 +967,7 @@ impl PlaybackEngine {
                 changed = true;
             } else if next_t != self.playhead {
                 self.playhead = next_t;
-                self.schedule_decodes(next_t, true);
+                self.schedule_decodes_throttled(next_t, true);
                 changed = true;
             }
         }
@@ -939,7 +990,7 @@ impl PlaybackEngine {
             return (changed, cached_set.clone());
         }
         if bypass_disabled && !self.caches_released {
-            self.schedule_decodes(
+            self.schedule_decodes_forced(
                 self.playhead,
                 matches!(self.state, PlaybackState::Playing { .. }),
             );
@@ -1077,5 +1128,37 @@ mod tests {
         let mut modified = base.clone();
         modified.effects.blur_radius = 2.5;
         assert_ne!(hash_clip_visuals(7, &base), hash_clip_visuals(7, &modified));
+    }
+
+    #[test]
+    fn hash_clip_visuals_avoids_field_swap_and_cancellation_collisions() {
+        let frame = Arc::new(VideoFrame {
+            frame_id: 3,
+            width: 16,
+            height: 16,
+            pts: Time::ZERO,
+            format: PixelFormat::Rgba8,
+            color: ColorInfo::default(),
+            planes: Vec::new(),
+        });
+        let mut a = ResolvedClip {
+            frame: Arc::clone(&frame),
+            transform: Transform::default(),
+            base_rotation_deg: 0,
+            opacity: 1.0,
+            color_adjust: (0.0, 1.0, 1.0),
+            effects: ClipEffectsParams::default(),
+        };
+        let mut b = a.clone();
+        a.effects.crop_left = 0.25;
+        a.effects.crop_right = 0.1;
+        b.effects.crop_left = 0.1;
+        b.effects.crop_right = 0.25;
+        assert_ne!(hash_clip_visuals(0, &a), hash_clip_visuals(0, &b));
+
+        // Flipping a single input bit in mix64 must produce widespread bit differences.
+        let h0 = mix64(0, 0);
+        let h1 = mix64(0, 1);
+        assert!((h0 ^ h1).count_ones() >= 16);
     }
 }

@@ -1,4 +1,4 @@
-//! Adobe `.cube` 3D LUT parser, trilinear evaluator, color-wheel grade fitter,
+//! Adobe `.cube` 3D LUT parser, tetrahedral evaluator, perceptual Oklab grade fitter,
 //! and built-in cinematic LUT presets.
 
 /// Minimum supported 3D LUT dimension per axis.
@@ -294,8 +294,19 @@ pub fn parse_cube_lut(input: &str) -> Result<CubeLut, String> {
 }
 
 impl CubeLut {
+    /// Returns precomputed reciprocal domain spans `1.0 / (domain_max[i] - domain_min[i])`,
+    /// or `0.0` for degenerate channels.
+    #[inline]
+    pub fn inv_span(&self) -> [f32; 3] {
+        [
+            reciprocal_span(self.domain_min[0], self.domain_max[0]),
+            reciprocal_span(self.domain_min[1], self.domain_max[1]),
+            reciprocal_span(self.domain_min[2], self.domain_max[2]),
+        ]
+    }
+
     /// Evaluates the 3D LUT at `(r, g, b)` using domain normalization, clamping to `0.0..=1.0`,
-    /// and trilinear interpolation.
+    /// and 4-tap tetrahedral interpolation across the 6 simplices of the cube cell.
     pub fn sample(&self, r: f32, g: f32, b: f32) -> [f32; 3] {
         let expected = self
             .size
@@ -305,9 +316,10 @@ impl CubeLut {
             return [r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0)];
         }
 
-        let nr = normalize_channel(r, self.domain_min[0], self.domain_max[0]);
-        let ng = normalize_channel(g, self.domain_min[1], self.domain_max[1]);
-        let nb = normalize_channel(b, self.domain_min[2], self.domain_max[2]);
+        let inv = self.inv_span();
+        let nr = normalize_with_inv_span(r, self.domain_min[0], inv[0]);
+        let ng = normalize_with_inv_span(g, self.domain_min[1], inv[1]);
+        let nb = normalize_with_inv_span(b, self.domain_min[2], inv[2]);
 
         let max_idx = (self.size - 1) as f32;
         let rx = nr * max_idx;
@@ -327,77 +339,139 @@ impl CubeLut {
         let fb = bx - b0 as f32;
 
         let c000 = self.at(r0, g0, b0);
-        let c100 = self.at(r1, g0, b0);
-        let c010 = self.at(r0, g1, b0);
-        let c110 = self.at(r1, g1, b0);
-        let c001 = self.at(r0, g0, b1);
-        let c101 = self.at(r1, g0, b1);
-        let c011 = self.at(r0, g1, b1);
         let c111 = self.at(r1, g1, b1);
 
-        let c00 = lerp3(c000, c100, fr);
-        let c10 = lerp3(c010, c110, fr);
-        let c01 = lerp3(c001, c101, fr);
-        let c11 = lerp3(c011, c111, fr);
-
-        let c0 = lerp3(c00, c10, fg);
-        let c1 = lerp3(c01, c11, fg);
-
-        lerp3(c0, c1, fb)
+        if fr >= fg {
+            if fg >= fb {
+                tetra_blend(
+                    c000,
+                    self.at(r1, g0, b0),
+                    self.at(r1, g1, b0),
+                    c111,
+                    fr,
+                    fg,
+                    fb,
+                )
+            } else if fr >= fb {
+                tetra_blend(
+                    c000,
+                    self.at(r1, g0, b0),
+                    self.at(r1, g0, b1),
+                    c111,
+                    fr,
+                    fb,
+                    fg,
+                )
+            } else {
+                tetra_blend(
+                    c000,
+                    self.at(r0, g0, b1),
+                    self.at(r1, g0, b1),
+                    c111,
+                    fb,
+                    fr,
+                    fg,
+                )
+            }
+        } else if fb > fg {
+            tetra_blend(
+                c000,
+                self.at(r0, g0, b1),
+                self.at(r0, g1, b1),
+                c111,
+                fb,
+                fg,
+                fr,
+            )
+        } else if fb > fr {
+            tetra_blend(
+                c000,
+                self.at(r0, g1, b0),
+                self.at(r0, g1, b1),
+                c111,
+                fg,
+                fb,
+                fr,
+            )
+        } else {
+            tetra_blend(
+                c000,
+                self.at(r0, g1, b0),
+                self.at(r1, g1, b0),
+                c111,
+                fg,
+                fr,
+                fb,
+            )
+        }
     }
 
-    /// Fits color-wheel grading parameters to this LUT by probing neutral shadows (`0.15`),
-    /// midtones (`0.50`), highlights (`0.85`), and chromatic probe points, then blending
-    /// linearly with neutral identity by `intensity.clamp(0.0, 1.0)`.
+    /// Fits color-wheel grading parameters to this LUT using perceptual Oklab lightness/chroma
+    /// analysis with Ridge-regularized residual regression, separating luminance slope/offset
+    /// from chroma `temperature`/`tint` so color shifts are never double-counted.
     pub fn fit_grade(&self, intensity: f32) -> LutGradeParams {
-        let shadows = self.sample(0.15, 0.15, 0.15);
-        let midtones = self.sample(0.50, 0.50, 0.50);
-        let highlights = self.sample(0.85, 0.85, 0.85);
+        const NEUTRAL_STOPS: [f32; 5] = [0.15, 0.30, 0.50, 0.70, 0.85];
+        const RIDGE: f32 = 1e-4;
 
-        let probe_r = self.sample(0.8, 0.2, 0.2);
-        let probe_g = self.sample(0.2, 0.8, 0.2);
-        let probe_b = self.sample(0.2, 0.2, 0.8);
+        let mut in_l = [0.0_f32; 5];
+        let mut out_l = [0.0_f32; 5];
+        let mut out_lab = [[0.0_f32; 3]; 5];
+        let mut sum_in_l = 0.0_f32;
+        let mut sum_out_l = 0.0_f32;
 
-        let ls = luma(shadows);
-        let lm = luma(midtones);
-        let lh = luma(highlights);
+        for (i, &v) in NEUTRAL_STOPS.iter().enumerate() {
+            let src_lab = srgb_to_oklab([v, v, v]);
+            let dst_lab = srgb_to_oklab(self.sample(v, v, v));
+            in_l[i] = src_lab[0];
+            out_l[i] = dst_lab[0];
+            out_lab[i] = dst_lab;
+            sum_in_l += src_lab[0];
+            sum_out_l += dst_lab[0];
+        }
 
-        let brightness = lm - 0.50;
-        let contrast = (lh - ls) / 0.70;
+        let mean_in_l = sum_in_l / NEUTRAL_STOPS.len() as f32;
+        let mean_out_l = sum_out_l / NEUTRAL_STOPS.len() as f32;
 
-        let input_chroma_sum = 3.0 * 0.6;
-        let output_chroma_sum = chroma(probe_r) + chroma(probe_g) + chroma(probe_b);
-        let saturation = output_chroma_sum / input_chroma_sum;
+        let mut num_slope = 0.0_f32;
+        let mut den_slope = 0.0_f32;
+        for i in 0..NEUTRAL_STOPS.len() {
+            let dx = in_l[i] - mean_in_l;
+            let residual = (out_l[i] - mean_out_l) - dx;
+            num_slope += dx * residual;
+            den_slope += dx * dx;
+        }
+        let contrast = 1.0 + num_slope / (den_slope + RIDGE);
+        let brightness = (mean_out_l - mean_in_l) * 1.15;
 
-        let raw_lift = [shadows[0] - ls, shadows[1] - ls, shadows[2] - ls];
-        let raw_gamma = [midtones[0] - lm, midtones[1] - lm, midtones[2] - lm];
-        let raw_gain = [highlights[0] - lh, highlights[1] - lh, highlights[2] - lh];
+        // Perceptual Oklab chroma regression for saturation around identity.
+        let chroma_probes: [[f32; 3]; 3] = [[0.8, 0.2, 0.2], [0.2, 0.8, 0.2], [0.2, 0.2, 0.8]];
+        let mut num_sat = 0.0_f32;
+        let mut den_sat = 0.0_f32;
+        for &probe in &chroma_probes {
+            let c_in = oklab_chroma(srgb_to_oklab(probe));
+            let c_out = oklab_chroma(srgb_to_oklab(self.sample(probe[0], probe[1], probe[2])));
+            num_sat += c_in * (c_out - c_in);
+            den_sat += c_in * c_in;
+        }
+        let saturation = 1.0 + num_sat / (den_sat + RIDGE);
 
-        // Extract global chromatic shift into temperature/tint and keep only the residual
-        // per-range shift in lift/gamma/gain so callers do not double-count color balance.
-        let avg_shift = [
-            0.2 * raw_lift[0] + 0.5 * raw_gamma[0] + 0.3 * raw_gain[0],
-            0.2 * raw_lift[1] + 0.5 * raw_gamma[1] + 0.3 * raw_gain[1],
-            0.2 * raw_lift[2] + 0.5 * raw_gamma[2] + 0.3 * raw_gain[2],
-        ];
-        let temperature = (avg_shift[0] - avg_shift[2]) * 2.5;
-        let tint = (((avg_shift[0] + avg_shift[2]) * 0.5) - avg_shift[1]) * 2.5;
+        // Separate global white-balance chroma shift (Oklab a/b) from per-range residuals
+        // so lift/gamma/gain never double-count global temperature/tint.
+        let lab_s = out_lab[0]; // 0.15 shadows
+        let lab_m = out_lab[2]; // 0.50 midtones
+        let lab_h = out_lab[4]; // 0.85 highlights
 
-        let lift = [
-            raw_lift[0] - avg_shift[0],
-            raw_lift[1] - avg_shift[1],
-            raw_lift[2] - avg_shift[2],
-        ];
-        let gamma = [
-            raw_gamma[0] - avg_shift[0],
-            raw_gamma[1] - avg_shift[1],
-            raw_gamma[2] - avg_shift[2],
-        ];
-        let gain = [
-            raw_gain[0] - avg_shift[0],
-            raw_gain[1] - avg_shift[1],
-            raw_gain[2] - avg_shift[2],
-        ];
+        let avg_a = 0.2 * lab_s[1] + 0.5 * lab_m[1] + 0.3 * lab_h[1];
+        let avg_b = 0.2 * lab_s[2] + 0.5 * lab_m[2] + 0.3 * lab_h[2];
+
+        let wb_shrink = 1.0 / (1.0 + RIDGE);
+        // Oklab +b = yellow (warm) / -b = blue (cool); +a = magenta / -a = green.
+        let temperature = avg_b * 4.5 * wb_shrink;
+        let tint = avg_a * 4.5 * wb_shrink;
+
+        let lift = residual_chroma_rgb_offset(lab_s, avg_a, avg_b);
+        let gamma = residual_chroma_rgb_offset(lab_m, avg_a, avg_b);
+        let gain = residual_chroma_rgb_offset(lab_h, avg_a, avg_b);
 
         let full = LutGradeParams {
             brightness,
@@ -471,16 +545,38 @@ fn parse_finite_f32(token: Option<&str>, line_no: usize, context: &str) -> Resul
 }
 
 #[inline]
-fn normalize_channel(value: f32, min: f32, max: f32) -> f32 {
-    if !value.is_finite() {
-        return 0.0;
-    }
+fn reciprocal_span(min: f32, max: f32) -> f32 {
     let span = max - min;
-    if span.abs() > f32::EPSILON {
-        ((value - min) / span).clamp(0.0, 1.0)
+    if span.abs() > f32::EPSILON && span.is_finite() {
+        1.0 / span
     } else {
         0.0
     }
+}
+
+#[inline]
+fn normalize_with_inv_span(value: f32, min: f32, inv_span: f32) -> f32 {
+    if !value.is_finite() || inv_span == 0.0 {
+        return 0.0;
+    }
+    ((value - min) * inv_span).clamp(0.0, 1.0)
+}
+
+#[inline]
+fn tetra_blend(
+    c0: [f32; 3],
+    c1: [f32; 3],
+    c2: [f32; 3],
+    c3: [f32; 3],
+    w1: f32,
+    w2: f32,
+    w3: f32,
+) -> [f32; 3] {
+    [
+        c0[0] + w1 * (c1[0] - c0[0]) + w2 * (c2[0] - c1[0]) + w3 * (c3[0] - c2[0]),
+        c0[1] + w1 * (c1[1] - c0[1]) + w2 * (c2[1] - c1[1]) + w3 * (c3[1] - c2[1]),
+        c0[2] + w1 * (c1[2] - c0[2]) + w2 * (c2[2] - c1[2]) + w3 * (c3[2] - c2[2]),
+    ]
 }
 
 #[inline]
@@ -507,15 +603,96 @@ fn clamp_rgb(v: [f32; 3], min: f32, max: f32) -> [f32; 3] {
 }
 
 #[inline]
-fn luma(rgb: [f32; 3]) -> f32 {
-    0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]
+fn srgb_to_linear(c: f32) -> f32 {
+    let x = c.clamp(0.0, 1.0);
+    if x <= 0.04045 {
+        x / 12.92
+    } else {
+        ((x + 0.055) / 1.055).powf(2.4)
+    }
 }
 
 #[inline]
-fn chroma(rgb: [f32; 3]) -> f32 {
-    let max_c = rgb[0].max(rgb[1]).max(rgb[2]);
-    let min_c = rgb[0].min(rgb[1]).min(rgb[2]);
-    max_c - min_c
+fn linear_to_srgb(c: f32) -> f32 {
+    let x = c.clamp(0.0, 1.0);
+    if x <= 0.003_130_8 {
+        12.92 * x
+    } else {
+        1.055 * x.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+#[inline]
+fn linear_srgb_to_oklab(rgb: [f32; 3]) -> [f32; 3] {
+    let l = 0.412_221_46 * rgb[0] + 0.536_332_55 * rgb[1] + 0.051_445_995 * rgb[2];
+    let m = 0.211_903_5 * rgb[0] + 0.680_699_5 * rgb[1] + 0.107_396_96 * rgb[2];
+    let s = 0.088_302_46 * rgb[0] + 0.281_718_85 * rgb[1] + 0.629_978_7 * rgb[2];
+
+    let l_ = l.max(0.0).cbrt();
+    let m_ = m.max(0.0).cbrt();
+    let s_ = s.max(0.0).cbrt();
+
+    [
+        0.210_454_26 * l_ + 0.793_617_8 * m_ - 0.004_072_047 * s_,
+        1.977_998_5 * l_ - 2.428_592_2 * m_ + 0.450_593_7 * s_,
+        0.025_904_037 * l_ + 0.782_771_77 * m_ - 0.808_675_77 * s_,
+    ]
+}
+
+#[inline]
+fn oklab_to_linear_srgb(lab: [f32; 3]) -> [f32; 3] {
+    let l_ = lab[0] + 0.396_337_78 * lab[1] + 0.215_803_76 * lab[2];
+    let m_ = lab[0] - 0.105_561_346 * lab[1] - 0.063_854_17 * lab[2];
+    let s_ = lab[0] - 0.089_484_18 * lab[1] - 1.291_485_5 * lab[2];
+
+    let l = l_ * l_ * l_;
+    let m = m_ * m_ * m_;
+    let s = s_ * s_ * s_;
+
+    [
+        4.076_741_7 * l - 3.307_711_6 * m + 0.230_969_94 * s,
+        -1.268_438 * l + 2.609_757_4 * m - 0.341_319_38 * s,
+        -0.004_196_086_3 * l - 0.703_418_6 * m + 1.707_614_7 * s,
+    ]
+}
+
+#[inline]
+fn srgb_to_oklab(rgb: [f32; 3]) -> [f32; 3] {
+    linear_srgb_to_oklab([
+        srgb_to_linear(rgb[0]),
+        srgb_to_linear(rgb[1]),
+        srgb_to_linear(rgb[2]),
+    ])
+}
+
+#[inline]
+fn oklab_to_srgb(lab: [f32; 3]) -> [f32; 3] {
+    let lin = oklab_to_linear_srgb(lab);
+    [
+        linear_to_srgb(lin[0]),
+        linear_to_srgb(lin[1]),
+        linear_to_srgb(lin[2]),
+    ]
+}
+
+#[inline]
+fn oklab_chroma(lab: [f32; 3]) -> f32 {
+    (lab[1] * lab[1] + lab[2] * lab[2]).sqrt()
+}
+
+/// Converts a stop's residual Oklab chroma `(a - avg_a, b - avg_b)` into a zero-centered
+/// sRGB wheel offset relative to the neutral point at the same lightness `L`.
+#[inline]
+fn residual_chroma_rgb_offset(lab: [f32; 3], avg_a: f32, avg_b: f32) -> [f32; 3] {
+    let da = lab[1] - avg_a;
+    let db = lab[2] - avg_b;
+    let neutral = oklab_to_srgb([lab[0], 0.0, 0.0]);
+    let shifted = oklab_to_srgb([lab[0], da, db]);
+    [
+        shifted[0] - neutral[0],
+        shifted[1] - neutral[1],
+        shifted[2] - neutral[2],
+    ]
 }
 
 #[cfg(test)]
@@ -571,8 +748,16 @@ DOMAIN_MAX 1.0 1.0 1.0
             }
         }
 
-        // Exact midpoint
-        assert_rgb_approx(lut.sample(0.5, 0.5, 0.5), [0.5, 0.5, 0.5], 1e-6, "midpoint");
+        // Exact neutral diagonal and interior points under tetrahedral interpolation
+        for t in [0.15_f32, 0.37, 0.5, 0.82] {
+            assert_rgb_approx(lut.sample(t, t, t), [t, t, t], 1e-6, "neutral diagonal");
+        }
+        assert_rgb_approx(
+            lut.sample(0.7, 0.2, 0.4),
+            [0.7, 0.2, 0.4],
+            1e-6,
+            "simplex interior",
+        );
 
         // Fit grade at full intensity should be near identity
         let grade = lut.fit_grade(1.0);
@@ -598,7 +783,7 @@ DOMAIN_MAX 1.0 1.0 1.0
                 let g = gi as f32 / (size - 1) as f32;
                 for ri in 0..size {
                     let r = ri as f32 / (size - 1) as f32;
-                    let y = luma([r, g, b]);
+                    let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
                     // Shadow weight peaks near 0.15; highlight/midtone warmth peaks above 0.45.
                     let shadow_w = (1.0 - (y / 0.4).clamp(0.0, 1.0)).powi(2);
                     let warm_w = ((y - 0.25) / 0.75).clamp(0.0, 1.0);

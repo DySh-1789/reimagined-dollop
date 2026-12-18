@@ -26,9 +26,12 @@ fn sanitize(x: f32) -> f32 {
     if x.is_finite() { x } else { 0.0 }
 }
 
-/// Detects silent intervals in `stereo_interleaved` using 20 ms RMS analysis windows.
+/// Detects silent intervals in `stereo_interleaved` using 20 ms RMS analysis windows
+/// with Schmitt-trigger dual-threshold hysteresis (`open_db = threshold_db`,
+/// `close_db = (threshold_db + 3.0).min(0.0)`).
 ///
-/// Merges contiguous silent windows whose total duration is at least `cfg.min_duration_secs`,
+/// Ignores degenerate trailing partial windows shorter than 25% of the nominal window size,
+/// merges contiguous silent windows whose total duration is at least `cfg.min_duration_secs`,
 /// trims both edges inward by `cfg.padding_secs`, and returns a sorted list of `(start, end)`.
 pub fn detect_silences(
     stereo_interleaved: &[f32],
@@ -40,12 +43,15 @@ pub fn detect_silences(
         return Vec::new();
     }
 
-    let threshold_db = if cfg.threshold_db.is_finite() {
+    let open_db = if cfg.threshold_db.is_finite() {
         cfg.threshold_db.clamp(-120.0, 0.0)
     } else {
         -40.0
     };
-    let threshold_lin = 10.0_f64.powf(threshold_db as f64 / 20.0);
+    let close_db = (open_db + 3.0).min(0.0);
+    let open_lin = 10.0_f64.powf(open_db as f64 / 20.0);
+    let close_lin = 10.0_f64.powf(close_db as f64 / 20.0);
+
     let min_dur = if cfg.min_duration_secs.is_finite() {
         cfg.min_duration_secs.max(0.0) as f64
     } else {
@@ -59,6 +65,7 @@ pub fn detect_silences(
 
     let sr = sample_rate as f64;
     let win_frames = ((sample_rate as u64 * 20) / 1000).max(1) as usize;
+    let min_partial_frames = (win_frames / 4).max(1);
 
     let mut intervals = Vec::new();
     let mut silent_start: Option<usize> = None;
@@ -67,6 +74,9 @@ pub fn detect_silences(
     while pos < total_frames {
         let end = (pos + win_frames).min(total_frames);
         let count = end - pos;
+        if count < min_partial_frames {
+            break;
+        }
 
         let mut sum_sq = 0.0_f64;
         for f in pos..end {
@@ -75,19 +85,21 @@ pub fn detect_silences(
             sum_sq += l * l + r * r;
         }
         let rms = (sum_sq / (2 * count) as f64).sqrt();
-        let is_silent = rms <= threshold_lin;
 
-        if is_silent {
-            silent_start.get_or_insert(pos);
-        } else if let Some(start_f) = silent_start.take() {
-            push_if_qualifies(start_f, pos, sr, min_dur, padding, &mut intervals);
+        if let Some(start_f) = silent_start {
+            if rms > close_lin {
+                push_if_qualifies(start_f, pos, sr, min_dur, padding, &mut intervals);
+                silent_start = None;
+            }
+        } else if rms <= open_lin {
+            silent_start = Some(pos);
         }
 
         pos = end;
     }
 
     if let Some(start_f) = silent_start {
-        push_if_qualifies(start_f, total_frames, sr, min_dur, padding, &mut intervals);
+        push_if_qualifies(start_f, pos, sr, min_dur, padding, &mut intervals);
     }
 
     intervals

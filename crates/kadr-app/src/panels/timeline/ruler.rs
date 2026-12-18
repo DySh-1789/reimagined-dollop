@@ -240,20 +240,19 @@ fn draw_ruler(
             ui.make_persistent_id(("marker_flag", m.id)),
             Sense::click(),
         );
-        let tip = if m.label.is_empty() {
-            m.time.format_timecode(project.settings.fps)
-        } else {
-            format!(
-                "{} ({})",
-                m.label,
+        if m_resp.hovered() {
+            let tip = if m.label.is_empty() {
                 m.time.format_timecode(project.settings.fps)
-            )
-        };
-        if m_resp
-            .clone()
-            .on_hover_text(tip)
-            .clicked_by(PointerButton::Primary)
-        {
+            } else {
+                format!(
+                    "{} ({})",
+                    m.label,
+                    m.time.format_timecode(project.settings.fps)
+                )
+            };
+            m_resp.clone().on_hover_text(tip);
+        }
+        if m_resp.clicked_by(PointerButton::Primary) {
             playback.pause();
             playback.seek(m.time);
         }

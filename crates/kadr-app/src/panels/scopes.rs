@@ -42,6 +42,7 @@ pub struct ScopesState {
     parade_g: Vec<u16>,
     parade_b: Vec<u16>,
     luma_wave: Vec<u16>,
+    hist_pts_scratch: Vec<Pos2>,
 }
 
 impl Default for ScopesState {
@@ -59,6 +60,7 @@ impl Default for ScopesState {
             parade_g: vec![0; SCOPE_COLS * SCOPE_BINS],
             parade_b: vec![0; SCOPE_COLS * SCOPE_BINS],
             luma_wave: vec![0; SCOPE_COLS * SCOPE_BINS],
+            hist_pts_scratch: Vec::with_capacity(256),
         }
     }
 }
@@ -288,6 +290,7 @@ impl ScopesState {
                             &self.hist_g,
                             &self.hist_b,
                             &self.hist_y,
+                            &mut self.hist_pts_scratch,
                         );
                     }
                 }
@@ -338,26 +341,66 @@ fn draw_density_scope(painter: &egui::Painter, rect: Rect, grid: &[u16], base_co
     let bin_h = rect.height() / SCOPE_BINS as f32;
     let cell_w = col_w.max(1.2);
     let cell_h = bin_h.max(1.2);
+    let non_zero = grid.iter().filter(|&&c| c > 0).count();
+    if non_zero == 0 {
+        return;
+    }
+
+    let mut mesh = egui::Mesh::default();
+    mesh.vertices.reserve(non_zero * 4);
+    mesh.indices.reserve(non_zero * 6);
+    let uv = Pos2::ZERO;
+    let br = base_col.r();
+    let bg = base_col.g();
+    let bb = base_col.b();
 
     for col in 0..SCOPE_COLS {
-        let x = rect.left() + col as f32 * col_w;
-        let base = col * SCOPE_BINS;
+        let x0 = rect.left() + col as f32 * col_w;
+        let x1 = x0 + cell_w;
+        let base_idx = col * SCOPE_BINS;
         for bin in 0..SCOPE_BINS {
-            let count = grid[base + bin];
+            let count = grid[base_idx + bin];
             if count == 0 {
                 continue;
             }
             let intensity = ((count as f32 / max_val).sqrt()).clamp(0.18, 1.0);
             let alpha = (intensity * 235.0) as u8;
-            let col_rgba =
-                Color32::from_rgba_unmultiplied(base_col.r(), base_col.g(), base_col.b(), alpha);
-            let y = rect.bottom() - (bin + 1) as f32 * bin_h;
-            painter.rect_filled(
-                Rect::from_min_size(Pos2::new(x, y), Vec2::new(cell_w, cell_h)),
-                0.0,
-                col_rgba,
-            );
+            let col_rgba = Color32::from_rgba_unmultiplied(br, bg, bb, alpha);
+            let y0 = rect.bottom() - (bin + 1) as f32 * bin_h;
+            let y1 = y0 + cell_h;
+            let vbase = mesh.vertices.len() as u32;
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: Pos2::new(x0, y0),
+                uv,
+                color: col_rgba,
+            });
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: Pos2::new(x1, y0),
+                uv,
+                color: col_rgba,
+            });
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: Pos2::new(x1, y1),
+                uv,
+                color: col_rgba,
+            });
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: Pos2::new(x0, y1),
+                uv,
+                color: col_rgba,
+            });
+            mesh.indices.extend_from_slice(&[
+                vbase,
+                vbase + 1,
+                vbase + 2,
+                vbase,
+                vbase + 2,
+                vbase + 3,
+            ]);
         }
+    }
+    if !mesh.indices.is_empty() {
+        painter.add(egui::Shape::mesh(mesh));
     }
 }
 
@@ -368,6 +411,7 @@ fn draw_histogram(
     g: &[u32; 256],
     b: &[u32; 256],
     y: &[u32; 256],
+    pts_scratch: &mut Vec<Pos2>,
 ) {
     let max_c = r
         .iter()
@@ -379,15 +423,18 @@ fn draw_histogram(
         .unwrap_or(0)
         .max(1) as f32;
 
-    let draw_channel = |bins: &[u32; 256], color: Color32| {
-        let mut pts = Vec::with_capacity(256);
+    let mut draw_channel = |bins: &[u32; 256], color: Color32| {
+        pts_scratch.clear();
         for (i, &c) in bins.iter().enumerate() {
             let x = rect.left() + (i as f32 / 255.0) * rect.width();
             let norm = (c as f32 / max_c).clamp(0.0, 1.0);
             let py = rect.bottom() - norm * rect.height();
-            pts.push(Pos2::new(x, py));
+            pts_scratch.push(Pos2::new(x, py));
         }
-        painter.add(egui::Shape::line(pts, Stroke::new(1.4, color)));
+        painter.add(egui::Shape::line(
+            pts_scratch.clone(),
+            Stroke::new(1.4, color),
+        ));
     };
 
     draw_channel(y, Color32::from_rgba_unmultiplied(226, 232, 240, 170));

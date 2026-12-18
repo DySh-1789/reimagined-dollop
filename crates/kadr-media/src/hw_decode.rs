@@ -330,8 +330,20 @@ pub(crate) fn transfer_if_hw_frame(
     unsafe {
         let sw_ptr = sw_frame.as_mut_ptr();
         let src_ptr = src.as_ptr();
-        ffi::av_frame_unref(sw_ptr);
-        let rc = ffi::av_hwframe_transfer_data(sw_ptr, src_ptr, 0);
+        let can_reuse = !(*sw_ptr).buf[0].is_null()
+            && (*sw_ptr).width == (*src_ptr).width
+            && (*sw_ptr).height == (*src_ptr).height
+            && (*sw_ptr).format != ffi::AVPixelFormat::AV_PIX_FMT_NONE as std::ffi::c_int
+            && ffi::av_frame_is_writable(sw_ptr) != 0;
+        if !can_reuse {
+            ffi::av_frame_unref(sw_ptr);
+        }
+        let mut rc = ffi::av_hwframe_transfer_data(sw_ptr, src_ptr, 0);
+        if rc < 0 && can_reuse {
+            // Re-try with a fresh allocation in case the stream's underlying SW pixel format changed.
+            ffi::av_frame_unref(sw_ptr);
+            rc = ffi::av_hwframe_transfer_data(sw_ptr, src_ptr, 0);
+        }
         if rc < 0 {
             return Err(rc);
         }

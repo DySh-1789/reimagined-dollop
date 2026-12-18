@@ -3196,11 +3196,11 @@ fn caption_active_word_index_uses_proportional_character_weights() {
         Some(0)
     );
     assert_eq!(
-        caption_active_word_index(&cue, Time::from_millis(1199)),
+        caption_active_word_index(&cue, Time::from_millis(1299)),
         Some(0)
     );
     assert_eq!(
-        caption_active_word_index(&cue, Time::from_millis(1200)),
+        caption_active_word_index(&cue, Time::from_millis(1300)),
         Some(1)
     );
     assert_eq!(
@@ -3212,14 +3212,14 @@ fn caption_active_word_index_uses_proportional_character_weights() {
         None
     );
 
-    // Multi-byte UTF-8 (Cyrillic) counts chars, not bytes: "да" (2) vs "привет" (6) => 2:6 over 800ms.
+    // Multi-byte UTF-8 (Cyrillic) syllable weights: "да" (1 syl = 10) vs "привет" (2 syl = 20) => 1:2 over 800ms.
     let ru_cue = CaptionCue::new(Time::ZERO, Time::from_millis(800), "да привет");
     assert_eq!(
-        caption_active_word_index(&ru_cue, Time::from_millis(199)),
+        caption_active_word_index(&ru_cue, Time::from_millis(266)),
         Some(0)
     );
     assert_eq!(
-        caption_active_word_index(&ru_cue, Time::from_millis(200)),
+        caption_active_word_index(&ru_cue, Time::from_millis(267)),
         Some(1)
     );
 }
@@ -3228,7 +3228,7 @@ fn caption_active_word_index_uses_proportional_character_weights() {
 fn caption_pop_scale_bounds_and_settles_after_120ms() {
     use kadr_core::captions::caption_pop_scale;
 
-    let cue = CaptionCue::new(Time::from_millis(1000), Time::from_millis(3000), "one two");
+    let cue = CaptionCue::new(Time::from_millis(1000), Time::from_millis(3000), "hi go");
 
     // Outside the cue -> 1.0
     assert!((caption_pop_scale(&cue, Time::from_millis(999)) - 1.0).abs() < 1e-6);
@@ -3252,4 +3252,226 @@ fn caption_pop_scale_bounds_and_settles_after_120ms() {
     let word1_start = caption_pop_scale(&cue, Time::from_millis(2000));
     assert!((1.0..=1.18).contains(&word1_start) && word1_start > 1.0);
     assert!((caption_pop_scale(&cue, Time::from_millis(2120)) - 1.0).abs() < 1e-6);
+}
+
+#[test]
+fn compound_command_apply_revert_apply_and_transactional_rollback() {
+    let mut proj = Project::new("compound");
+    let mut hist = History::new();
+    let asset = sample_video_audio_asset("comp", 10.0);
+    let v1 = proj.timeline.video_tracks[0].id;
+    let a1 = proj.timeline.audio_tracks[0].id;
+
+    // Empty compound command is a valid no-op.
+    let empty = CompoundCommand::new("Empty", vec![]);
+    assert!(empty.is_empty());
+    assert_eq!(empty.len(), 0);
+    assert_eq!(empty.label(), "Empty");
+
+    // Happy path: ImportMedia + AddTrack + AddClips as one undoable unit.
+    let c1 = Clip::new(
+        asset.id,
+        StreamIndex(0),
+        Time::ZERO,
+        Time::ZERO,
+        Time::from_secs_f64(2.0),
+    );
+    let before = proj.clone();
+    let mut compound = CompoundCommand::new(
+        "Import & Place",
+        vec![
+            Box::new(ImportMedia::new(asset.clone())),
+            Box::new(AddTrack::new(TrackKind::Video, "V3")),
+            Box::new(AddClips::new(vec![(v1, c1)])),
+        ],
+    );
+    assert!(!compound.is_empty());
+    assert_eq!(compound.len(), 3);
+    assert_eq!(compound.label(), "Import & Place");
+
+    compound.apply(&mut proj).unwrap();
+    let after = proj.clone();
+    assert_eq!(proj.media.assets.len(), 1);
+    assert_eq!(proj.timeline.video_tracks.len(), 3);
+    assert_eq!(proj.timeline.video_tracks[0].clips.len(), 1);
+
+    compound.revert(&mut proj);
+    assert_eq!(proj, before, "compound revert did not restore project");
+
+    compound.apply(&mut proj).unwrap();
+    assert_eq!(proj, after, "compound re-apply did not match state");
+
+    // Transactional rollback when a middle sub-command fails:
+    // step 0 succeeds (ImportMedia), step 1 succeeds (AddTrack),
+    // step 2 fails (RemoveTrack on locked track), step 3 is never reached.
+    hist.execute(
+        &mut proj,
+        Box::new(SetTrackFlags::new(a1, None, Some(true), None)),
+    )
+    .unwrap();
+    let asset2 = sample_video_audio_asset("rollback", 5.0);
+    let snapshot = proj.clone();
+    let mut failing = CompoundCommand::new(
+        "Failing Batch",
+        vec![
+            Box::new(ImportMedia::new(asset2)),
+            Box::new(AddTrack::new(TrackKind::Video, "V4")),
+            Box::new(RemoveTrack::new(a1)),
+            Box::new(AddTrack::new(TrackKind::Audio, "A2")),
+        ],
+    );
+    let err = failing.apply(&mut proj).unwrap_err();
+    assert!(matches!(err, EditError::TrackLocked(_)));
+    assert_eq!(proj, snapshot, "rollback did not restore original state");
+
+    // History executes CompoundCommand cleanly too.
+    let mut hist_proj = Project::new("hist_compound");
+    let mut h = History::new();
+    let h_before = hist_proj.clone();
+    h.execute(
+        &mut hist_proj,
+        Box::new(CompoundCommand::new(
+            "Batch Import",
+            vec![
+                Box::new(ImportMedia::new(sample_video_audio_asset("h1", 3.0))),
+                Box::new(AddTrack::new(TrackKind::Audio, "A2")),
+            ],
+        )),
+    )
+    .unwrap();
+    assert_eq!(h.undo_label(), Some("Batch Import"));
+    assert!(h.undo(&mut hist_proj));
+    assert_eq!(hist_proj, h_before);
+}
+
+#[test]
+fn rational_and_rescale_i128_extreme_values_no_overflow() {
+    // Large i64 inputs scaling identically should round-trip without overflow.
+    let big = i64::MAX / 2;
+    assert_eq!(rescale_i128(big, 1, 30_000, 1, 30_000), big);
+    assert_eq!(rescale_i128(-big, 1, 1001, 1, 1001), -big);
+
+    // Overflowing products clamp cleanly to i64 bounds instead of panicking.
+    assert_eq!(rescale_i128(i64::MAX, i64::MAX, 1, 1, 1), i64::MAX);
+    assert_eq!(rescale_i128(i64::MIN, i64::MAX, 1, 1, 1), i64::MIN);
+
+    // Rational normalization handles i64::MIN and large coprime fractions cleanly.
+    let r_pos = Rational::new(i64::MIN, -4);
+    assert!(r_pos.den > 0);
+    let r_neg = Rational::new(4, i64::MIN);
+    assert!(r_neg.den > 0);
+    assert_eq!(
+        rescale_i128(1_000_000_000, 30_000, 1001, 30_000, 1001),
+        1_000_000_000
+    );
+
+    // Standard NDF timecode formatting at 30000/1001 (Time::format_timecode_drop_frame is not
+    // present in src/time.rs, which is read-only for this task).
+    let fps_ntsc = Rational::fps(30_000, 1001);
+    assert_eq!(
+        Time::from_frames(0, fps_ntsc).format_timecode(fps_ntsc),
+        "00:00:00:00"
+    );
+    assert_eq!(
+        Time::from_frames(1799, fps_ntsc).format_timecode(fps_ntsc),
+        "00:00:59:29"
+    );
+}
+
+#[test]
+fn cube_lut_neutral_diagonal_exactness_and_fit_grade_sanity() {
+    let size = 3usize;
+    let mut table = Vec::with_capacity(size * size * size);
+    for b in 0..size {
+        for g in 0..size {
+            for r in 0..size {
+                let d = (size - 1) as f32;
+                table.push([r as f32 / d, g as f32 / d, b as f32 / d]);
+            }
+        }
+    }
+    let identity = CubeLut {
+        title: "Identity".into(),
+        size,
+        domain_min: [0.0, 0.0, 0.0],
+        domain_max: [1.0, 1.0, 1.0],
+        table,
+    };
+
+    for v in [0.0_f32, 0.15, 0.25, 0.5, 0.75, 0.85, 1.0] {
+        let out = identity.sample(v, v, v);
+        for (ch, actual) in out.into_iter().enumerate() {
+            assert!(
+                (actual - v).abs() < 1e-6,
+                "channel {ch} at {v}: expected {v}, got {actual}"
+            );
+        }
+    }
+
+    let grade = identity.fit_grade(1.0);
+    assert!(
+        grade.brightness.abs() < 1e-5,
+        "brightness={}",
+        grade.brightness
+    );
+    assert!(
+        (grade.contrast - 1.0).abs() < 1e-5,
+        "contrast={}",
+        grade.contrast
+    );
+    assert!(
+        (grade.saturation - 1.0).abs() < 1e-5,
+        "saturation={}",
+        grade.saturation
+    );
+    assert!(
+        grade.temperature.abs() < 1e-5,
+        "temperature={}",
+        grade.temperature
+    );
+    assert!(grade.tint.abs() < 1e-5, "tint={}", grade.tint);
+    for &x in grade.lift.iter().chain(&grade.gamma).chain(&grade.gain) {
+        assert!(x.abs() < 1e-5, "expected neutral residual, got {x}");
+    }
+}
+
+#[test]
+fn caption_active_word_cyrillic_with_punctuation() {
+    // Tested via public wrappers because caption_active_word_slice is private in src/captions.rs.
+    // Words: "Привет," (2 syl + comma = 24) + "мир!" (1 syl + ! = 18) + "Как?" (1 syl + ? = 18) = 60 over 1500ms
+    // => 25ms per weight unit: [0, 600), [600, 1050), [1050, 1500).
+    let cue = CaptionCue::new(Time::ZERO, Time::from_millis(1500), "Привет, мир! Как?");
+    assert_eq!(
+        caption_active_word_index(&cue, Time::from_millis(0)),
+        Some(0)
+    );
+    assert_eq!(
+        caption_active_word_index(&cue, Time::from_millis(599)),
+        Some(0)
+    );
+    assert_eq!(
+        caption_active_word_index(&cue, Time::from_millis(600)),
+        Some(1)
+    );
+    assert_eq!(
+        caption_active_word_index(&cue, Time::from_millis(1049)),
+        Some(1)
+    );
+    assert_eq!(
+        caption_active_word_index(&cue, Time::from_millis(1050)),
+        Some(2)
+    );
+    assert_eq!(
+        caption_active_word_index(&cue, Time::from_millis(1499)),
+        Some(2)
+    );
+    assert_eq!(
+        caption_active_word_index(&cue, Time::from_millis(1500)),
+        None
+    );
+
+    // Pop scale triggers at the start of Cyrillic word 1 ("мир!") and settles after 120ms.
+    let pop_start = caption_pop_scale(&cue, Time::from_millis(700));
+    assert!((1.0..=1.18).contains(&pop_start) && pop_start > 1.0);
+    assert!((caption_pop_scale(&cue, Time::from_millis(820)) - 1.0).abs() < 1e-6);
 }

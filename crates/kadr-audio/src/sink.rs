@@ -213,7 +213,9 @@ where
     let stream = device.build_output_stream(
         *config,
         move |data: &mut [T], _| {
-            stream_failed_cb.store(false, Ordering::Release);
+            if stream_failed_cb.load(Ordering::Relaxed) {
+                stream_failed_cb.store(false, Ordering::Release);
+            }
             let out_frames = data.len() / channels;
             let block_dt = out_frames.max(1) as f32 / sample_rate_f;
             let target_gen = seek_gen_cb.load(Ordering::Acquire);

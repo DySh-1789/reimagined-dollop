@@ -1,5 +1,5 @@
 use crate::ts::ff_rat_to_core;
-use ffmpeg_next::{codec, color, format, media, packet::side_data};
+use ffmpeg_next::{codec, color, ffi, format, media, packet::side_data};
 use kadr_core::{
     AudioStreamInfo, ColorInfo, ColorRange, ColorSpace, MediaAsset, MediaId, Rational, StreamIndex,
     Time, VideoStreamInfo,
@@ -103,9 +103,69 @@ pub fn probe(path: &Path) -> Result<MediaAsset, MediaError> {
         });
 
     let video = if let Some(vstream) = best_video {
-        let dec = codec::context::Context::from_parameters(vstream.parameters())?
-            .decoder()
-            .video()?;
+        let params = vstream.parameters();
+        let (width, height, space, range) = {
+            let (pw, ph, pspace, prange, pfmt) = unsafe {
+                let raw = params.as_ptr();
+                (
+                    (*raw).width,
+                    (*raw).height,
+                    color::Space::from((*raw).color_space),
+                    color::Range::from((*raw).color_range),
+                    (*raw).format,
+                )
+            };
+            if pw > 0 && ph > 0 {
+                let space = match pspace {
+                    color::Space::BT470BG | color::Space::SMPTE170M | color::Space::FCC => {
+                        ColorSpace::Bt601
+                    }
+                    _ => ColorSpace::Bt709,
+                };
+                let range = match prange {
+                    color::Range::JPEG => ColorRange::Full,
+                    _ => {
+                        if pfmt == ffi::AVPixelFormat::AV_PIX_FMT_YUVJ420P as std::ffi::c_int
+                            || pfmt == ffi::AVPixelFormat::AV_PIX_FMT_YUVJ422P as std::ffi::c_int
+                            || pfmt == ffi::AVPixelFormat::AV_PIX_FMT_YUVJ444P as std::ffi::c_int
+                            || pfmt == ffi::AVPixelFormat::AV_PIX_FMT_YUVJ440P as std::ffi::c_int
+                        {
+                            ColorRange::Full
+                        } else {
+                            ColorRange::Limited
+                        }
+                    }
+                };
+                (pw as u32, ph as u32, space, range)
+            } else {
+                let dec = codec::context::Context::from_parameters(params)?
+                    .decoder()
+                    .video()?;
+                let space = match dec.color_space() {
+                    color::Space::BT470BG | color::Space::SMPTE170M | color::Space::FCC => {
+                        ColorSpace::Bt601
+                    }
+                    _ => ColorSpace::Bt709,
+                };
+                let range = match dec.color_range() {
+                    color::Range::JPEG => ColorRange::Full,
+                    _ => {
+                        if matches!(
+                            dec.format(),
+                            format::Pixel::YUVJ420P
+                                | format::Pixel::YUVJ422P
+                                | format::Pixel::YUVJ444P
+                                | format::Pixel::YUVJ440P
+                        ) {
+                            ColorRange::Full
+                        } else {
+                            ColorRange::Limited
+                        }
+                    }
+                };
+                (dec.width(), dec.height(), space, range)
+            }
+        };
         let avg = vstream.avg_frame_rate();
         let r = vstream.rate();
         let fps = if avg.numerator() > 0 && avg.denominator() > 0 {
@@ -123,34 +183,12 @@ pub fn probe(path: &Path) -> Result<MediaAsset, MediaError> {
             duration = crate::ts::ff_ts_to_time(vstream.duration(), vstream.time_base());
         }
 
-        let space = match dec.color_space() {
-            color::Space::BT470BG | color::Space::SMPTE170M | color::Space::FCC => {
-                ColorSpace::Bt601
-            }
-            _ => ColorSpace::Bt709,
-        };
-        let range = match dec.color_range() {
-            color::Range::JPEG => ColorRange::Full,
-            _ => {
-                if matches!(
-                    dec.format(),
-                    format::Pixel::YUVJ420P
-                        | format::Pixel::YUVJ422P
-                        | format::Pixel::YUVJ444P
-                        | format::Pixel::YUVJ440P
-                ) {
-                    ColorRange::Full
-                } else {
-                    ColorRange::Limited
-                }
-            }
-        };
         let rotation_deg = extract_stream_rotation(&vstream);
 
         Some(VideoStreamInfo {
             stream_index: StreamIndex(vstream.index()),
-            width: dec.width(),
-            height: dec.height(),
+            width,
+            height,
             fps,
             is_vfr,
             color: ColorInfo { space, range },
@@ -161,16 +199,28 @@ pub fn probe(path: &Path) -> Result<MediaAsset, MediaError> {
     };
 
     let audio = if let Some(astream) = ictx.streams().best(media::Type::Audio) {
-        let dec = codec::context::Context::from_parameters(astream.parameters())?
-            .decoder()
-            .audio()?;
+        let params = astream.parameters();
+        let (sample_rate, channels) = {
+            let (prate, pch) = unsafe {
+                let raw = params.as_ptr();
+                ((*raw).sample_rate, (*raw).ch_layout.nb_channels)
+            };
+            if prate > 0 && pch > 0 {
+                (prate as u32, pch as u16)
+            } else {
+                let dec = codec::context::Context::from_parameters(params)?
+                    .decoder()
+                    .audio()?;
+                (dec.rate(), dec.channels())
+            }
+        };
         if duration == Time::ZERO && astream.duration() > 0 {
             duration = crate::ts::ff_ts_to_time(astream.duration(), astream.time_base());
         }
         Some(AudioStreamInfo {
             stream_index: StreamIndex(astream.index()),
-            sample_rate: dec.rate(),
-            channels: dec.channels(),
+            sample_rate,
+            channels,
         })
     } else {
         None

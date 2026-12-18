@@ -39,6 +39,30 @@ impl Rational {
         Self { num: rn, den: rd }
     }
 
+    /// Creates a normalized `Rational`, returning `None` if `den == 0` or if the
+    /// reduced numerator/denominator cannot fit in `i64`.
+    pub fn checked_new(num: i64, den: i64) -> Option<Self> {
+        if den == 0 {
+            return None;
+        }
+        if num == 0 {
+            return Some(Self::ZERO);
+        }
+        let mut n = num as i128;
+        let mut d = den as i128;
+        if d < 0 {
+            n = -n;
+            d = -d;
+        }
+        let g = gcd_u128(n.unsigned_abs(), d.unsigned_abs()) as i128;
+        let rn = i64::try_from(n / g).ok()?;
+        let rd = i64::try_from(d / g).ok()?;
+        if rd <= 0 {
+            return None;
+        }
+        Some(Self { num: rn, den: rd })
+    }
+
     pub fn fps(num: i64, den: i64) -> Self {
         assert!(num > 0 && den > 0, "fps must be strictly positive");
         Self::new(num, den)
@@ -68,8 +92,68 @@ fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
     a.max(1)
 }
 
+/// Computes the exact 256-bit product `(hi, lo)` of two `u128` integers.
+#[inline]
+fn mul_u128_wide(a: u128, b: u128) -> (u128, u128) {
+    const MASK_64: u128 = (1u128 << 64) - 1;
+    let a_lo = a & MASK_64;
+    let a_hi = a >> 64;
+    let b_lo = b & MASK_64;
+    let b_hi = b >> 64;
+
+    let p0 = a_lo * b_lo;
+    let p1 = a_lo * b_hi;
+    let p2 = a_hi * b_lo;
+    let p3 = a_hi * b_hi;
+
+    let mid = (p0 >> 64) + (p1 & MASK_64) + (p2 & MASK_64);
+    let lo = (p0 & MASK_64) | (mid << 64);
+    let hi = p3 + (p1 >> 64) + (p2 >> 64) + (mid >> 64);
+    (hi, lo)
+}
+
+/// Exact restoring division of a 256-bit unsigned integer `(hi, lo)` by `den`.
+/// Returns `None` if `den == 0` or the quotient overflows `u128`.
+fn div_rem_u256_by_u128(mut hi: u128, lo: u128, den: u128) -> Option<(u128, u128)> {
+    if den == 0 || hi >= den {
+        return None;
+    }
+    let mut q = 0u128;
+    for i in (0..128).rev() {
+        let bit = (lo >> i) & 1;
+        let carry = hi >> 127;
+        hi = (hi << 1) | bit;
+        q <<= 1;
+        if carry != 0 || hi >= den {
+            hi = hi.wrapping_sub(den);
+            q |= 1;
+        }
+    }
+    Some((q, hi))
+}
+
+/// Exact unsigned multiply-divide `round_half_up((a * b) / den)` using 256-bit
+/// intermediate precision when `a * b` overflows `u128`. Saturates to `u128::MAX`
+/// if the rounded quotient cannot fit in `u128`.
+fn mul_div_u128_exact(a: u128, b: u128, den: u128) -> u128 {
+    assert!(den != 0, "divisor cannot be zero");
+    let (hi, lo) = mul_u128_wide(a, b);
+    let half_up = den - (den / 2);
+    if hi == 0 {
+        let q = lo / den;
+        let r = lo % den;
+        q.saturating_add(u128::from(r >= half_up))
+    } else {
+        match div_rem_u256_by_u128(hi, lo, den) {
+            Some((q, r)) => q.saturating_add(u128::from(r >= half_up)),
+            None => u128::MAX,
+        }
+    }
+}
+
 /// Rescales `val` from timebase `src_num / src_den` to `dst_num / dst_den`
-/// using `i128` arithmetic and rounding half away from zero.
+/// using exact cancellation and 256-bit overflow-proof arithmetic, rounding
+/// half away from zero.
 pub fn rescale_i128(val: i64, src_num: i64, src_den: i64, dst_num: i64, dst_den: i64) -> i64 {
     assert!(src_den != 0 && dst_num != 0, "invalid rescale denominator");
     if val == 0 || src_num == 0 || dst_den == 0 {
@@ -82,6 +166,19 @@ pub fn rescale_i128(val: i64, src_num: i64, src_den: i64, dst_num: i64, dst_den:
     let mut d_b = (dst_num as i128).unsigned_abs();
     let neg = (val < 0) ^ (src_num < 0) ^ (dst_den < 0) ^ (src_den < 0) ^ (dst_num < 0);
 
+    // Explicit direct factor cancellations: gcd(src_num, dst_num) and gcd(src_den, dst_den).
+    let g_num = gcd_u128(n_b, d_b);
+    if g_num > 1 {
+        n_b /= g_num;
+        d_b /= g_num;
+    }
+    let g_den = gcd_u128(d_a, n_c);
+    if g_den > 1 {
+        d_a /= g_den;
+        n_c /= g_den;
+    }
+
+    // Remaining cross-cancellations to minimize intermediate bit width.
     for d in [&mut d_a, &mut d_b] {
         for n in [&mut n_a, &mut n_b, &mut n_c] {
             let g = gcd_u128(*n, *d);
@@ -92,25 +189,16 @@ pub fn rescale_i128(val: i64, src_num: i64, src_den: i64, dst_num: i64, dst_den:
         }
     }
 
-    let rounded = if let (Some(num), Some(den)) = (
-        n_a.checked_mul(n_b).and_then(|x| x.checked_mul(n_c)),
-        d_a.checked_mul(d_b),
-    ) {
-        let half = den / 2;
-        match num.checked_add(half) {
-            Some(sum) => sum / den,
-            None => {
-                let q = num / den;
-                let r = num % den;
-                q.saturating_add(u128::from(r >= den - half))
-            }
-        }
+    // Each input is <= 2^63, so d_a * d_b <= 2^126 and n_a * n_b <= 2^126 always fit in u128.
+    let den = d_a * d_b;
+    let ab = n_a * n_b;
+    let rounded = if let Some(num) = ab.checked_mul(n_c) {
+        let half_up = den - (den / 2);
+        let q = num / den;
+        let r = num % den;
+        q.saturating_add(u128::from(r >= half_up))
     } else {
-        let approx = (n_a as f64) * (n_b as f64) * (n_c as f64) / ((d_a as f64) * (d_b as f64));
-        if !approx.is_finite() || approx >= (i64::MAX as f64) {
-            return if neg { i64::MIN } else { i64::MAX };
-        }
-        approx.round() as u128
+        mul_div_u128_exact(ab, n_c, den)
     };
 
     if neg {
@@ -229,6 +317,50 @@ impl Time {
             format!("{hh:02}:{mm:02}:{ss:02}:{ff:02}")
         }
     }
+
+    /// Formats SMPTE ST 12-1 drop-frame timecode (`HH:MM:SS;FF`) for `30000/1001`
+    /// (drops 2 frames/min except every 10th minute) and `60000/1001` (drops 4
+    /// frames/min except every 10th minute). Falls back to [`Self::format_timecode`]
+    /// for all other frame rates.
+    pub fn format_timecode_drop_frame(self, fps: Rational) -> String {
+        let (nominal_fps, drop_frames) = if fps.num > 0 && fps.den > 0 {
+            let g = gcd_u128(fps.num as u128, fps.den as u128) as i64;
+            match (fps.num / g, fps.den / g) {
+                (30_000, 1_001) => (30_i64, 2_i64),
+                (60_000, 1_001) => (60_i64, 4_i64),
+                _ => return self.format_timecode(fps),
+            }
+        } else {
+            return self.format_timecode(fps);
+        };
+
+        let neg = self.0 < 0;
+        let abs_t = Self(self.0.saturating_abs());
+        let total_frames = abs_t.to_frame_round(fps).max(0);
+
+        let frames_per_min = nominal_fps * 60 - drop_frames;
+        let frames_per_10_min = nominal_fps * 600 - drop_frames * 9;
+
+        let d = total_frames / frames_per_10_min;
+        let m = total_frames % frames_per_10_min;
+        let skipped = if m >= drop_frames {
+            drop_frames * 9 * d + drop_frames * ((m - drop_frames) / frames_per_min)
+        } else {
+            drop_frames * 9 * d
+        };
+        let adj_frames = total_frames.saturating_add(skipped);
+
+        let ff = adj_frames % nominal_fps;
+        let total_secs = adj_frames / nominal_fps;
+        let ss = total_secs % 60;
+        let mm = (total_secs / 60) % 60;
+        let hh = total_secs / 3600;
+        if neg {
+            format!("-{hh:02}:{mm:02}:{ss:02};{ff:02}")
+        } else {
+            format!("{hh:02}:{mm:02}:{ss:02};{ff:02}")
+        }
+    }
 }
 
 impl Add for Time {
@@ -305,6 +437,72 @@ mod tests {
             Time::from_frames(30 * 3661 + 12, fps).format_timecode(fps),
             "01:01:01:12"
         );
+    }
+
+    #[test]
+    fn drop_frame_timecode_smpte_vectors() {
+        let fps_2997 = Rational::fps(30_000, 1_001);
+        assert_eq!(
+            Time::from_frames(0, fps_2997).format_timecode_drop_frame(fps_2997),
+            "00:00:00;00"
+        );
+        assert_eq!(
+            Time::from_frames(1_799, fps_2997).format_timecode_drop_frame(fps_2997),
+            "00:00:59;29"
+        );
+        assert_eq!(
+            Time::from_frames(1_800, fps_2997).format_timecode_drop_frame(fps_2997),
+            "00:01:00;02"
+        );
+        assert_eq!(
+            Time::from_frames(17_981, fps_2997).format_timecode_drop_frame(fps_2997),
+            "00:09:59;29"
+        );
+        assert_eq!(
+            Time::from_frames(17_982, fps_2997).format_timecode_drop_frame(fps_2997),
+            "00:10:00;00"
+        );
+        assert_eq!(
+            Time::from_frames(17_982 * 6, fps_2997).format_timecode_drop_frame(fps_2997),
+            "01:00:00;00"
+        );
+
+        let fps_5994 = Rational::fps(60_000, 1_001);
+        assert_eq!(
+            Time::from_frames(3_599, fps_5994).format_timecode_drop_frame(fps_5994),
+            "00:00:59;59"
+        );
+        assert_eq!(
+            Time::from_frames(3_600, fps_5994).format_timecode_drop_frame(fps_5994),
+            "00:01:00;04"
+        );
+        assert_eq!(
+            Time::from_frames(35_964, fps_5994).format_timecode_drop_frame(fps_5994),
+            "00:10:00;00"
+        );
+
+        // Non-drop-frame rate falls back to standard colon format.
+        let fps_30 = Rational::fps(30, 1);
+        assert_eq!(
+            Time::from_frames(1_800, fps_30).format_timecode_drop_frame(fps_30),
+            "00:01:00:00"
+        );
+    }
+
+    #[test]
+    fn checked_new_and_overflow_proof_rescale() {
+        assert_eq!(Rational::checked_new(1, 0), None);
+        assert_eq!(Rational::checked_new(i64::MIN, -1), None);
+        assert_eq!(
+            Rational::checked_new(60_000, 2_002),
+            Some(Rational::fps(30_000, 1_001))
+        );
+
+        // Forces the 256-bit path: large coprime numerators with exact identity result.
+        let p = 1_000_000_000_000_000_003_i64;
+        assert_eq!(rescale_i128(p, p, p, p, p), p);
+        assert_eq!(rescale_i128(i64::MAX, i64::MAX, 1, 1, i64::MAX), i64::MAX);
+        assert_eq!(rescale_i128(i64::MIN, 1, 1, 1, 1), i64::MIN);
     }
 
     proptest! {

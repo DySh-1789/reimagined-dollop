@@ -211,11 +211,15 @@ const MAX_AUDIO_DEC_PENDING: usize = 128;
 
 #[derive(Default)]
 pub(crate) struct AudioDecQueueState {
+    /// Kept sorted nearest-first relative to `target_chunk` so `pop_front()` always
+    /// decodes the chunk closest to the latest playhead first.
     pub(crate) pending: VecDeque<AudioChunkReq>,
     pub(crate) in_flight: HashMap<(MediaId, u64), u64>,
     pub(crate) retain_media: Option<HashSet<MediaId>>,
     pub(crate) clear_all: bool,
     pub(crate) quit: bool,
+    target_chunk: Option<u64>,
+    latest_epoch: u64,
 }
 
 pub(crate) struct AudioDecQueue {
@@ -236,14 +240,47 @@ impl AudioDecQueue {
             return;
         }
         let mut st = self.state.lock();
+        let max_epoch = reqs.iter().map(|r| r.epoch).max().unwrap_or(0);
+        if max_epoch > st.latest_epoch {
+            st.latest_epoch = max_epoch;
+            st.pending.retain(|r| r.epoch >= max_epoch);
+            st.in_flight.retain(|_, e| *e >= max_epoch);
+        }
+
+        let target = reqs
+            .iter()
+            .filter(|r| r.epoch == st.latest_epoch)
+            .map(|r| r.chunk_idx)
+            .min();
+
         let mut added = false;
         for req in reqs {
+            if req.epoch < st.latest_epoch {
+                continue;
+            }
             let key = (req.media_id, req.chunk_idx);
             if st.in_flight.get(&key).copied() == Some(req.epoch) {
                 continue;
             }
-            while st.pending.len() >= MAX_AUDIO_DEC_PENDING {
-                let Some(evicted) = st.pending.pop_front() else {
+            st.in_flight.insert(key, req.epoch);
+            st.pending.push_back(req);
+            added = true;
+        }
+
+        let target_changed = target.is_some() && target != st.target_chunk;
+        if let Some(t) = target {
+            st.target_chunk = Some(t);
+        }
+
+        if added || target_changed {
+            if let Some(t) = st.target_chunk {
+                st.pending
+                    .make_contiguous()
+                    .sort_by_key(|r| (r.chunk_idx.abs_diff(t), r.chunk_idx));
+            }
+            // Evict farthest chunks from the back so newly requested near-playhead chunks stay queued.
+            while st.pending.len() > MAX_AUDIO_DEC_PENDING {
+                let Some(evicted) = st.pending.pop_back() else {
                     break;
                 };
                 let ev_key = (evicted.media_id, evicted.chunk_idx);
@@ -251,10 +288,8 @@ impl AudioDecQueue {
                     st.in_flight.remove(&ev_key);
                 }
             }
-            st.in_flight.insert(key, req.epoch);
-            st.pending.push_back(req);
-            added = true;
         }
+
         if added {
             self.cv.notify_one();
         }
@@ -272,6 +307,7 @@ impl AudioDecQueue {
         let mut st = self.state.lock();
         st.pending.clear();
         st.in_flight.clear();
+        st.target_chunk = None;
         st.clear_all = true;
         self.cv.notify_one();
     }
@@ -289,6 +325,24 @@ pub(crate) struct ImageLoadReq {
     pub(crate) max_w: u32,
     pub(crate) max_h: u32,
     pub(crate) epoch: u64,
+}
+
+#[repr(align(64))]
+pub(crate) struct CachePadded<T>(pub(crate) T);
+
+impl<T> CachePadded<T> {
+    pub(crate) const fn new(value: T) -> Self {
+        Self(value)
+    }
+}
+
+impl<T> std::ops::Deref for CachePadded<T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
 }
 
 pub(crate) struct AudioSharedState {
@@ -309,7 +363,7 @@ pub(crate) struct AudioSharedState {
     /// Optional flag shared with `CpalSink` so a flush-gate timeout in `kadr-audio-feed`
     /// marks the stream failed and switches `played_samples()` to the fallback clock.
     pub(crate) stream_failed: Option<Arc<AtomicBool>>,
-    pub(crate) feed_sample: AtomicU64,
+    pub(crate) feed_sample: CachePadded<AtomicU64>,
     pub(crate) playing_unity: AtomicBool,
     pub(crate) quit: AtomicBool,
     /// Condvar pair so `kadr-audio-feed` sleeps with 0% CPU while paused instead of polling.
@@ -319,12 +373,78 @@ pub(crate) struct AudioSharedState {
     pub(crate) chunk_frames: usize,
     pub(crate) max_audio_decoders: AtomicUsize,
     /// Bumped whenever seek/scrub/shuttle resets audio position.
-    pub(crate) reset_generation: AtomicU32,
+    pub(crate) reset_generation: CachePadded<AtomicU32>,
 }
 
 impl AudioSharedState {
     pub(super) fn notify_feed(&self) {
         let _g = self.feed_lock.lock();
         self.feed_cv.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn req(media_id: MediaId, chunk_idx: u64, epoch: u64) -> AudioChunkReq {
+        AudioChunkReq {
+            media_id,
+            path: PathBuf::new(),
+            stream_index: 0,
+            chunk_idx,
+            epoch,
+        }
+    }
+
+    #[test]
+    fn audio_dec_queue_orders_nearest_first() {
+        let q = AudioDecQueue::new();
+        let id = MediaId::new();
+        q.enqueue_many(vec![
+            req(id, 0, 1),
+            req(id, 1, 1),
+            req(id, 2, 1),
+            req(id, 3, 1),
+        ]);
+        // Jump to chunk 10; chunks 10 and 11 must move ahead of old chunks 0..=3.
+        q.enqueue_many(vec![req(id, 10, 1), req(id, 11, 1)]);
+
+        let st = q.state.lock();
+        let order: Vec<u64> = st.pending.iter().map(|r| r.chunk_idx).collect();
+        assert_eq!(order, vec![10, 11, 3, 2, 1, 0]);
+    }
+
+    #[test]
+    fn audio_dec_queue_purges_stale_epoch_on_bump() {
+        let q = AudioDecQueue::new();
+        let id = MediaId::new();
+        q.enqueue_many(vec![req(id, 5, 1), req(id, 6, 1)]);
+        q.enqueue_many(vec![req(id, 20, 2)]);
+        // Late stale-epoch push must be ignored.
+        q.enqueue_many(vec![req(id, 21, 1)]);
+
+        let st = q.state.lock();
+        assert_eq!(st.pending.len(), 1);
+        assert_eq!(st.pending[0].chunk_idx, 20);
+        assert_eq!(st.pending[0].epoch, 2);
+        assert_eq!(st.in_flight.len(), 1);
+    }
+
+    #[test]
+    fn audio_dec_queue_evicts_farthest_chunks_when_full() {
+        let q = AudioDecQueue::new();
+        let id = MediaId::new();
+        let batch: Vec<AudioChunkReq> = (0..(MAX_AUDIO_DEC_PENDING as u64))
+            .map(|i| req(id, i, 1))
+            .collect();
+        q.enqueue_many(batch);
+        q.enqueue_many(vec![req(id, 500, 1)]);
+
+        let st = q.state.lock();
+        assert_eq!(st.pending.len(), MAX_AUDIO_DEC_PENDING);
+        assert_eq!(st.pending.front().map(|r| r.chunk_idx), Some(500));
+        // Chunk 0 is farthest from 500 and must have been evicted.
+        assert!(!st.in_flight.contains_key(&(id, 0)));
     }
 }

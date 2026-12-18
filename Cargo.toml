@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*", "xtask"]
 
 [workspace.package]
-version = "0.8.1"
+version = "0.8.3"
 edition = "2024"
 rust-version = "1.95"
 license = "BSD-3-Clause"
@@ -50,6 +50,7 @@ kadr-export = { path = "crates/kadr-export" }
 strip = "symbols"
 lto = "thin"
 codegen-units = 1
+panic = "abort"
 
 [profile.dist]
 inherits = "release"

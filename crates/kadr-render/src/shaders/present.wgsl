@@ -15,12 +15,12 @@ fn vs_main(@builtin(vertex_index) idx: u32) -> VsOut {
     return out;
 }
 
-fn linear_to_srgb_ch(c: f32) -> f32 {
-    let x = clamp(select(0.0, c, c == c), 0.0, 1.0);
-    if x <= 0.0031308 {
-        return x * 12.92;
-    }
-    return 1.055 * pow(x, 1.0 / 2.4) - 0.055;
+fn linear_to_srgb_ch(x: f32) -> f32 {
+    let c = clamp(select(0.0, x, x == x), 0.0, 1.0);
+    let s1 = sqrt(c);
+    let s2 = sqrt(s1);
+    let s3 = sqrt(s2);
+    return clamp(0.662002687 * s1 + 0.684122060 * s2 - 0.323583601 * s3 - 0.0225411470 * c, 0.0, 1.0);
 }
 
 @fragment

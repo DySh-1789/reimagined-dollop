@@ -50,6 +50,7 @@ where
     let mut in_frame = frame::Audio::empty();
     let mut dst_cap: usize = 0;
     let mut dst_frame = frame::Audio::empty();
+    let mut passthrough_buf: Vec<f32> = Vec::new();
     let mut pkt = ffmpeg_next::Packet::empty();
     let mut leading_synced = false;
     let mut leading_skip_frames: usize = 0;
@@ -69,6 +70,7 @@ where
                     &mut in_frame,
                     &mut dst_frame,
                     &mut dst_cap,
+                    &mut passthrough_buf,
                     in_layout,
                     in_rate,
                     target_rate,
@@ -93,6 +95,7 @@ where
             &mut in_frame,
             &mut dst_frame,
             &mut dst_cap,
+            &mut passthrough_buf,
             in_layout,
             in_rate,
             target_rate,
@@ -114,6 +117,7 @@ where
         &mut in_frame,
         &mut dst_frame,
         &mut dst_cap,
+        &mut passthrough_buf,
         in_layout,
         in_rate,
         target_rate,
@@ -129,6 +133,7 @@ where
 
     flush_resampler_into(
         &mut resampler,
+        &mut dst_frame,
         ChannelLayout::STEREO,
         2,
         target_rate,
@@ -180,6 +185,7 @@ where
     let mut in_frame = frame::Audio::empty();
     let mut dst_cap: usize = 0;
     let mut dst_frame = frame::Audio::empty();
+    let mut passthrough_buf: Vec<f32> = Vec::new();
     let mut pkt = ffmpeg_next::Packet::empty();
     let mut leading_synced = false;
     let mut leading_skip_frames: usize = 0;
@@ -203,6 +209,7 @@ where
                     &mut in_frame,
                     &mut dst_frame,
                     &mut dst_cap,
+                    &mut passthrough_buf,
                     in_layout,
                     native_rate,
                     native_rate,
@@ -227,6 +234,7 @@ where
             &mut in_frame,
             &mut dst_frame,
             &mut dst_cap,
+            &mut passthrough_buf,
             in_layout,
             native_rate,
             native_rate,
@@ -248,6 +256,7 @@ where
         &mut in_frame,
         &mut dst_frame,
         &mut dst_cap,
+        &mut passthrough_buf,
         in_layout,
         native_rate,
         native_rate,
@@ -263,6 +272,7 @@ where
 
     flush_resampler_into(
         &mut resampler,
+        &mut dst_frame,
         ChannelLayout::MONO,
         1,
         native_rate,
@@ -308,6 +318,7 @@ pub fn decode_audio_full_i16(
 
 fn flush_resampler_into<F>(
     resampler: &mut software::resampling::Context,
+    flush_frame: &mut frame::Audio,
     out_layout: ChannelLayout,
     out_channels: usize,
     out_rate: u32,
@@ -317,7 +328,6 @@ fn flush_resampler_into<F>(
     F: FnMut(&[f32]),
 {
     const MAX_FLUSH_ITERS: usize = 64;
-    let mut flush_frame = frame::Audio::empty();
     for _ in 0..MAX_FLUSH_ITERS {
         unsafe {
             ffmpeg_next::ffi::av_frame_unref(flush_frame.as_mut_ptr());
@@ -325,7 +335,7 @@ fn flush_resampler_into<F>(
         flush_frame.set_format(format::Sample::F32(format::sample::Type::Packed));
         flush_frame.set_channel_layout(out_layout);
         flush_frame.set_rate(out_rate);
-        match resampler.flush(&mut flush_frame) {
+        match resampler.flush(flush_frame) {
             Ok(Some(_)) => {
                 let n = flush_frame.samples();
                 if n == 0 {
@@ -368,12 +378,137 @@ fn flush_resampler_into<F>(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn try_emit_f32_passthrough<F>(
+    in_frame: &frame::Audio,
+    frame_fmt: format::Sample,
+    frame_rate: u32,
+    target_rate: u32,
+    out_channels: usize,
+    leading_skip_frames: Option<&mut usize>,
+    scratch: &mut Vec<f32>,
+    on_chunk: &mut F,
+) -> bool
+where
+    F: FnMut(&[f32]),
+{
+    if frame_rate != target_rate {
+        return false;
+    }
+    let sample_type = match frame_fmt {
+        format::Sample::F32(t) => t,
+        _ => return false,
+    };
+    let n = in_frame.samples();
+    let in_ch = in_frame.channels() as usize;
+    if n == 0 {
+        return true;
+    }
+    let skip = match leading_skip_frames {
+        Some(ref rem) => (**rem).min(n),
+        None => 0,
+    };
+    let emit_frames = n - skip;
+    match (sample_type, in_ch, out_channels) {
+        (format::sample::Type::Packed, 2, 2) | (format::sample::Type::Packed, 1, 1) => {
+            let plane = in_frame.plane::<f32>(0);
+            if plane.len() < n * out_channels {
+                return false;
+            }
+            if emit_frames > 0 {
+                on_chunk(&plane[skip * out_channels..n * out_channels]);
+            }
+        }
+        (format::sample::Type::Planar, 1, 1) => {
+            let plane = in_frame.plane::<f32>(0);
+            if plane.len() < n {
+                return false;
+            }
+            if emit_frames > 0 {
+                on_chunk(&plane[skip..n]);
+            }
+        }
+        (format::sample::Type::Planar, 2, 2) => {
+            if in_frame.planes() < 2 {
+                return false;
+            }
+            let left = in_frame.plane::<f32>(0);
+            let right = in_frame.plane::<f32>(1);
+            if left.len() < n || right.len() < n {
+                return false;
+            }
+            if emit_frames > 0 {
+                scratch.clear();
+                scratch.reserve(emit_frames * 2);
+                for (&l, &r) in left[skip..n].iter().zip(&right[skip..n]) {
+                    scratch.push(l);
+                    scratch.push(r);
+                }
+                on_chunk(scratch);
+            }
+        }
+        (format::sample::Type::Packed, 1, 2) | (format::sample::Type::Planar, 1, 2) => {
+            let mono = in_frame.plane::<f32>(0);
+            if mono.len() < n {
+                return false;
+            }
+            if emit_frames > 0 {
+                scratch.clear();
+                scratch.reserve(emit_frames * 2);
+                for &m in &mono[skip..n] {
+                    scratch.push(m);
+                    scratch.push(m);
+                }
+                on_chunk(scratch);
+            }
+        }
+        (format::sample::Type::Packed, 2, 1) => {
+            let plane = in_frame.plane::<f32>(0);
+            if plane.len() < n * 2 {
+                return false;
+            }
+            if emit_frames > 0 {
+                scratch.clear();
+                scratch.reserve(emit_frames);
+                for lr in plane[skip * 2..n * 2].as_chunks::<2>().0 {
+                    scratch.push(0.5 * (lr[0] + lr[1]));
+                }
+                on_chunk(scratch);
+            }
+        }
+        (format::sample::Type::Planar, 2, 1) => {
+            if in_frame.planes() < 2 {
+                return false;
+            }
+            let left = in_frame.plane::<f32>(0);
+            let right = in_frame.plane::<f32>(1);
+            if left.len() < n || right.len() < n {
+                return false;
+            }
+            if emit_frames > 0 {
+                scratch.clear();
+                scratch.reserve(emit_frames);
+                for (&l, &r) in left[skip..n].iter().zip(&right[skip..n]) {
+                    scratch.push(0.5 * (l + r));
+                }
+                on_chunk(scratch);
+            }
+        }
+        _ => return false,
+    }
+    if let Some(rem) = leading_skip_frames {
+        *rem -= skip;
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
 fn drain_audio_frames<F>(
     decoder: &mut codec::decoder::Audio,
     resampler: &mut software::resampling::Context,
     in_frame: &mut frame::Audio,
     dst_frame: &mut frame::Audio,
     dst_cap: &mut usize,
+    passthrough_buf: &mut Vec<f32>,
     fallback_layout: ChannelLayout,
     in_rate: u32,
     target_rate: u32,
@@ -455,13 +590,27 @@ fn drain_audio_frames<F>(
         {
             flush_resampler_into(
                 resampler,
+                dst_frame,
                 out_layout,
                 out_channels,
                 target_rate,
                 Some(leading_skip_frames),
                 on_chunk,
             );
+            *dst_cap = 0;
             *resampler = r;
+        }
+        if try_emit_f32_passthrough(
+            in_frame,
+            frame_fmt,
+            frame_rate,
+            target_rate,
+            out_channels,
+            Some(leading_skip_frames),
+            passthrough_buf,
+            on_chunk,
+        ) {
+            continue;
         }
         let est_samples =
             ((in_frame.samples() as u64 * target_rate as u64) / frame_rate as u64 + 128) as usize;
@@ -537,6 +686,8 @@ pub struct StreamingAudioDecoder {
     in_frame: frame::Audio,
     dst_frame: frame::Audio,
     dst_cap: usize,
+    pkt: ffmpeg_next::Packet,
+    passthrough_buf: Vec<f32>,
     /// Interleaved stereo `f32` samples starting at `buf_start_frame` (in `target_rate` frames).
     buf: Vec<f32>,
     buf_offset: usize,
@@ -590,6 +741,8 @@ impl StreamingAudioDecoder {
             in_frame: frame::Audio::empty(),
             dst_frame: frame::Audio::empty(),
             dst_cap: 0,
+            pkt: ffmpeg_next::Packet::empty(),
+            passthrough_buf: Vec::new(),
             buf: Vec::new(),
             buf_offset: 0,
             buf_start_frame: 0,
@@ -647,21 +800,20 @@ impl StreamingAudioDecoder {
         if self.eof {
             return false;
         }
-        let mut pkt = ffmpeg_next::Packet::empty();
         loop {
-            match crate::read_packet(&mut self.ictx, &mut pkt) {
+            match crate::read_packet(&mut self.ictx, &mut self.pkt) {
                 Ok(()) => {
-                    if pkt.stream() != self.stream_index {
+                    if self.pkt.stream() != self.stream_index {
                         continue;
                     }
-                    self.last_pkt_ts = pkt.pts().or_else(|| pkt.dts());
-                    match self.decoder.send_packet(&pkt) {
+                    self.last_pkt_ts = self.pkt.pts().or_else(|| self.pkt.dts());
+                    match self.decoder.send_packet(&self.pkt) {
                         Ok(()) => {}
                         Err(ffmpeg_next::Error::Other { errno })
                             if errno == ffmpeg_next::error::EAGAIN =>
                         {
                             self.drain_into_buf();
-                            if self.decoder.send_packet(&pkt).is_err() {
+                            if self.decoder.send_packet(&self.pkt).is_err() {
                                 continue;
                             }
                         }
@@ -677,12 +829,14 @@ impl StreamingAudioDecoder {
                     let buf = &mut self.buf;
                     flush_resampler_into(
                         &mut self.resampler,
+                        &mut self.dst_frame,
                         ChannelLayout::STEREO,
                         2,
                         self.target_rate,
                         None,
                         &mut |chunk| buf.extend_from_slice(chunk),
                     );
+                    self.dst_cap = 0;
                     if self.pts_synced && self.buf_start_frame < 0 {
                         self.trim_before(0);
                     }
@@ -751,16 +905,34 @@ impl StreamingAudioDecoder {
                 let buf = &mut self.buf;
                 flush_resampler_into(
                     &mut self.resampler,
+                    &mut self.dst_frame,
                     ChannelLayout::STEREO,
                     2,
                     self.target_rate,
                     None,
                     &mut |chunk| buf.extend_from_slice(chunk),
                 );
+                self.dst_cap = 0;
                 self.in_format = frame_fmt;
                 self.in_layout = frame_layout;
                 self.in_rate = frame_rate;
                 self.resampler = r;
+            }
+            {
+                let buf = &mut self.buf;
+                let mut emit = |chunk: &[f32]| buf.extend_from_slice(chunk);
+                if try_emit_f32_passthrough(
+                    &self.in_frame,
+                    frame_fmt,
+                    frame_rate,
+                    self.target_rate,
+                    2,
+                    None,
+                    &mut self.passthrough_buf,
+                    &mut emit,
+                ) {
+                    continue;
+                }
             }
             let est_samples = ((self.in_frame.samples() as u64 * self.target_rate as u64)
                 / frame_rate as u64
@@ -848,13 +1020,10 @@ impl StreamingAudioDecoder {
             self.seek_before(start_frame);
         }
 
-        // Trim aggressively while advancing so memory stays bounded to a small sliding window.
-        let keep_behind = (self.target_rate as i64) / 4; // 0.25 s lookbehind for interpolation
+        // Keep a 1.5 s lookbehind window and trim once after decoding completes.
+        let keep_behind = (self.target_rate as i64 * 3) / 2; // 1.5 s lookbehind
         while !self.eof && (!self.pts_synced || self.buf_end_frame() < end) {
             self.decode_one_packet();
-            if self.pts_synced && start > keep_behind {
-                self.trim_before(start - keep_behind);
-            }
         }
 
         if self.pts_synced && end > self.buf_start_frame && start < self.buf_end_frame() {

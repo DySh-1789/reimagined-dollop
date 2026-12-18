@@ -62,6 +62,56 @@ const PTS_CACHE_VERSION: u32 = 2;
 const PTS_HEADER_LEN: usize = 28;
 const PTS_ENTRY_LEN: usize = 9;
 
+fn build_keyframe_index(entries: &[PtsEntry]) -> Vec<usize> {
+    entries
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, e)| e.is_keyframe.then_some(idx))
+        .collect()
+}
+
+fn detect_vfr(entries: &[PtsEntry]) -> bool {
+    if entries.len() < 3 {
+        return false;
+    }
+    const MAX_SAMPLES: usize = 4096;
+    let pair_count = entries.len() - 1;
+    let step = pair_count.div_ceil(MAX_SAMPLES).max(1);
+    let mut deltas = Vec::with_capacity(pair_count.min(MAX_SAMPLES));
+    for i in (0..pair_count).step_by(step) {
+        let d = entries[i + 1].pts.0.saturating_sub(entries[i].pts.0).max(0);
+        if d > 0 {
+            deltas.push(d);
+        }
+    }
+    if deltas.is_empty() {
+        return false;
+    }
+    deltas.sort_unstable();
+    let median = deltas[deltas.len() / 2];
+    let tol = (median / 10).max(1_000) as i128;
+    let median_128 = median as i128;
+
+    let mut dropped_outliers = 0usize;
+    let mut non_multiple_outliers = 0usize;
+    for &d in &deltas {
+        let d_128 = d as i128;
+        if (d_128 - median_128).abs() <= tol {
+            continue;
+        }
+        let multiple = (d_128 + median_128 / 2) / median_128;
+        if multiple >= 2 && (d_128 - multiple * median_128).abs() <= tol {
+            dropped_outliers += 1;
+        } else {
+            non_multiple_outliers += 1;
+        }
+    }
+
+    // Allow up to 2% isolated dropped-frame outliers (integer multiples of nominal frame step)
+    // before flagging the stream as VFR.
+    non_multiple_outliers > 0 || dropped_outliers * 50 > deltas.len()
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PtsEntry {
     pub pts: Time,
@@ -77,6 +127,10 @@ pub struct PtsIndex {
     /// start near `Time::ZERO`, matching proxy files and 0-based `Clip::source_in`.
     #[serde(default)]
     pub pts_offset: Time,
+    /// Derived indices into `entries` where `is_keyframe == true`. Not serialized into the binary
+    /// cache format so existing `KPTS` v2 files remain compatible.
+    #[serde(skip)]
+    keyframes: Vec<usize>,
 }
 
 impl PtsIndex {
@@ -119,9 +173,10 @@ impl PtsIndex {
             return None;
         }
         let mut entries = Vec::with_capacity(count);
+        let mut keyframes = Vec::new();
         let mut pos = PTS_HEADER_LEN;
         let mut prev_pts: Option<i64> = None;
-        for _ in 0..count {
+        for idx in 0..count {
             let pts = i64::from_le_bytes(bytes[pos..pos + 8].try_into().ok()?);
             if let Some(prev) = prev_pts
                 && pts < prev
@@ -130,6 +185,9 @@ impl PtsIndex {
             }
             prev_pts = Some(pts);
             let is_keyframe = bytes[pos + 8] != 0;
+            if is_keyframe {
+                keyframes.push(idx);
+            }
             entries.push(PtsEntry {
                 pts: Time(pts),
                 is_keyframe,
@@ -141,6 +199,7 @@ impl PtsIndex {
             entries,
             is_vfr,
             pts_offset,
+            keyframes,
         })
     }
 
@@ -229,26 +288,15 @@ impl PtsIndex {
             }
         }
 
-        let is_vfr = if entries.len() >= 3 {
-            let mut min_delta = i64::MAX;
-            let mut max_delta = i64::MIN;
-            for w in entries.windows(2) {
-                let d = w[1].pts.0.saturating_sub(w[0].pts.0).max(0);
-                if d > 0 {
-                    min_delta = min_delta.min(d);
-                    max_delta = max_delta.max(d);
-                }
-            }
-            min_delta < i64::MAX && (max_delta - min_delta) > (min_delta / 10).max(1_000)
-        } else {
-            false
-        };
+        let is_vfr = detect_vfr(&entries);
+        let keyframes = build_keyframe_index(&entries);
 
         Ok(Self {
             stream_index,
             entries,
             is_vfr,
             pts_offset,
+            keyframes,
         })
     }
 
@@ -265,10 +313,16 @@ impl PtsIndex {
         }
     }
 
-    /// Returns the last keyframe entry at or before `pts`.
+    /// Returns the last keyframe entry at or before `pts` via `O(log K)` binary search.
     pub fn keyframe_before(&self, pts: Time) -> Option<&PtsEntry> {
-        let pos = self.entries.partition_point(|e| e.pts <= pts);
-        self.entries[..pos].iter().rev().find(|e| e.is_keyframe)
+        let kf_pos = self
+            .keyframes
+            .partition_point(|&entry_idx| self.entries[entry_idx].pts <= pts);
+        if kf_pos == 0 {
+            None
+        } else {
+            Some(&self.entries[self.keyframes[kf_pos - 1]])
+        }
     }
 }
 
@@ -319,4 +373,124 @@ pub fn media_cache_key(path: &Path) -> Option<String> {
 pub fn cache_file_for(path: &Path, filename: &str) -> Option<PathBuf> {
     let key = media_cache_key(path)?;
     Some(cache_dir().join(key).join(filename))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_index(entries: Vec<PtsEntry>) -> PtsIndex {
+        let is_vfr = detect_vfr(&entries);
+        let keyframes = build_keyframe_index(&entries);
+        PtsIndex {
+            stream_index: 0,
+            entries,
+            is_vfr,
+            pts_offset: Time::ZERO,
+            keyframes,
+        }
+    }
+
+    #[test]
+    fn keyframe_before_binary_search_edge_cases() {
+        let empty = make_index(Vec::new());
+        assert_eq!(empty.keyframe_before(Time(0)), None);
+
+        let entries = vec![
+            PtsEntry {
+                pts: Time(100),
+                is_keyframe: false,
+            },
+            PtsEntry {
+                pts: Time(200),
+                is_keyframe: true,
+            },
+            PtsEntry {
+                pts: Time(300),
+                is_keyframe: false,
+            },
+            PtsEntry {
+                pts: Time(400),
+                is_keyframe: false,
+            },
+            PtsEntry {
+                pts: Time(500),
+                is_keyframe: true,
+            },
+            PtsEntry {
+                pts: Time(600),
+                is_keyframe: false,
+            },
+        ];
+        let idx = make_index(entries);
+
+        // Before first keyframe
+        assert_eq!(idx.keyframe_before(Time(0)), None);
+        assert_eq!(idx.keyframe_before(Time(150)), None);
+        // Exact matches
+        assert_eq!(
+            idx.keyframe_before(Time(200)).map(|e| e.pts),
+            Some(Time(200))
+        );
+        assert_eq!(
+            idx.keyframe_before(Time(500)).map(|e| e.pts),
+            Some(Time(500))
+        );
+        // Between keyframes
+        assert_eq!(
+            idx.keyframe_before(Time(350)).map(|e| e.pts),
+            Some(Time(200))
+        );
+        assert_eq!(
+            idx.keyframe_before(Time(499)).map(|e| e.pts),
+            Some(Time(200))
+        );
+        // After last keyframe
+        assert_eq!(
+            idx.keyframe_before(Time(900)).map(|e| e.pts),
+            Some(Time(500))
+        );
+
+        // Binary round-trip preserves derived keyframes index
+        let decoded = PtsIndex::from_binary(&idx.to_binary(), 0).expect("valid binary");
+        assert_eq!(decoded.keyframes, vec![1, 4]);
+        assert_eq!(
+            decoded.keyframe_before(Time(450)).map(|e| e.pts),
+            Some(Time(200))
+        );
+    }
+
+    #[test]
+    fn detect_vfr_tolerates_single_dropped_frame_in_cfr() {
+        let step = 23_520_000_i64; // 30 fps in kadr Time ticks
+        let mut pts = 0_i64;
+        let mut entries = Vec::with_capacity(100);
+        for i in 0..100 {
+            entries.push(PtsEntry {
+                pts: Time(pts),
+                is_keyframe: i % 30 == 0,
+            });
+            // Single isolated dropped frame (2x nominal step) = ~1% outlier
+            pts += if i == 42 { step * 2 } else { step };
+        }
+        assert!(
+            !detect_vfr(&entries),
+            "single dropped frame must remain CFR"
+        );
+
+        // Many irregular frame steps must still be flagged as VFR
+        let mut vfr_pts = 0_i64;
+        let mut vfr_entries = Vec::with_capacity(100);
+        for i in 0..100 {
+            vfr_entries.push(PtsEntry {
+                pts: Time(vfr_pts),
+                is_keyframe: i % 30 == 0,
+            });
+            vfr_pts += if i % 2 == 0 { step } else { step * 3 / 2 };
+        }
+        assert!(
+            detect_vfr(&vfr_entries),
+            "irregular deltas must be flagged VFR"
+        );
+    }
 }

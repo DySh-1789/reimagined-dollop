@@ -1,4 +1,9 @@
-use crate::project::{PROJECT_SCHEMA_VERSION, Project};
+use crate::media::{AudioStreamInfo, MediaId, VideoStreamInfo};
+use crate::project::{PROJECT_SCHEMA_VERSION, Project, SequenceSettings};
+use crate::time::Time;
+use crate::timeline::Timeline;
+use serde::Serialize;
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use thiserror::Error;
@@ -64,13 +69,61 @@ fn effective_base_dir(path: &Path) -> &Path {
         .unwrap_or_else(|| Path::new("."))
 }
 
-fn prepare_stored_project(project: &Project, path: &Path) -> Project {
+#[derive(Serialize)]
+struct StoredProject<'a> {
+    version: u32,
+    id: Uuid,
+    name: &'a str,
+    settings: &'a SequenceSettings,
+    media: StoredMediaPool<'a>,
+    timeline: &'a Timeline,
+}
+
+#[derive(Serialize)]
+struct StoredMediaPool<'a> {
+    assets: BTreeMap<MediaId, StoredMediaAsset<'a>>,
+}
+
+#[derive(Serialize)]
+struct StoredMediaAsset<'a> {
+    id: MediaId,
+    name: &'a str,
+    path: PathBuf,
+    duration: Time,
+    is_image: bool,
+    video: &'a Option<VideoStreamInfo>,
+    audio: &'a Option<AudioStreamInfo>,
+}
+
+fn prepare_stored_project<'a>(project: &'a Project, path: &Path) -> StoredProject<'a> {
     let abs_base = canonicalize_best_effort(effective_base_dir(path));
-    let mut stored = project.clone();
-    for asset in stored.media.assets.values_mut() {
-        asset.path = make_relative_or_keep_with_base(&asset.path, &abs_base);
+    let assets = project
+        .media
+        .assets
+        .iter()
+        .map(|(&id, asset)| {
+            (
+                id,
+                StoredMediaAsset {
+                    id: asset.id,
+                    name: &asset.name,
+                    path: make_relative_or_keep_with_base(&asset.path, &abs_base),
+                    duration: asset.duration,
+                    is_image: asset.is_image,
+                    video: &asset.video,
+                    audio: &asset.audio,
+                },
+            )
+        })
+        .collect();
+    StoredProject {
+        version: project.version,
+        id: project.id,
+        name: &project.name,
+        settings: &project.settings,
+        media: StoredMediaPool { assets },
+        timeline: &project.timeline,
     }
-    stored
 }
 
 pub fn save_project(project: &Project, path: &Path) -> Result<(), IoError> {

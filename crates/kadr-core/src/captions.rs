@@ -74,7 +74,82 @@ impl CaptionStyle {
     }
 }
 
+#[inline]
+fn is_latin_vowel(ch: char) -> bool {
+    matches!(
+        ch,
+        'a' | 'e' | 'i' | 'o' | 'u' | 'y' | 'A' | 'E' | 'I' | 'O' | 'U' | 'Y'
+    )
+}
+
+#[inline]
+fn is_cyrillic_vowel(ch: char) -> bool {
+    matches!(
+        ch,
+        'а' | 'е'
+            | 'ё'
+            | 'и'
+            | 'о'
+            | 'у'
+            | 'ы'
+            | 'э'
+            | 'ю'
+            | 'я'
+            | 'А'
+            | 'Е'
+            | 'Ё'
+            | 'И'
+            | 'О'
+            | 'У'
+            | 'Ы'
+            | 'Э'
+            | 'Ю'
+            | 'Я'
+    )
+}
+
+/// Zero-allocation speech timing weight for a whitespace-delimited word.
+/// Estimates syllable count (vowel clusters for Latin, individual vowels for Cyrillic)
+/// scaled by 10, plus a small trailing pause weight for clause/sentence punctuation.
+#[inline]
+fn word_timing_weight(word: &str) -> u128 {
+    let mut syllables: u128 = 0;
+    let mut in_latin_vowel_cluster = false;
+    let mut has_alnum = false;
+
+    for ch in word.chars() {
+        if ch.is_alphanumeric() {
+            has_alnum = true;
+        }
+        if is_cyrillic_vowel(ch) {
+            syllables += 1;
+            in_latin_vowel_cluster = false;
+        } else if is_latin_vowel(ch) {
+            if !in_latin_vowel_cluster {
+                syllables += 1;
+                in_latin_vowel_cluster = true;
+            }
+        } else {
+            in_latin_vowel_cluster = false;
+        }
+    }
+
+    let trimmed = word.trim_end_matches(['"', '\'', '»', '”', ')', ']', '}']);
+    let pause: u128 = match trimmed.chars().next_back() {
+        Some(',' | ';' | ':' | '—') => 4,
+        Some('.' | '!' | '?') => 8,
+        _ => 0,
+    };
+
+    if has_alnum {
+        syllables.max(1) * 10 + pause
+    } else {
+        pause.max(4)
+    }
+}
+
 /// Returns `(active_word_index, elapsed_in_word_slice)` for `playhead` within `[cue.start, cue.end)`.
+/// Zero-allocation 2-pass weighting by estimated syllable/vowel count plus punctuation pauses.
 fn caption_active_word_slice(cue: &CaptionCue, playhead: Time) -> Option<(usize, Time)> {
     if playhead < cue.start || playhead >= cue.end {
         return None;
@@ -87,21 +162,21 @@ fn caption_active_word_slice(cue: &CaptionCue, playhead: Time) -> Option<(usize,
     let mut total_weight: u128 = 0;
     for w in cue.text.split_whitespace() {
         word_count += 1;
-        total_weight += w.chars().count().max(1) as u128;
+        total_weight += word_timing_weight(w);
     }
     if word_count == 0 || total_weight == 0 {
         return None;
     }
     let elapsed_ticks = (playhead - cue.start).0 as u128;
     let total_ticks_u128 = total_ticks as u128;
+    let elapsed_scaled = elapsed_ticks * total_weight;
 
     let mut acc_weight: u128 = 0;
     for (idx, w) in cue.text.split_whitespace().enumerate() {
-        let weight = w.chars().count().max(1) as u128;
-        let slice_start = (acc_weight * total_ticks_u128) / total_weight;
-        acc_weight += weight;
-        let slice_end = (acc_weight * total_ticks_u128) / total_weight;
-        if idx + 1 == word_count || elapsed_ticks < slice_end {
+        let start_weight = acc_weight;
+        acc_weight += word_timing_weight(w);
+        if idx + 1 == word_count || elapsed_scaled < acc_weight * total_ticks_u128 {
+            let slice_start = (start_weight * total_ticks_u128) / total_weight;
             let elapsed_in_word = elapsed_ticks.saturating_sub(slice_start);
             return Some((idx, Time(elapsed_in_word.min(i64::MAX as u128) as i64)));
         }
@@ -110,7 +185,8 @@ fn caption_active_word_slice(cue: &CaptionCue, playhead: Time) -> Option<(usize,
 }
 
 /// Returns the 0-based index of the active word in `cue` at `playhead`, weighting each
-/// whitespace-delimited word by its character count across `[cue.start, cue.end)`.
+/// whitespace-delimited word by estimated syllable/vowel count (Latin and Cyrillic) plus
+/// trailing punctuation pauses across `[cue.start, cue.end)`.
 pub fn caption_active_word_index(cue: &CaptionCue, playhead: Time) -> Option<usize> {
     caption_active_word_slice(cue, playhead).map(|(idx, _)| idx)
 }
@@ -158,15 +234,15 @@ fn parse_timestamp(raw: &str) -> Option<Time> {
         _ => ms_digits.get(..3)?.parse::<i64>().ok()?,
     };
 
-    let parts: Vec<&str> = hms.split(':').collect();
-    let (hours, mins, secs) = match parts.as_slice() {
-        [h, m, s] => (
-            parse_non_neg_digits(h)?,
-            parse_non_neg_digits(m)?,
-            parse_non_neg_digits(s)?,
-        ),
-        [m, s] => (0, parse_non_neg_digits(m)?, parse_non_neg_digits(s)?),
-        _ => return None,
+    let (first, rest) = hms.split_once(':')?;
+    let (hours, mins, secs) = if let Some((second, third)) = rest.split_once(':') {
+        (
+            parse_non_neg_digits(first)?,
+            parse_non_neg_digits(second)?,
+            parse_non_neg_digits(third)?,
+        )
+    } else {
+        (0, parse_non_neg_digits(first)?, parse_non_neg_digits(rest)?)
     };
 
     let total_ms = hours
