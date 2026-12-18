@@ -24,10 +24,10 @@ impl KadrApp {
             self.session.project_path.clone()
         };
         if let Some(path) = dest {
+            self.session.join_autosave();
             let prev_path = self.session.project_path.clone();
             match save_project(&self.project, &path) {
                 Ok(()) => {
-                    self.session.join_autosave();
                     self.session.project_path = Some(path.clone());
                     self.session.unsaved_changes = false;
                     self.session.autosave_dirty = false;
@@ -66,7 +66,9 @@ impl KadrApp {
         self.selected_transition = None;
         self.selected_title = None;
         self.clipboard.clear();
+        self.attr_clipboard = None;
         self.dialogs.marker_edit = None;
+        self.dialogs.recovery_prompt = None;
         self.viewport.gizmo_state.clear();
         self.viewport.last_rendered_hash = u64::MAX;
         self.viewport.last_rendered_rev = u64::MAX;

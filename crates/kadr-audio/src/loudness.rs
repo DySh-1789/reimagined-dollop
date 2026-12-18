@@ -49,7 +49,7 @@ fn k_weighting_filters(sample_rate: u32) -> (StereoBiquad, StereoBiquad) {
         return (StereoBiquad::new(pre), StereoBiquad::new(rlb));
     }
 
-    let sr = sample_rate.max(8_000) as f64;
+    let sr = sample_rate as f64;
 
     // Stage 1: ITU-R BS.1770 acoustic shelf (~1681.97 Hz, +4.0 dB, Q = 0.707175).
     let pre = {
@@ -116,7 +116,7 @@ pub fn measure_loudness(
     target_lufs: f32,
 ) -> LoudnessStats {
     let frames = stereo_interleaved.len() / 2;
-    if frames == 0 || sample_rate == 0 {
+    if frames == 0 || sample_rate < 1_000 {
         return LoudnessStats::default();
     }
 
@@ -152,6 +152,24 @@ pub fn measure_loudness(
         let (kl, kr) = rlb.process_frame(pl, pr);
         let e = (kl as f64) * (kl as f64) + (kr as f64) * (kr as f64);
         k_energy.push(if e.is_finite() { e } else { 0.0 });
+    }
+
+    // Flush trailing 2 zero-padded samples so the final inter-sample intervals at EOF are evaluated.
+    if frames >= 2 {
+        for _ in 0..2 {
+            hl = [hl[1], hl[2], hl[3], 0.0];
+            hr = [hr[1], hr[2], hr[3], 0.0];
+            for t in [0.25_f32, 0.5_f32, 0.75_f32] {
+                let pl = catmull_rom(hl[0], hl[1], hl[2], hl[3], t).abs();
+                let pr = catmull_rom(hr[0], hr[1], hr[2], hr[3], t).abs();
+                if pl.is_finite() {
+                    peak_lin = peak_lin.max(pl);
+                }
+                if pr.is_finite() {
+                    peak_lin = peak_lin.max(pr);
+                }
+            }
+        }
     }
 
     let true_peak_dbtp = if peak_lin <= 1e-9 || !peak_lin.is_finite() {

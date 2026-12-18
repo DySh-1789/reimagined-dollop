@@ -10,6 +10,7 @@ use crate::time::Time;
 #[derive(Debug)]
 pub struct AddMarker {
     pub marker: Marker,
+    replaced: Option<Marker>,
     applied: bool,
 }
 
@@ -17,6 +18,7 @@ impl AddMarker {
     pub fn new(marker: Marker) -> Self {
         Self {
             marker,
+            replaced: None,
             applied: false,
         }
     }
@@ -38,7 +40,16 @@ impl Command for AddMarker {
                 return Err(EditError::TrackLocked(trk.id));
             }
         }
-        project.timeline.markers.retain(|m| m.id != self.marker.id);
+        if let Some(pos) = project
+            .timeline
+            .markers
+            .iter()
+            .position(|m| m.id == self.marker.id)
+        {
+            self.replaced = Some(project.timeline.markers.remove(pos));
+        } else {
+            self.replaced = None;
+        }
         project.timeline.markers.push(self.marker.clone());
         project.timeline.markers.sort_by_key(|m| m.time);
         self.applied = true;
@@ -48,6 +59,11 @@ impl Command for AddMarker {
     fn revert(&mut self, project: &mut Project) {
         if self.applied {
             project.timeline.markers.retain(|m| m.id != self.marker.id);
+            if let Some(old) = self.replaced.take() {
+                project.timeline.markers.push(old);
+                project.timeline.markers.sort_by_key(|m| m.time);
+            }
+            self.applied = false;
         }
     }
 

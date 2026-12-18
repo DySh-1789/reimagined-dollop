@@ -34,6 +34,10 @@ fn blend_state_for_mode(mode: BlendMode) -> wgpu::BlendState {
     };
     match mode {
         BlendMode::Normal => wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
+        // Note: exact W3C premultiplied Multiply is `src*dst + src*(1-dst.a) + dst*(1-src.a)`.
+        // Fixed-function blending only supports two terms; this preserves `dst*(1-src.a)` and
+        // multiplies `src*dst`. Exact `src*(1-dst.a)` over transparent destinations requires
+        // shader-level blending.
         BlendMode::Multiply => wgpu::BlendState {
             color: wgpu::BlendComponent {
                 src_factor: wgpu::BlendFactor::Dst,
@@ -786,7 +790,15 @@ impl Compositor {
     }
 
     fn pipeline_for_blend(&self, blend: BlendMode) -> &wgpu::RenderPipeline {
-        let idx = (blend.to_u32() as usize).min(self.comp_blend_pipes.len() - 1);
+        let idx = match blend {
+            BlendMode::Normal => 0,
+            BlendMode::Multiply => 1,
+            BlendMode::Screen => 2,
+            BlendMode::Overlay => 3,
+            BlendMode::Add => 4,
+            BlendMode::Darken => 5,
+            BlendMode::Lighten => 6,
+        };
         &self.comp_blend_pipes[idx]
     }
 
@@ -920,9 +932,16 @@ impl Compositor {
                             let mut active = if t < 0.5 { left.clone() } else { right.clone() };
                             let base_brightness =
                                 finite_clamp(active.color_adjust.0, -1.0, 1.0, 0.0);
-                            // Push brightness smoothly toward +1.0 at midpoint (pure white)
+                            let base_contrast = finite_clamp(active.color_adjust.1, 0.0, 3.0, 1.0);
+                            let base_vignette =
+                                finite_clamp(active.effects.vignette, 0.0, 1.0, 0.0);
+                            // Push brightness toward +1.0 and neutralize contrast/vignette at midpoint
+                            // so they cannot darken the dip away from pure white.
                             active.color_adjust.0 = base_brightness * (1.0 - boost) + boost;
-                            let active_bg = self.prepare_clip_bind_group(w, h, &active, 1.0);
+                            active.color_adjust.1 = base_contrast * (1.0 - boost) + boost;
+                            active.effects.vignette = base_vignette * (1.0 - boost);
+                            let active_bg = (boost < 0.999)
+                                .then(|| self.prepare_clip_bind_group(w, h, &active, 1.0));
                             let bg_rgb = boost as f64;
                             self.encode_transition_pass(
                                 enc,
@@ -932,7 +951,7 @@ impl Compositor {
                                     b: bg_rgb,
                                     a: 1.0,
                                 },
-                                Some(&active_bg),
+                                active_bg.as_ref(),
                                 None,
                             );
                         }

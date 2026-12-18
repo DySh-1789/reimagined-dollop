@@ -151,6 +151,7 @@ impl VideoDecoder {
                 match hw_ctx.decoder().video() {
                     Ok(dec) => (dec, Some(hw)),
                     Err(e) => {
+                        invalidate_shared_hw_device(hw.backend);
                         tracing::warn!(
                             "HW decoder open failed ({}) for {}, falling back to CPU: {e}",
                             hw.backend.label(),
@@ -327,8 +328,28 @@ impl VideoDecoder {
                         continue;
                     }
                     self.packets_decoded += 1;
-                    if self.decoder.send_packet(&pkt).is_err() {
-                        continue;
+                    match self.decoder.send_packet(&pkt) {
+                        Ok(()) => {}
+                        Err(e)
+                            if e == ffmpeg_next::Error::Other {
+                                errno: ffmpeg_next::error::EAGAIN,
+                            } =>
+                        {
+                            self.drain_frames(&mut ff_frame, target_pts, target_entry_idx, seeking);
+                            if self.hw_transfer_failed {
+                                break;
+                            }
+                            if let Err(retry_err) = self.decoder.send_packet(&pkt) {
+                                tracing::debug!(
+                                    "send_packet retry after EAGAIN failed: {retry_err}"
+                                );
+                                continue;
+                            }
+                        }
+                        Err(e) => {
+                            tracing::debug!("send_packet failed: {e}");
+                            continue;
+                        }
                     }
                     self.drain_frames(&mut ff_frame, target_pts, target_entry_idx, seeking);
                     if self.hw_transfer_failed {
@@ -391,7 +412,14 @@ impl VideoDecoder {
                     self.last_decoded_pts = Some(normalized);
                     normalized
                 }
-                None => self.last_decoded_pts.unwrap_or(Time::ZERO),
+                None => {
+                    let next = match self.last_decoded_pts {
+                        Some(last) => Time(last.0.saturating_add(1)),
+                        None => Time::ZERO,
+                    };
+                    self.last_decoded_pts = Some(next);
+                    next
+                }
             };
 
             // On random seek across long GOPs (especially 4K), skip allocating & copying early
@@ -414,8 +442,8 @@ impl VideoDecoder {
                 }
             }
 
-            let convert_res = if let Some(hw) = &self.hw_state {
-                let hw_pix_fmt = hw.hw_pix_fmt;
+            let hw_pix_fmt = self.hw_state.as_ref().map(|hw| hw.hw_pix_fmt);
+            let convert_res = if let Some(hw_pix_fmt) = hw_pix_fmt {
                 match transfer_if_hw_frame(ff_frame, &mut self.sw_transfer_frame, hw_pix_fmt) {
                     Ok(true) => {
                         self.hw_silent_cpu_fallback = false;
@@ -430,8 +458,9 @@ impl VideoDecoder {
                     }
                     Ok(false) => {
                         // hw_get_format fell back to a software pixel format (e.g. 10-bit profile):
-                        // accurately report CPU decoding to the UI.
+                        // clear hw_state so fallback doesn't stay stuck and accurately report CPU decoding.
                         self.hw_silent_cpu_fallback = true;
+                        self.hw_state = None;
                         convert_ff_frame_fields(
                             ff_frame,
                             pts,
@@ -527,7 +556,13 @@ fn convert_ff_frame_fields(
         color::Range::JPEG => ColorRange::Full,
         color::Range::MPEG => ColorRange::Limited,
         _ => {
-            if src.format() == format::Pixel::YUVJ420P {
+            if matches!(
+                src.format(),
+                format::Pixel::YUVJ420P
+                    | format::Pixel::YUVJ422P
+                    | format::Pixel::YUVJ444P
+                    | format::Pixel::YUVJ440P
+            ) {
                 ColorRange::Full
             } else {
                 default_color.range
@@ -1054,12 +1089,20 @@ impl VideoDecoderWorker {
                         .frame_at(target)
                         .map(|e| e.pts)
                         .unwrap_or(target);
-                    let already = {
+                    let (epoch_stale, already) = {
                         let mut c = cache.lock();
-                        c.epoch() == cache_epoch
-                            && c.get_matching(media_id, target_pts, Time::from_ticks(2_000))
-                                .is_some()
+                        if c.epoch() != cache_epoch {
+                            (true, false)
+                        } else {
+                            let hit = c
+                                .get_matching(media_id, target_pts, Time::from_ticks(2_000))
+                                .is_some();
+                            (false, hit)
+                        }
                     };
+                    if epoch_stale {
+                        continue;
+                    }
                     if already {
                         if is_urgent {
                             (repaint)();

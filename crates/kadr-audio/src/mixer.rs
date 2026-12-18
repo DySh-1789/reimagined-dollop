@@ -401,14 +401,17 @@ pub fn render_timeline_audio_block<'a, S, F>(
     F: FnMut(kadr_core::MediaId) -> Option<&'a [S]>,
 {
     out_interleaved.fill(0.0);
-    if frame_count == 0 || sample_rate == 0 || out_interleaved.len() < frame_count * 2 {
+    let Some(needed_out) = frame_count.checked_mul(2) else {
+        return;
+    };
+    if frame_count == 0 || sample_rate == 0 || out_interleaved.len() < needed_out {
         return;
     }
 
     let sr = sample_rate as f64;
     let block_t0 = kadr_core::Time::from_secs_f64(start_frame as f64 / sr);
     let block_t1 = kadr_core::Time::from_secs_f64((start_frame + frame_count as u64) as f64 / sr);
-    let inv_n = 1.0 / frame_count as f32;
+    let inv_n = 1.0 / (frame_count - 1).max(1) as f32;
 
     // Lazily allocated only if at least one active clip has EQ or dynamics enabled (0 allocs on fast path).
     let mut dsp_scratch: Vec<f32> = Vec::new();
@@ -476,16 +479,20 @@ pub fn render_timeline_audio_block<'a, S, F>(
 
             let eff_start_s = eff_start.as_secs_f64();
             let eff_end_s = eff_end.as_secs_f64();
-            let mut i_lo = ((eff_start_s * sr).floor() as i64 - start_frame as i64)
-                .clamp(0, frame_count as i64) as usize;
+            if !eff_start_s.is_finite() || !eff_end_s.is_finite() {
+                continue;
+            }
+            let start_f64 = start_frame as f64;
+            let fc_f64 = frame_count as f64;
+            let mut i_lo = ((eff_start_s * sr).floor() - start_f64).clamp(0.0, fc_f64) as usize;
             while i_lo < frame_count
                 && kadr_core::Time::from_secs_f64((start_frame + i_lo as u64) as f64 / sr)
                     < eff_start
             {
                 i_lo += 1;
             }
-            let mut i_hi = ((eff_end_s * sr).ceil() as i64 - start_frame as i64)
-                .clamp(i_lo as i64, frame_count as i64) as usize;
+            let mut i_hi =
+                ((eff_end_s * sr).ceil() - start_f64).clamp(i_lo as f64, fc_f64) as usize;
             while i_hi > i_lo
                 && kadr_core::Time::from_secs_f64((start_frame + (i_hi - 1) as u64) as f64 / sr)
                     >= eff_end
@@ -684,14 +691,17 @@ pub fn render_timeline_audio_block_streaming<F>(
     F: FnMut(kadr_core::ClipId, kadr_core::MediaId, u64, usize, &mut [f32]) -> bool,
 {
     out_interleaved.fill(0.0);
-    if frame_count == 0 || sample_rate == 0 || out_interleaved.len() < frame_count * 2 {
+    let Some(needed_out) = frame_count.checked_mul(2) else {
+        return;
+    };
+    if frame_count == 0 || sample_rate == 0 || out_interleaved.len() < needed_out {
         return;
     }
 
     let sr = sample_rate as f64;
     let block_t0 = kadr_core::Time::from_secs_f64(start_frame as f64 / sr);
     let block_t1 = kadr_core::Time::from_secs_f64((start_frame + frame_count as u64) as f64 / sr);
-    let inv_n = 1.0 / frame_count as f32;
+    let inv_n = 1.0 / (frame_count - 1).max(1) as f32;
 
     // Lazily allocated only if at least one active clip has EQ or dynamics enabled (0 allocs on fast path).
     let mut dsp_scratch: Vec<f32> = Vec::new();
@@ -749,16 +759,20 @@ pub fn render_timeline_audio_block_streaming<F>(
 
             let eff_start_s = eff_start.as_secs_f64();
             let eff_end_s = eff_end.as_secs_f64();
-            let mut i_lo = ((eff_start_s * sr).floor() as i64 - start_frame as i64)
-                .clamp(0, frame_count as i64) as usize;
+            if !eff_start_s.is_finite() || !eff_end_s.is_finite() {
+                continue;
+            }
+            let start_f64 = start_frame as f64;
+            let fc_f64 = frame_count as f64;
+            let mut i_lo = ((eff_start_s * sr).floor() - start_f64).clamp(0.0, fc_f64) as usize;
             while i_lo < frame_count
                 && kadr_core::Time::from_secs_f64((start_frame + i_lo as u64) as f64 / sr)
                     < eff_start
             {
                 i_lo += 1;
             }
-            let mut i_hi = ((eff_end_s * sr).ceil() as i64 - start_frame as i64)
-                .clamp(i_lo as i64, frame_count as i64) as usize;
+            let mut i_hi =
+                ((eff_end_s * sr).ceil() - start_f64).clamp(i_lo as f64, fc_f64) as usize;
             while i_hi > i_lo
                 && kadr_core::Time::from_secs_f64((start_frame + (i_hi - 1) as u64) as f64 / sr)
                     >= eff_end
@@ -783,10 +797,22 @@ pub fn render_timeline_audio_block_streaming<F>(
             }
             let s_min = src_f_lo.max(0.0).floor() as u64;
             let s_max = (src_f_hi + src_step.max(1.0)).max(0.0).ceil() as u64;
-            let win_frames = s_max
-                .saturating_sub(s_min)
-                .saturating_add(1)
-                .min(MAX_WIN_FRAMES as u64) as usize;
+            let raw_win_frames = s_max.saturating_sub(s_min).saturating_add(1);
+            let win_frames = if raw_win_frames > MAX_WIN_FRAMES as u64 {
+                tracing::warn!(
+                    clip_id = ?clip.id,
+                    requested_frames = raw_win_frames,
+                    max_frames = MAX_WIN_FRAMES,
+                    src_step,
+                    "streaming audio window exceeds MAX_WIN_FRAMES; clamping read window"
+                );
+                MAX_WIN_FRAMES
+            } else {
+                raw_win_frames as usize
+            };
+            if win_frames == 0 {
+                continue;
+            }
             let Some(needed_samples) = win_frames.checked_mul(2) else {
                 continue;
             };

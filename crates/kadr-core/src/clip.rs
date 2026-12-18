@@ -649,7 +649,7 @@ impl Clip {
     #[inline]
     pub fn eval_gain_db(&self, local_t: Time) -> f32 {
         if self.keyframes.volume_db.is_empty() {
-            self.audio.gain_db
+            self.audio.gain_db.clamp(-96.0, 24.0)
         } else {
             self.keyframes
                 .volume_db

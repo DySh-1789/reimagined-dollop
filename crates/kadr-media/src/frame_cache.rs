@@ -123,15 +123,23 @@ impl FrameCache {
 
     /// Returns the cached frame with the largest `pts <= t` for `media_id` and refreshes LRU order.
     pub fn get_at(&mut self, media_id: MediaId, t: Time) -> Option<Arc<VideoFrame>> {
-        let (pts_key, frame) = {
+        let (pts_key, frame, already_mru) = {
             let map = self.by_media.get_mut(&media_id)?;
             let (&pts_key, entry) = map.range_mut(..=t.0).next_back()?;
-            self.next_gen = self.next_gen.wrapping_add(1);
-            entry.1 = self.next_gen;
-            (pts_key, Arc::clone(&entry.0))
+            let is_mru = self
+                .lru
+                .back()
+                .is_some_and(|&(id, p, g)| id == media_id && p == pts_key && g == entry.1);
+            if !is_mru {
+                self.next_gen = self.next_gen.wrapping_add(1);
+                entry.1 = self.next_gen;
+            }
+            (pts_key, Arc::clone(&entry.0), is_mru)
         };
-        self.lru.push_back((media_id, pts_key, self.next_gen));
-        self.compact_lru_if_needed();
+        if !already_mru {
+            self.lru.push_back((media_id, pts_key, self.next_gen));
+            self.compact_lru_if_needed();
+        }
         Some(frame)
     }
 

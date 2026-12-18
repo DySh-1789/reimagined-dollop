@@ -155,6 +155,7 @@ mod tests {
             audio_tracks: vec![a1],
             markers: vec![],
             captions: vec![],
+            caption_style: Default::default(),
             titles: Vec::new(),
         };
 
@@ -324,6 +325,7 @@ mod tests {
             audio_tracks: vec![a1],
             markers: vec![],
             captions: vec![],
+            caption_style: Default::default(),
             titles: Vec::new(),
         };
         let mut out2 = vec![0.0_f32; 256 * 2];
@@ -389,6 +391,7 @@ mod tests {
             audio_tracks: vec![a1],
             markers: vec![],
             captions: vec![],
+            caption_style: Default::default(),
             titles: Vec::new(),
         };
 
@@ -481,6 +484,7 @@ mod tests {
             audio_tracks: vec![a_fade],
             markers: vec![],
             captions: vec![],
+            caption_style: Default::default(),
             titles: Vec::new(),
         };
         let mut out_fade = vec![0.0_f32; 256 * 2];
@@ -871,6 +875,7 @@ mod tests {
             audio_tracks: vec![a1, a2],
             markers: vec![],
             captions: vec![],
+            caption_style: Default::default(),
             titles: Vec::new(),
         };
 

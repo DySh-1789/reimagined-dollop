@@ -131,7 +131,19 @@ pub fn probe(path: &Path) -> Result<MediaAsset, MediaError> {
         };
         let range = match dec.color_range() {
             color::Range::JPEG => ColorRange::Full,
-            _ => ColorRange::Limited,
+            _ => {
+                if matches!(
+                    dec.format(),
+                    format::Pixel::YUVJ420P
+                        | format::Pixel::YUVJ422P
+                        | format::Pixel::YUVJ444P
+                        | format::Pixel::YUVJ440P
+                ) {
+                    ColorRange::Full
+                } else {
+                    ColorRange::Limited
+                }
+            }
         };
         let rotation_deg = extract_stream_rotation(&vstream);
 

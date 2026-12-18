@@ -3,6 +3,7 @@ use std::f64::consts::{PI, SQRT_2};
 
 const MIN_FREQ_HZ: f64 = 10.0;
 const DENORMAL_FLOOR: f32 = 1e-24;
+const DENORMAL_FLOOR_F64: f64 = 1e-24;
 const LINEAR_FLOOR: f32 = 1e-6;
 
 #[inline(always)]
@@ -13,6 +14,15 @@ fn sanitize(x: f32) -> f32 {
 #[inline(always)]
 fn flush_denormal(x: f32) -> f32 {
     if x.is_finite() && x.abs() >= DENORMAL_FLOOR {
+        x
+    } else {
+        0.0
+    }
+}
+
+#[inline(always)]
+fn flush_denormal_f64(x: f64) -> f64 {
+    if x.is_finite() && x.abs() >= DENORMAL_FLOOR_F64 {
         x
     } else {
         0.0
@@ -164,19 +174,31 @@ impl Default for BiquadCoeffs {
 }
 
 /// Real-time safe stereo biquad filter using Transposed Direct Form II (0 allocations).
+/// Uses `f64` internally for coefficients and delay state to preserve low-frequency precision
+/// at high sample rates (96–192 kHz).
 #[derive(Copy, Clone, Debug)]
 pub struct StereoBiquad {
     coeffs: BiquadCoeffs,
-    z1_l: f32,
-    z2_l: f32,
-    z1_r: f32,
-    z2_r: f32,
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+    z1_l: f64,
+    z2_l: f64,
+    z1_r: f64,
+    z2_r: f64,
 }
 
 impl StereoBiquad {
     pub fn new(coeffs: BiquadCoeffs) -> Self {
         Self {
             coeffs,
+            b0: coeffs.b0 as f64,
+            b1: coeffs.b1 as f64,
+            b2: coeffs.b2 as f64,
+            a1: coeffs.a1 as f64,
+            a2: coeffs.a2 as f64,
             z1_l: 0.0,
             z2_l: 0.0,
             z1_r: 0.0,
@@ -190,6 +212,11 @@ impl StereoBiquad {
 
     pub fn set_coeffs(&mut self, coeffs: BiquadCoeffs) {
         self.coeffs = coeffs;
+        self.b0 = coeffs.b0 as f64;
+        self.b1 = coeffs.b1 as f64;
+        self.b2 = coeffs.b2 as f64;
+        self.a1 = coeffs.a1 as f64;
+        self.a2 = coeffs.a2 as f64;
     }
 
     pub fn reset(&mut self) {
@@ -201,19 +228,18 @@ impl StereoBiquad {
 
     #[inline]
     pub fn process_frame(&mut self, l: f32, r: f32) -> (f32, f32) {
-        let xl = sanitize(l);
-        let xr = sanitize(r);
-        let c = self.coeffs;
+        let xl = sanitize(l) as f64;
+        let xr = sanitize(r) as f64;
 
-        let yl = c.b0 * xl + self.z1_l;
-        self.z1_l = flush_denormal(c.b1 * xl - c.a1 * yl + self.z2_l);
-        self.z2_l = flush_denormal(c.b2 * xl - c.a2 * yl);
+        let yl = self.b0 * xl + self.z1_l;
+        self.z1_l = flush_denormal_f64(self.b1 * xl - self.a1 * yl + self.z2_l);
+        self.z2_l = flush_denormal_f64(self.b2 * xl - self.a2 * yl);
 
-        let yr = c.b0 * xr + self.z1_r;
-        self.z1_r = flush_denormal(c.b1 * xr - c.a1 * yr + self.z2_r);
-        self.z2_r = flush_denormal(c.b2 * xr - c.a2 * yr);
+        let yr = self.b0 * xr + self.z1_r;
+        self.z1_r = flush_denormal_f64(self.b1 * xr - self.a1 * yr + self.z2_r);
+        self.z2_r = flush_denormal_f64(self.b2 * xr - self.a2 * yr);
 
-        (flush_denormal(yl), flush_denormal(yr))
+        (flush_denormal(yl as f32), flush_denormal(yr as f32))
     }
 
     /// Processes interleaved stereo `[L0, R0, L1, R1, ...]` in-place with zero allocations.
@@ -251,8 +277,203 @@ pub fn eval_fade_gain(local_t: Time, clip_duration: Time, fade_in: Time, fade_ou
     gain.clamp(0.0, 1.0) as f32
 }
 
-/// Applies clip-level 3-band EQ (if `dsp.has_eq()`) and Noise Gate + Compressor
-/// (if `dsp.has_dynamics()`) in-place on interleaved stereo samples.
+/// Stateful per-clip DSP processor that persists 3-band biquad filter state and dynamics
+/// envelope/gain across consecutive audio blocks for click-free streaming playback.
+#[derive(Clone, Debug)]
+pub struct ClipDspState {
+    low: StereoBiquad,
+    mid: StereoBiquad,
+    high: StereoBiquad,
+    env: f32,
+    gain: f32,
+    seeded: bool,
+    last_sr: u32,
+    last_low_db: f32,
+    last_mid_db: f32,
+    last_high_db: f32,
+}
+
+impl ClipDspState {
+    /// Initializes persistent filter coefficients and dynamics state for `sample_rate` and `dsp`.
+    pub fn new(sample_rate: u32, dsp: &ClipAudioDsp) -> Self {
+        let low = if sample_rate > 0 && dsp.low_db.is_finite() && dsp.low_db.abs() > 1e-3 {
+            StereoBiquad::new(BiquadCoeffs::low_shelf(120.0, sample_rate, dsp.low_db))
+        } else {
+            StereoBiquad::new(BiquadCoeffs::IDENTITY)
+        };
+        let mid = if sample_rate > 0 && dsp.mid_db.is_finite() && dsp.mid_db.abs() > 1e-3 {
+            StereoBiquad::new(BiquadCoeffs::peaking(1000.0, sample_rate, 1.0, dsp.mid_db))
+        } else {
+            StereoBiquad::new(BiquadCoeffs::IDENTITY)
+        };
+        let high = if sample_rate > 0 && dsp.high_db.is_finite() && dsp.high_db.abs() > 1e-3 {
+            StereoBiquad::new(BiquadCoeffs::high_shelf(8000.0, sample_rate, dsp.high_db))
+        } else {
+            StereoBiquad::new(BiquadCoeffs::IDENTITY)
+        };
+        Self {
+            low,
+            mid,
+            high,
+            env: 0.0,
+            gain: 1.0,
+            seeded: false,
+            last_sr: sample_rate,
+            last_low_db: dsp.low_db,
+            last_mid_db: dsp.mid_db,
+            last_high_db: dsp.high_db,
+        }
+    }
+
+    fn sync_coeffs(&mut self, sample_rate: u32, dsp: &ClipAudioDsp) {
+        let sr_changed = self.last_sr != sample_rate;
+        if sr_changed || self.last_low_db.to_bits() != dsp.low_db.to_bits() {
+            let coeffs = if dsp.low_db.is_finite() && dsp.low_db.abs() > 1e-3 {
+                BiquadCoeffs::low_shelf(120.0, sample_rate, dsp.low_db)
+            } else {
+                BiquadCoeffs::IDENTITY
+            };
+            self.low.set_coeffs(coeffs);
+            if sr_changed {
+                self.low.reset();
+            }
+            self.last_low_db = dsp.low_db;
+        }
+        if sr_changed || self.last_mid_db.to_bits() != dsp.mid_db.to_bits() {
+            let coeffs = if dsp.mid_db.is_finite() && dsp.mid_db.abs() > 1e-3 {
+                BiquadCoeffs::peaking(1000.0, sample_rate, 1.0, dsp.mid_db)
+            } else {
+                BiquadCoeffs::IDENTITY
+            };
+            self.mid.set_coeffs(coeffs);
+            if sr_changed {
+                self.mid.reset();
+            }
+            self.last_mid_db = dsp.mid_db;
+        }
+        if sr_changed || self.last_high_db.to_bits() != dsp.high_db.to_bits() {
+            let coeffs = if dsp.high_db.is_finite() && dsp.high_db.abs() > 1e-3 {
+                BiquadCoeffs::high_shelf(8000.0, sample_rate, dsp.high_db)
+            } else {
+                BiquadCoeffs::IDENTITY
+            };
+            self.high.set_coeffs(coeffs);
+            if sr_changed {
+                self.high.reset();
+            }
+            self.last_high_db = dsp.high_db;
+        }
+        self.last_sr = sample_rate;
+    }
+
+    /// Processes an interleaved stereo block in-place, preserving filter and dynamics state
+    /// across calls. Strictly RT-safe (zero heap allocations).
+    pub fn process_interleaved(&mut self, buf: &mut [f32], sample_rate: u32, dsp: &ClipAudioDsp) {
+        if buf.len() < 2 || sample_rate == 0 || dsp.is_default() {
+            return;
+        }
+        self.sync_coeffs(sample_rate, dsp);
+
+        if dsp.has_eq() {
+            if dsp.low_db.is_finite() && dsp.low_db.abs() > 1e-3 {
+                self.low.process_interleaved(buf);
+            }
+            if dsp.mid_db.is_finite() && dsp.mid_db.abs() > 1e-3 {
+                self.mid.process_interleaved(buf);
+            }
+            if dsp.high_db.is_finite() && dsp.high_db.abs() > 1e-3 {
+                self.high.process_interleaved(buf);
+            }
+        }
+
+        if dsp.has_dynamics() {
+            let sr = sample_rate as f64;
+            let env_attack = (-1.0 / (0.005 * sr).max(1e-6)).exp() as f32;
+            let env_release = (-1.0 / (0.060 * sr).max(1e-6)).exp() as f32;
+            let gr_attack = (-1.0 / (0.004 * sr).max(1e-6)).exp() as f32;
+            let gr_release = (-1.0 / (0.080 * sr).max(1e-6)).exp() as f32;
+
+            let gate_active = dsp.gate_threshold_db.is_finite() && dsp.gate_threshold_db > -79.9;
+            let gate_thresh = dsp.gate_threshold_db.clamp(-80.0, 0.0);
+
+            let comp_active = dsp.comp_ratio.is_finite()
+                && dsp.comp_ratio > 1.01
+                && dsp.comp_threshold_db.is_finite();
+            let comp_thresh = dsp.comp_threshold_db.clamp(-60.0, 0.0);
+            let comp_ratio = dsp.comp_ratio.clamp(1.0, 20.0);
+
+            if !gate_active && !comp_active {
+                return;
+            }
+
+            if !self.seeded {
+                self.env = sanitize(buf[0]).abs().max(sanitize(buf[1]).abs());
+                self.gain = 1.0;
+                self.seeded = true;
+            }
+
+            let mut env = self.env;
+            let mut gain = self.gain;
+
+            for frame in buf.as_chunks_mut::<2>().0 {
+                let l = sanitize(frame[0]);
+                let r = sanitize(frame[1]);
+                let peak = l.abs().max(r.abs());
+
+                let ec = if peak > env { env_attack } else { env_release };
+                env = flush_denormal(ec * env + (1.0 - ec) * peak);
+
+                let env_db = if env <= LINEAR_FLOOR {
+                    -120.0_f32
+                } else {
+                    20.0 * env.log10()
+                };
+
+                let gate_target = if gate_active {
+                    if env_db >= gate_thresh {
+                        1.0_f32
+                    } else if env_db <= gate_thresh - 6.0 {
+                        0.0_f32
+                    } else {
+                        let u = (env_db - (gate_thresh - 6.0)) / 6.0;
+                        u * u
+                    }
+                } else {
+                    1.0_f32
+                };
+
+                let comp_target = if comp_active && env_db > comp_thresh {
+                    let excess = env_db - comp_thresh;
+                    let reduced = comp_thresh + excess / comp_ratio;
+                    let gr_db = reduced - env_db;
+                    10.0_f32.powf(gr_db / 20.0)
+                } else {
+                    1.0_f32
+                };
+
+                let target_gain = (gate_target * comp_target).clamp(0.0, 1.0);
+                let gc = if target_gain < gain {
+                    gr_attack
+                } else {
+                    gr_release
+                };
+                gain = flush_denormal(gc * gain + (1.0 - gc) * target_gain).clamp(0.0, 1.0);
+
+                frame[0] = flush_denormal(l * gain);
+                frame[1] = flush_denormal(r * gain);
+            }
+
+            self.env = env;
+            self.gain = gain;
+        }
+    }
+}
+
+/// Applies stateless per-block clip-level 3-band EQ (if `dsp.has_eq()`) and Noise Gate +
+/// Compressor (if `dsp.has_dynamics()`) in-place on interleaved stereo samples.
+///
+/// Handles extreme sample rates safely by computing smoothing coefficients in `f64` and clamping
+/// denominator terms. For click-free consecutive streaming blocks, use [`ClipDspState`] instead.
 ///
 /// Strictly RT-safe: performs zero heap allocations.
 pub fn process_block_dsp(buf: &mut [f32], sample_rate: u32, dsp: &ClipAudioDsp) {
@@ -279,11 +500,11 @@ pub fn process_block_dsp(buf: &mut [f32], sample_rate: u32, dsp: &ClipAudioDsp) 
     }
 
     if dsp.has_dynamics() {
-        let sr = sample_rate as f32;
-        let env_attack = (-1.0 / (0.005 * sr)).exp();
-        let env_release = (-1.0 / (0.060 * sr)).exp();
-        let gr_attack = (-1.0 / (0.004 * sr)).exp();
-        let gr_release = (-1.0 / (0.080 * sr)).exp();
+        let sr = sample_rate as f64;
+        let env_attack = (-1.0 / (0.005 * sr).max(1e-6)).exp() as f32;
+        let env_release = (-1.0 / (0.060 * sr).max(1e-6)).exp() as f32;
+        let gr_attack = (-1.0 / (0.004 * sr).max(1e-6)).exp() as f32;
+        let gr_release = (-1.0 / (0.080 * sr).max(1e-6)).exp() as f32;
 
         let gate_active = dsp.gate_threshold_db.is_finite() && dsp.gate_threshold_db > -79.9;
         let gate_thresh = dsp.gate_threshold_db.clamp(-80.0, 0.0);

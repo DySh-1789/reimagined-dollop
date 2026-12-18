@@ -195,18 +195,23 @@ pub struct AiDialogState {
     pub last_loudness: Option<(ClipId, LoudnessStats)>,
     pub silence_cfg: SilenceConfig,
     pub detected_silences: Option<(ClipId, Vec<(Time, Time)>)>,
+    pub auto_cut_on_detect: bool,
     pub last_status: Option<String>,
     pub last_error: Option<String>,
     cancel_flag: Arc<AtomicBool>,
     audio_cancel_flag: Arc<AtomicBool>,
     download_cancel_flag: Arc<AtomicBool>,
     download_progress_bytes: Arc<AtomicU64>,
+    bin_install_cancel_flag: Arc<AtomicBool>,
+    bin_install_progress_bytes: Arc<AtomicU64>,
     result_rx: Option<Receiver<Result<Vec<CaptionCue>, String>>>,
     worker_handle: Option<std::thread::JoinHandle<()>>,
     audio_rx: Option<Receiver<Result<AudioJobResult, String>>>,
     audio_handle: Option<std::thread::JoinHandle<()>>,
     download_rx: Option<Receiver<Result<PathBuf, String>>>,
     download_handle: Option<std::thread::JoinHandle<()>>,
+    bin_install_rx: Option<Receiver<Result<PathBuf, String>>>,
+    bin_install_handle: Option<std::thread::JoinHandle<()>>,
     was_open: bool,
     cached_model_ready: bool,
 }
@@ -244,18 +249,23 @@ impl AiDialogState {
             last_loudness: None,
             silence_cfg: SilenceConfig::default(),
             detected_silences: None,
+            auto_cut_on_detect: false,
             last_status: None,
             last_error: None,
             cancel_flag: Arc::new(AtomicBool::new(false)),
             audio_cancel_flag: Arc::new(AtomicBool::new(false)),
             download_cancel_flag: Arc::new(AtomicBool::new(false)),
             download_progress_bytes: Arc::new(AtomicU64::new(0)),
+            bin_install_cancel_flag: Arc::new(AtomicBool::new(false)),
+            bin_install_progress_bytes: Arc::new(AtomicU64::new(0)),
             result_rx: None,
             worker_handle: None,
             audio_rx: None,
             audio_handle: None,
             download_rx: None,
             download_handle: None,
+            bin_install_rx: None,
+            bin_install_handle: None,
             was_open: false,
             cached_model_ready,
         }
@@ -277,6 +287,12 @@ impl AiDialogState {
             .is_some_and(|h| !h.is_finished())
     }
 
+    pub fn is_installing_bin(&self) -> bool {
+        self.bin_install_handle
+            .as_ref()
+            .is_some_and(|h| !h.is_finished())
+    }
+
     pub fn cancel_whisper_and_join(&mut self) {
         self.cancel_flag.store(true, Ordering::Release);
         self.result_rx = None;
@@ -288,6 +304,7 @@ impl AiDialogState {
     pub fn cancel_audio_and_join(&mut self) {
         self.audio_cancel_flag.store(true, Ordering::Release);
         self.audio_rx = None;
+        self.auto_cut_on_detect = false;
         if let Some(handle) = self.audio_handle.take() {
             let _ = handle.join();
         }
@@ -302,10 +319,20 @@ impl AiDialogState {
         self.download_progress_bytes.store(0, Ordering::Relaxed);
     }
 
+    pub fn cancel_bin_install_and_join(&mut self) {
+        self.bin_install_cancel_flag.store(true, Ordering::Release);
+        self.bin_install_rx = None;
+        if let Some(handle) = self.bin_install_handle.take() {
+            let _ = handle.join();
+        }
+        self.bin_install_progress_bytes.store(0, Ordering::Relaxed);
+    }
+
     pub fn cancel_and_join(&mut self) {
         self.cancel_whisper_and_join();
         self.cancel_audio_and_join();
         self.cancel_download_and_join();
+        self.cancel_bin_install_and_join();
     }
 
     pub fn reset_for_project(&mut self) {
@@ -313,6 +340,7 @@ impl AiDialogState {
         self.open = false;
         self.last_loudness = None;
         self.detected_silences = None;
+        self.auto_cut_on_detect = false;
         self.last_status = None;
         self.last_error = None;
     }
@@ -412,21 +440,47 @@ impl AiDialogState {
                     actions.push(AiDialogAction::Status(msg));
                 }
                 Ok(AudioJobResult::Silences { clip_id, intervals }) => {
-                    let count = intervals.len();
-                    let total_secs: f64 = intervals
-                        .iter()
-                        .map(|(s, e)| (*e - *s).as_secs_f64().max(0.0))
-                        .sum();
-                    self.detected_silences = Some((clip_id, intervals));
+                    let auto_cut = std::mem::take(&mut self.auto_cut_on_detect);
                     self.last_error = None;
-                    let msg = format!(
-                        "{}: {count} ({total_secs:.2}s)",
-                        lang.t("Detected silence intervals", "Найдено пауз тишины")
-                    );
-                    self.last_status = Some(msg.clone());
-                    actions.push(AiDialogAction::Status(msg));
+                    if auto_cut {
+                        self.detected_silences = None;
+                        if intervals.is_empty() {
+                            let msg = lang
+                                .t("No silences detected", "Пауз тишины не найдено")
+                                .to_string();
+                            self.last_status = Some(msg.clone());
+                            actions.push(AiDialogAction::Status(msg));
+                        } else {
+                            let count = intervals.len();
+                            let msg = match lang {
+                                Language::En => {
+                                    format!("Automatically cut {count} silence intervals")
+                                }
+                                Language::Ru => {
+                                    format!("Автоматически вырезано {count} пауз тишины")
+                                }
+                            };
+                            self.last_status = Some(msg.clone());
+                            actions.push(AiDialogAction::CutSilences { clip_id, intervals });
+                            actions.push(AiDialogAction::Status(msg));
+                        }
+                    } else {
+                        let count = intervals.len();
+                        let total_secs: f64 = intervals
+                            .iter()
+                            .map(|(s, e)| (*e - *s).as_secs_f64().max(0.0))
+                            .sum();
+                        self.detected_silences = Some((clip_id, intervals));
+                        let msg = format!(
+                            "{}: {count} ({total_secs:.2}s)",
+                            lang.t("Detected silence intervals", "Найдено пауз тишины")
+                        );
+                        self.last_status = Some(msg.clone());
+                        actions.push(AiDialogAction::Status(msg));
+                    }
                 }
                 Err(err) => {
+                    self.auto_cut_on_detect = false;
                     self.last_status = None;
                     self.last_error = Some(err.clone());
                     actions.push(AiDialogAction::Status(err));
@@ -481,6 +535,99 @@ impl AiDialogState {
                     self.last_error = Some(err.clone());
                     actions.push(AiDialogAction::Status(err));
                 }
+            }
+        }
+
+        // Poll background whisper-cli binary installer worker
+        let mut bin_install_res: Option<Result<PathBuf, String>> = None;
+        if let Some(rx) = &self.bin_install_rx
+            && let Ok(res) = rx.try_recv()
+        {
+            bin_install_res = Some(res);
+        }
+        if bin_install_res.is_none()
+            && self
+                .bin_install_handle
+                .as_ref()
+                .is_some_and(std::thread::JoinHandle::is_finished)
+        {
+            if let Some(handle) = self.bin_install_handle.take() {
+                let _ = handle.join();
+            }
+            if let Some(rx) = self.bin_install_rx.take()
+                && let Ok(res) = rx.try_recv()
+            {
+                bin_install_res = Some(res);
+            }
+        }
+        if let Some(res) = bin_install_res {
+            self.bin_install_rx = None;
+            if let Some(handle) = self.bin_install_handle.take() {
+                let _ = handle.join();
+            }
+            self.bin_install_progress_bytes.store(0, Ordering::Relaxed);
+            match res {
+                Ok(path) => {
+                    self.whisper_bin_path = path.to_string_lossy().into_owned();
+                    self.last_error = None;
+                    let msg = format!(
+                        "{}: {}",
+                        lang.t("whisper-cli installed", "whisper-cli установлен"),
+                        path.display()
+                    );
+                    self.last_status = Some(msg.clone());
+                    actions.push(AiDialogAction::Status(msg));
+                }
+                Err(err) => {
+                    self.last_status = None;
+                    self.last_error = Some(err.clone());
+                    actions.push(AiDialogAction::Status(err));
+                }
+            }
+        }
+    }
+
+    fn start_bin_install(&mut self, ctx: egui::Context, lang: Language) {
+        if self.is_installing_bin() {
+            return;
+        }
+        self.cancel_bin_install_and_join();
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let progress = Arc::new(AtomicU64::new(0));
+        self.bin_install_cancel_flag = Arc::clone(&cancel);
+        self.bin_install_progress_bytes = Arc::clone(&progress);
+
+        let (tx, rx) = bounded(1);
+        self.bin_install_rx = Some(rx);
+        self.last_error = None;
+        self.last_status = Some(
+            lang.t("Installing whisper-cli...", "Установка whisper-cli...")
+                .to_string(),
+        );
+
+        let spawn_res = std::thread::Builder::new()
+            .name("kadr-whisper-bin-install".to_string())
+            .spawn(move || {
+                let res = run_whisper_bin_install(&cancel, &progress, lang);
+                let _ = tx.send(res);
+                ctx.request_repaint();
+            });
+
+        match spawn_res {
+            Ok(handle) => {
+                self.bin_install_handle = Some(handle);
+            }
+            Err(e) => {
+                self.bin_install_rx = None;
+                self.last_status = None;
+                self.last_error = Some(format!(
+                    "{}: {e}",
+                    lang.t(
+                        "Failed to start whisper-cli installer thread",
+                        "Не удалось запустить поток установки whisper-cli"
+                    )
+                ));
             }
         }
     }
@@ -764,7 +911,8 @@ impl AiDialogState {
         let is_running = self.is_running();
         let audio_running = self.is_audio_running();
         let is_downloading = self.is_downloading();
-        if is_running || audio_running || is_downloading {
+        let is_installing_bin = self.is_installing_bin();
+        if is_running || audio_running || is_downloading || is_installing_bin {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
 
@@ -782,6 +930,8 @@ impl AiDialogState {
         let mut trigger_cancel = false;
         let mut trigger_download = false;
         let mut trigger_cancel_download = false;
+        let mut trigger_bin_install = false;
+        let mut trigger_cancel_bin_install = false;
         let mut trigger_loudness = false;
         let mut trigger_silence = false;
 
@@ -878,7 +1028,7 @@ impl AiDialogState {
                                 });
 
                             ui.add_space(4.0);
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 if audio_running {
                                     ui.spinner();
                                     ui.label(lang.t("Analyzing audio...", "Анализ аудио..."));
@@ -890,6 +1040,17 @@ impl AiDialogState {
                                         ))
                                         .clicked()
                                     {
+                                        self.auto_cut_on_detect = false;
+                                        trigger_silence = true;
+                                    }
+                                    if ui
+                                        .button(lang.t(
+                                            "Auto-Cut Silences (1-Click)",
+                                            "Авто-вырезка пауз (1 клик)",
+                                        ))
+                                        .clicked()
+                                    {
+                                        self.auto_cut_on_detect = true;
                                         trigger_silence = true;
                                     }
                                     if let Some((cid, ref intervals)) = self.detected_silences
@@ -1034,20 +1195,45 @@ impl AiDialogState {
                                     ui.end_row();
 
                                     ui.label("whisper-cli:");
-                                    ui.horizontal(|ui| {
-                                        ui.add(
-                                            egui::TextEdit::singleline(&mut self.whisper_bin_path)
-                                                .desired_width(210.0)
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.add_enabled_ui(!is_installing_bin, |ui| {
+                                            ui.add(
+                                                egui::TextEdit::singleline(
+                                                    &mut self.whisper_bin_path,
+                                                )
+                                                .desired_width(160.0)
                                                 .hint_text("whisper-cli"),
-                                        );
-                                        if ui.button(lang.t("Detect", "Найти")).clicked() {
-                                            self.whisper_bin_path = detect_whisper_binary();
-                                        }
-                                        if ui.button(lang.t("Browse...", "Обзор...")).clicked()
-                                            && let Some(p) = rfd::FileDialog::new().pick_file()
+                                            );
+                                            if ui.button(lang.t("Detect", "Найти")).clicked() {
+                                                self.whisper_bin_path = detect_whisper_binary();
+                                            }
+                                            if ui.button(lang.t("Browse...", "Обзор...")).clicked()
+                                                && let Some(p) = rfd::FileDialog::new().pick_file()
+                                            {
+                                                self.whisper_bin_path =
+                                                    p.to_string_lossy().into_owned();
+                                            }
+                                        });
+                                        if is_installing_bin {
+                                            ui.spinner();
+                                            let mb = self
+                                                .bin_install_progress_bytes
+                                                .load(Ordering::Relaxed)
+                                                as f64
+                                                / (1024.0 * 1024.0);
+                                            ui.label(format!("{mb:.1} MB"));
+                                            if ui.button(lang.t("Cancel", "Отмена")).clicked() {
+                                                trigger_cancel_bin_install = true;
+                                            }
+                                        } else if ui
+                                            .button(lang.t(
+                                                "Install whisper-cli",
+                                                "Установить whisper-cli",
+                                            ))
+                                            .on_hover_text(whisper_cli_windows_archive_url())
+                                            .clicked()
                                         {
-                                            self.whisper_bin_path =
-                                                p.to_string_lossy().into_owned();
+                                            trigger_bin_install = true;
                                         }
                                     });
                                     ui.end_row();
@@ -1130,7 +1316,7 @@ impl AiDialogState {
                                 }
                             } else if ui
                                 .add_enabled(
-                                    !is_downloading,
+                                    !is_downloading && !is_installing_bin,
                                     egui::Button::new(lang.t(
                                         "Generate Subtitles (Whisper)",
                                         "Сгенерировать субтитры (Whisper)",
@@ -1409,6 +1595,21 @@ impl AiDialogState {
             self.start_model_download(ctx.clone(), self.whisper_model, lang);
         }
 
+        if trigger_cancel_bin_install {
+            self.bin_install_cancel_flag.store(true, Ordering::Release);
+            self.last_status = Some(
+                lang.t(
+                    "Cancelling whisper-cli installation...",
+                    "Отмена установки whisper-cli...",
+                )
+                .to_string(),
+            );
+        }
+
+        if trigger_bin_install {
+            self.start_bin_install(ctx.clone(), lang);
+        }
+
         if trigger_loudness
             && let Some(target) = resolve_selected_audio_target(project, primary_selected)
         {
@@ -1557,6 +1758,53 @@ fn open_url_in_browser(url: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+pub fn default_whisper_bin_dir() -> PathBuf {
+    if cfg!(target_os = "windows") {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA")
+            && !local.is_empty()
+        {
+            return PathBuf::from(local).join("kadr").join("bin");
+        }
+        if let Some(profile) = std::env::var_os("USERPROFILE")
+            && !profile.is_empty()
+        {
+            return PathBuf::from(profile).join("kadr").join("bin");
+        }
+        return std::env::temp_dir().join("kadr_bin");
+    }
+    if cfg!(target_os = "macos") {
+        if let Some(home) = std::env::var_os("HOME")
+            && !home.is_empty()
+        {
+            return PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("kadr")
+                .join("bin");
+        }
+        return std::env::temp_dir().join("kadr_bin");
+    }
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME")
+        && !xdg.is_empty()
+    {
+        return PathBuf::from(xdg).join("kadr").join("bin");
+    }
+    if let Some(home) = std::env::var_os("HOME")
+        && !home.is_empty()
+    {
+        return PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("kadr")
+            .join("bin");
+    }
+    std::env::temp_dir().join("kadr_bin")
+}
+
+pub fn whisper_cli_windows_archive_url() -> &'static str {
+    "https://github.com/ggml-org/whisper.cpp/releases/latest/download/whisper-bin-x64.zip"
+}
+
 pub fn whisper_model_download_url(model: WhisperModel) -> String {
     format!(
         "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/{}",
@@ -1581,7 +1829,7 @@ fn detect_whisper_binary() -> String {
     };
 
     // Check kadr's own local bin folder first
-    let mut local_bin_dirs: Vec<PathBuf> = Vec::new();
+    let mut local_bin_dirs: Vec<PathBuf> = vec![default_whisper_bin_dir()];
     if cfg!(target_os = "windows") {
         if let Some(local) = std::env::var_os("LOCALAPPDATA")
             && !local.is_empty()
@@ -1987,6 +2235,332 @@ fn run_model_download(
     Ok(final_path)
 }
 
+fn find_whisper_exe_recursive(root: &Path) -> Option<PathBuf> {
+    let mut stack = vec![root.to_path_buf()];
+    let mut fallback: Option<PathBuf> = None;
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.is_file()
+                && let Some(name) = path.file_name().and_then(|n| n.to_str())
+            {
+                if name.eq_ignore_ascii_case("whisper-cli.exe") {
+                    return Some(path);
+                }
+                if fallback.is_none() && name.eq_ignore_ascii_case("whisper.exe") {
+                    fallback = Some(path);
+                }
+            }
+        }
+    }
+    fallback
+}
+
+fn run_whisper_bin_install(
+    cancel: &AtomicBool,
+    progress_bytes: &AtomicU64,
+    ui_lang: Language,
+) -> Result<PathBuf, String> {
+    if !cfg!(target_os = "windows") {
+        return Err(if cfg!(target_os = "macos") {
+            ui_lang
+                .t(
+                    "Auto-install is available on Windows. On macOS, run 'brew install whisper-cpp' or download from GitHub Releases below.",
+                    "Автоустановка доступна на Windows. На macOS выполните 'brew install whisper-cpp' или скачайте с GitHub Releases ниже.",
+                )
+                .to_string()
+        } else {
+            ui_lang
+                .t(
+                    "Auto-install is available on Windows. On Linux, build or download whisper.cpp from GitHub Releases below.",
+                    "Автоустановка доступна на Windows. На Linux соберите или скачайте whisper.cpp с GitHub Releases ниже.",
+                )
+                .to_string()
+        });
+    }
+
+    if cancel.load(Ordering::Acquire) {
+        return Err(ui_lang
+            .t(
+                "whisper-cli installation cancelled",
+                "Установка whisper-cli отменена",
+            )
+            .to_string());
+    }
+
+    static INSTALL_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = INSTALL_SEQ.fetch_add(1, Ordering::Relaxed);
+    let staging_dir =
+        std::env::temp_dir().join(format!("kadr_whisper_install_{}_{seq}", std::process::id()));
+    std::fs::create_dir_all(&staging_dir).map_err(|e| {
+        format!(
+            "{}: {e}",
+            ui_lang.t(
+                "Failed to create temporary staging directory",
+                "Не удалось создать временную папку для установки"
+            )
+        )
+    })?;
+    let _staging_guard = TempDirGuard(staging_dir.clone());
+
+    let part_path = staging_dir.join("whisper-bin-x64.zip.part");
+    let zip_path = staging_dir.join("whisper-bin-x64.zip");
+    let extract_dir = staging_dir.join("extracted");
+    let mut part_guard = PartFileGuard::new(part_path.clone());
+    let url = whisper_cli_windows_archive_url();
+
+    let mut curl_cmd = ProcessCommand::new("curl");
+    curl_cmd
+        .arg("-fL")
+        .arg("--connect-timeout")
+        .arg("20")
+        .arg("-sS")
+        .arg("-o")
+        .arg(&part_path)
+        .arg(url)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        curl_cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let raw_curl = match curl_cmd.spawn() {
+        Ok(c) => c,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Err(ui_lang
+                .t(
+                    "System 'curl' binary not found. Download whisper.cpp manually via GitHub Releases below.",
+                    "Системный 'curl' не найден. Скачайте whisper.cpp вручную по ссылке GitHub Releases ниже.",
+                )
+                .to_string());
+        }
+        Err(e) => {
+            return Err(format!(
+                "{}: {e}",
+                ui_lang.t("Failed to launch curl", "Не удалось запустить curl")
+            ));
+        }
+    };
+    let mut curl_child = ChildGuard::new(raw_curl);
+
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            curl_child.kill_and_wait();
+            return Err(ui_lang
+                .t(
+                    "whisper-cli installation cancelled",
+                    "Установка whisper-cli отменена",
+                )
+                .to_string());
+        }
+        if let Ok(meta) = std::fs::metadata(&part_path) {
+            progress_bytes.store(meta.len(), Ordering::Relaxed);
+        }
+        match curl_child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return Err(format!(
+                        "{} ({status})",
+                        ui_lang.t(
+                            "whisper-cli archive download failed (curl exited with error)",
+                            "Ошибка загрузки архива whisper-cli (curl завершился с ошибкой)"
+                        )
+                    ));
+                }
+                break;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(200)),
+            Err(e) => {
+                curl_child.kill_and_wait();
+                return Err(format!(
+                    "{}: {e}",
+                    ui_lang.t("Error waiting for curl", "Ошибка ожидания curl")
+                ));
+            }
+        }
+    }
+
+    let size = std::fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
+    if size == 0 {
+        return Err(ui_lang
+            .t(
+                "Downloaded whisper-cli archive is empty",
+                "Скачанный архив whisper-cli пуст",
+            )
+            .to_string());
+    }
+    progress_bytes.store(size, Ordering::Relaxed);
+
+    std::fs::rename(&part_path, &zip_path).map_err(|e| {
+        format!(
+            "{}: {e}",
+            ui_lang.t(
+                "Failed to prepare downloaded whisper-cli archive",
+                "Не удалось подготовить скачанный архив whisper-cli"
+            )
+        )
+    })?;
+    part_guard.disarm();
+
+    if cancel.load(Ordering::Acquire) {
+        return Err(ui_lang
+            .t(
+                "whisper-cli installation cancelled",
+                "Установка whisper-cli отменена",
+            )
+            .to_string());
+    }
+
+    std::fs::create_dir_all(&extract_dir).map_err(|e| {
+        format!(
+            "{}: {e}",
+            ui_lang.t(
+                "Failed to create extraction directory",
+                "Не удалось создать папку для распаковки"
+            )
+        )
+    })?;
+
+    let zip_ps = zip_path.to_string_lossy().replace('\'', "''");
+    let extract_ps = extract_dir.to_string_lossy().replace('\'', "''");
+    let ps_script =
+        format!("Expand-Archive -LiteralPath '{zip_ps}' -DestinationPath '{extract_ps}' -Force");
+
+    let mut ps_cmd = ProcessCommand::new("powershell");
+    ps_cmd
+        .arg("-NoProfile")
+        .arg("-NonInteractive")
+        .arg("-Command")
+        .arg(&ps_script)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        ps_cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let raw_ps = ps_cmd.spawn().map_err(|e| {
+        format!(
+            "{}: {e}",
+            ui_lang.t(
+                "Failed to launch PowerShell to extract whisper-cli archive",
+                "Не удалось запустить PowerShell для распаковки архива whisper-cli"
+            )
+        )
+    })?;
+    let mut ps_child = ChildGuard::new(raw_ps);
+
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            ps_child.kill_and_wait();
+            return Err(ui_lang
+                .t(
+                    "whisper-cli installation cancelled",
+                    "Установка whisper-cli отменена",
+                )
+                .to_string());
+        }
+        match ps_child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return Err(format!(
+                        "{} ({status})",
+                        ui_lang.t(
+                            "Failed to extract whisper-cli archive",
+                            "Не удалось распаковать архив whisper-cli"
+                        )
+                    ));
+                }
+                break;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+            Err(e) => {
+                ps_child.kill_and_wait();
+                return Err(format!(
+                    "{}: {e}",
+                    ui_lang.t(
+                        "Error waiting for archive extraction",
+                        "Ошибка ожидания распаковки архива"
+                    )
+                ));
+            }
+        }
+    }
+
+    let exe_src = find_whisper_exe_recursive(&extract_dir).ok_or_else(|| {
+        ui_lang
+            .t(
+                "whisper-cli.exe was not found inside the downloaded archive",
+                "whisper-cli.exe не найден в скачанном архиве",
+            )
+            .to_string()
+    })?;
+
+    let bin_dir = default_whisper_bin_dir();
+    std::fs::create_dir_all(&bin_dir).map_err(|e| {
+        format!(
+            "{}: {e}",
+            ui_lang.t(
+                "Failed to create whisper-cli bin directory",
+                "Не удалось создать папку bin для whisper-cli"
+            )
+        )
+    })?;
+
+    let exe_name = exe_src
+        .file_name()
+        .map(std::ffi::OsStr::to_os_string)
+        .unwrap_or_else(|| std::ffi::OsString::from("whisper-cli.exe"));
+    let exe_dst = bin_dir.join(&exe_name);
+
+    std::fs::copy(&exe_src, &exe_dst).map_err(|e| {
+        format!(
+            "{}: {e}",
+            ui_lang.t(
+                "Failed to copy whisper-cli executable",
+                "Не удалось скопировать исполняемый файл whisper-cli"
+            )
+        )
+    })?;
+
+    if let Some(src_parent) = exe_src.parent()
+        && let Ok(entries) = std::fs::read_dir(src_parent)
+    {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file()
+                && path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("dll"))
+                && let Some(name) = path.file_name()
+            {
+                std::fs::copy(&path, bin_dir.join(name)).map_err(|e| {
+                    format!(
+                        "{}: {e}",
+                        ui_lang.t(
+                            "Failed to copy whisper-cli DLL",
+                            "Не удалось скопировать DLL для whisper-cli"
+                        )
+                    )
+                })?;
+            }
+        }
+    }
+
+    Ok(exe_dst)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2021,5 +2595,19 @@ mod tests {
         let dir = default_whisper_models_dir();
         assert!(!dir.as_os_str().is_empty());
         assert!(dir.components().next().is_some());
+    }
+
+    #[test]
+    fn default_whisper_bin_dir_is_non_empty() {
+        let dir = default_whisper_bin_dir();
+        assert!(!dir.as_os_str().is_empty());
+        assert!(dir.components().next().is_some());
+    }
+
+    #[test]
+    fn whisper_cli_windows_archive_url_uses_github_releases() {
+        let url = whisper_cli_windows_archive_url();
+        assert!(url.starts_with("https://github.com/ggml-org/whisper.cpp/releases/"));
+        assert!(url.ends_with(".zip"));
     }
 }

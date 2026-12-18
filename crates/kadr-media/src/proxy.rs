@@ -360,6 +360,32 @@ fn open_proxy_cpu_decoder(params: codec::Parameters) -> Result<codec::decoder::V
     Ok(dec_ctx.decoder().video()?)
 }
 
+struct TempFileGuard {
+    path: PathBuf,
+    active: bool,
+}
+
+impl TempFileGuard {
+    fn new(path: &Path) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            active: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
 enum TranscodeOutcome {
     Done,
     RetryCpu,
@@ -382,6 +408,7 @@ fn transcode_proxy_video<F>(
 where
     F: FnMut(f32),
 {
+    let mut tmp_guard = TempFileGuard::new(out_path);
     match transcode_proxy_video_once(
         src_path,
         stream_index,
@@ -395,7 +422,10 @@ where
         cancel,
         on_progress,
     )? {
-        TranscodeOutcome::Done => Ok(()),
+        TranscodeOutcome::Done => {
+            tmp_guard.disarm();
+            Ok(())
+        }
         TranscodeOutcome::RetryCpu => {
             if cancel.load(Ordering::Acquire) {
                 return Err(MediaError::Cancelled);
@@ -416,7 +446,10 @@ where
                 cancel,
                 on_progress,
             )? {
-                TranscodeOutcome::Done => Ok(()),
+                TranscodeOutcome::Done => {
+                    tmp_guard.disarm();
+                    Ok(())
+                }
                 TranscodeOutcome::RetryCpu => Err(MediaError::FrameNotFound),
             }
         }
@@ -623,17 +656,43 @@ where
     let mut out_pkt = Packet::empty();
     let mut base_origin: Option<kadr_core::Time> = None;
     let mut last_enc_pts: Option<i64> = None;
+    let mut last_out_pts: Option<i64> = None;
+    let mut last_out_dts: Option<i64> = None;
     let mut frames_done: u64 = 0;
 
-    let drain_enc = |enc: &mut encoder::Video,
-                     octx: &mut format::context::Output,
-                     out_pkt: &mut Packet|
+    let mut drain_enc = |enc: &mut encoder::Video,
+                         octx: &mut format::context::Output,
+                         out_pkt: &mut Packet|
      -> Result<(), MediaError> {
         loop {
             match enc.receive_packet(out_pkt) {
                 Ok(()) => {
                     out_pkt.set_stream(out_stream_idx);
                     out_pkt.rescale_ts(enc_tb, out_tb);
+                    if let Some(dts) = out_pkt.dts() {
+                        let dts = match last_out_dts {
+                            Some(prev) if dts <= prev => prev.saturating_add(1),
+                            _ => dts,
+                        };
+                        out_pkt.set_dts(Some(dts));
+                        last_out_dts = Some(dts);
+                    }
+                    if let Some(pts) = out_pkt.pts() {
+                        let mut pts = match last_out_pts {
+                            Some(prev) if pts <= prev => prev.saturating_add(1),
+                            _ => pts,
+                        };
+                        if let Some(dts) = out_pkt.dts()
+                            && pts < dts
+                        {
+                            pts = dts;
+                        }
+                        out_pkt.set_pts(Some(pts));
+                        last_out_pts = Some(pts);
+                    }
+                    if out_pkt.duration() <= 0 {
+                        out_pkt.set_duration(1);
+                    }
                     out_pkt.write_interleaved(octx)?;
                 }
                 Err(ffmpeg_next::Error::Other { errno }) if errno == ffmpeg_next::error::EAGAIN => {
@@ -658,7 +717,12 @@ where
                                scaled_frame: &mut frame::Video,
                                v_encoder: &mut encoder::Video,
                                octx: &mut format::context::Output,
-                               out_pkt: &mut Packet|
+                               out_pkt: &mut Packet,
+                               drain_enc: &mut dyn FnMut(
+        &mut encoder::Video,
+        &mut format::context::Output,
+        &mut Packet,
+    ) -> Result<(), MediaError>|
      -> Result<(), MediaError> {
         let fw = ff_frame.width();
         let fh = ff_frame.height();
@@ -755,38 +819,51 @@ where
         if pkt.stream() != stream_index {
             continue;
         }
-        if decoder.send_packet(&pkt).is_err() {
-            continue;
+        let mut sent = false;
+        match decoder.send_packet(&pkt) {
+            Ok(()) => sent = true,
+            Err(ffmpeg_next::Error::Other { errno }) if errno == ffmpeg_next::error::EAGAIN => {}
+            Err(_) => continue,
         }
-        while decoder.receive_frame(&mut ff_frame).is_ok() {
-            if cancel.load(Ordering::Acquire) {
-                return Err(MediaError::Cancelled);
-            }
-            let frame_to_encode = if let Some(hw) = &hw_dec_state {
-                match crate::hw_decode::transfer_if_hw_frame(
-                    &ff_frame,
-                    &mut sw_transfer_frame,
-                    hw.hw_pix_fmt,
-                ) {
-                    Ok(true) => &sw_transfer_frame,
-                    Ok(false) => &ff_frame,
-                    Err(_) => {
-                        crate::hw_decode::invalidate_shared_hw_device(hw.backend);
-                        hw_transfer_err = true;
-                        break;
-                    }
+        for attempt in 0..2 {
+            while decoder.receive_frame(&mut ff_frame).is_ok() {
+                if cancel.load(Ordering::Acquire) {
+                    return Err(MediaError::Cancelled);
                 }
-            } else {
-                &ff_frame
-            };
-            process_decoded(
-                frame_to_encode,
-                &mut scaler,
-                &mut scaled_frame,
-                &mut v_encoder,
-                &mut octx,
-                &mut out_pkt,
-            )?;
+                let frame_to_encode = if let Some(hw) = &hw_dec_state {
+                    match crate::hw_decode::transfer_if_hw_frame(
+                        &ff_frame,
+                        &mut sw_transfer_frame,
+                        hw.hw_pix_fmt,
+                    ) {
+                        Ok(true) => &sw_transfer_frame,
+                        Ok(false) => &ff_frame,
+                        Err(_) => {
+                            crate::hw_decode::invalidate_shared_hw_device(hw.backend);
+                            hw_transfer_err = true;
+                            break;
+                        }
+                    }
+                } else {
+                    &ff_frame
+                };
+                process_decoded(
+                    frame_to_encode,
+                    &mut scaler,
+                    &mut scaled_frame,
+                    &mut v_encoder,
+                    &mut octx,
+                    &mut out_pkt,
+                    &mut drain_enc,
+                )?;
+            }
+            if hw_transfer_err || sent || attempt == 1 {
+                break;
+            }
+            match decoder.send_packet(&pkt) {
+                Ok(()) => sent = true,
+                Err(_) => break,
+            }
         }
         if hw_transfer_err {
             break;
@@ -823,6 +900,7 @@ where
                 &mut v_encoder,
                 &mut octx,
                 &mut out_pkt,
+                &mut drain_enc,
             )?;
         }
     }

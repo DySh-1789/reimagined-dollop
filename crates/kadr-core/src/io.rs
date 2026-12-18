@@ -146,7 +146,7 @@ pub fn migrate_ron(input: &str) -> Result<Project, IoError> {
     let parsed = match ron::from_str::<Project>(input) {
         Ok(proj) => proj,
         Err(err) => {
-            if let Some(rest) = input.trim_start().strip_prefix('(') {
+            if let Some(rest) = strip_leading_ron_trivia(input).strip_prefix('(') {
                 let patched = format!("(\n    version: 0,\n{rest}");
                 ron::from_str::<Project>(&patched).map_err(|_| IoError::Deserialize(err))?
             } else {
@@ -170,6 +170,20 @@ fn apply_migrations(mut proj: Project) -> Result<Project, IoError> {
         proj = step(proj)?;
     }
     Ok(proj)
+}
+
+fn strip_leading_ron_trivia(mut s: &str) -> &str {
+    loop {
+        let trimmed = s.trim_start();
+        if let Some(after_comment) = trimmed.strip_prefix("//") {
+            match after_comment.find('\n') {
+                Some(pos) => s = &after_comment[pos + 1..],
+                None => return "",
+            }
+        } else {
+            return trimmed;
+        }
+    }
 }
 
 fn migrate_v0_to_v1(mut proj: Project) -> Result<Project, IoError> {
@@ -209,7 +223,11 @@ where
     let mut last_err = None;
     for attempt in 0..5 {
         match std::fs::rename(&tmp, dest) {
-            Ok(()) => return Ok(()),
+            Ok(()) => {
+                #[cfg(unix)]
+                sync_parent_dir(dest);
+                return Ok(());
+            }
             Err(e) => {
                 let retryable = e.kind() == std::io::ErrorKind::PermissionDenied;
                 last_err = Some(e);
@@ -222,6 +240,14 @@ where
     }
     let _ = std::fs::remove_file(&tmp);
     Err(last_err.unwrap_or_else(|| std::io::Error::other("atomic rename failed")))
+}
+
+#[cfg(unix)]
+fn sync_parent_dir(dest: &Path) {
+    let parent = effective_base_dir(dest);
+    if let Ok(dir) = std::fs::File::open(parent) {
+        let _ = dir.sync_all();
+    }
 }
 
 fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {

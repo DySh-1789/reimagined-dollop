@@ -20,7 +20,10 @@ pub(crate) fn atomic_write_bytes(dest: &Path, bytes: &[u8]) -> std::io::Result<(
     let mut tmp_os = dest.as_os_str().to_os_string();
     tmp_os.push(format!(".{pid}.{seq}.tmp"));
     let tmp = PathBuf::from(tmp_os);
-    if let Err(e) = std::fs::File::create(&tmp).and_then(|mut f| f.write_all(bytes)) {
+    if let Err(e) = std::fs::File::create(&tmp).and_then(|mut f| {
+        f.write_all(bytes)?;
+        f.sync_all()
+    }) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
@@ -81,10 +84,13 @@ impl PtsIndex {
         let mut out = Vec::with_capacity(PTS_HEADER_LEN + self.entries.len() * PTS_ENTRY_LEN);
         out.extend_from_slice(PTS_CACHE_MAGIC);
         out.extend_from_slice(&PTS_CACHE_VERSION.to_le_bytes());
-        out.extend_from_slice(&(self.stream_index as u32).to_le_bytes());
+        let stream_index = u32::try_from(self.stream_index).expect("stream_index exceeds u32::MAX");
+        let entry_count =
+            u32::try_from(self.entries.len()).expect("pts entry count exceeds u32::MAX");
+        out.extend_from_slice(&stream_index.to_le_bytes());
         out.push(u8::from(self.is_vfr));
         out.extend_from_slice(&[0u8; 3]);
-        out.extend_from_slice(&(self.entries.len() as u32).to_le_bytes());
+        out.extend_from_slice(&entry_count.to_le_bytes());
         out.extend_from_slice(&self.pts_offset.0.to_le_bytes());
         for e in &self.entries {
             out.extend_from_slice(&e.pts.0.to_le_bytes());
@@ -114,8 +120,15 @@ impl PtsIndex {
         }
         let mut entries = Vec::with_capacity(count);
         let mut pos = PTS_HEADER_LEN;
+        let mut prev_pts: Option<i64> = None;
         for _ in 0..count {
             let pts = i64::from_le_bytes(bytes[pos..pos + 8].try_into().ok()?);
+            if let Some(prev) = prev_pts
+                && pts < prev
+            {
+                return None;
+            }
+            prev_pts = Some(pts);
             let is_keyframe = bytes[pos + 8] != 0;
             entries.push(PtsEntry {
                 pts: Time(pts),

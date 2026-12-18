@@ -4,6 +4,7 @@ use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::ptr;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Active video hardware decoding backend (or CPU software fallback).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -85,6 +86,7 @@ impl Drop for SharedHwDevice {
 }
 
 static HW_DEVICE_CACHE: OnceLock<Mutex<HashMap<HwDecodeBackend, SharedHwDevice>>> = OnceLock::new();
+static HW_DEVICE_GEN: AtomicU64 = AtomicU64::new(0);
 
 fn acquire_shared_hw_device(backend: HwDecodeBackend) -> Option<*mut ffi::AVBufferRef> {
     let hw_type = backend.to_ffmpeg_type()?;
@@ -101,6 +103,7 @@ fn acquire_shared_hw_device(backend: HwDecodeBackend) -> Option<*mut ffi::AVBuff
 
     // Slow path: initialize the driver device OUTSIDE the global mutex so concurrent decoder
     // opens are not blocked for 50–300 ms during D3D11/CUDA/VAAPI initialization.
+    let gen_before = HW_DEVICE_GEN.load(Ordering::Acquire);
     let mut dev_ctx: *mut ffi::AVBufferRef = ptr::null_mut();
     let rc = unsafe {
         ffi::av_hwdevice_ctx_create(&mut dev_ctx, hw_type, ptr::null(), ptr::null_mut(), 0)
@@ -115,6 +118,13 @@ fn acquire_shared_hw_device(backend: HwDecodeBackend) -> Option<*mut ffi::AVBuff
     }
 
     let mut map = cache.lock();
+    if HW_DEVICE_GEN.load(Ordering::Acquire) != gen_before {
+        // An invalidation happened while we were creating this device; discard it.
+        unsafe {
+            ffi::av_buffer_unref(&mut dev_ctx);
+        }
+        return None;
+    }
     if let Some(existing) = map.get(&backend) {
         // Another thread populated the cache while we were initializing; keep theirs and free ours.
         let r = unsafe { ffi::av_buffer_ref(existing.0) };
@@ -133,13 +143,19 @@ fn acquire_shared_hw_device(backend: HwDecodeBackend) -> Option<*mut ffi::AVBuff
 /// subsequent decoders re-initialize a healthy device instead of reusing a poisoned context.
 pub(crate) fn invalidate_shared_hw_device(backend: HwDecodeBackend) {
     if let Some(cache) = HW_DEVICE_CACHE.get() {
-        let removed = cache.lock().remove(&backend);
+        let removed = {
+            let mut map = cache.lock();
+            HW_DEVICE_GEN.fetch_add(1, Ordering::Release);
+            map.remove(&backend)
+        };
         if removed.is_some() {
             tracing::warn!(
                 "invalidated cached HW decode device for {} after runtime failure",
                 backend.label()
             );
         }
+    } else {
+        HW_DEVICE_GEN.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -252,6 +268,9 @@ pub(crate) fn try_attach_hw_device(
         let encoded_fmt = ((hw_pix_fmt as std::ffi::c_int as isize) + 1) as usize;
         unsafe {
             let avctx = ctx.as_mut_ptr();
+            if !(*avctx).hw_device_ctx.is_null() {
+                ffi::av_buffer_unref(&mut (*avctx).hw_device_ctx);
+            }
             (*avctx).hw_device_ctx = dev_ref;
             (*avctx).opaque = std::ptr::without_provenance_mut(encoded_fmt);
             (*avctx).get_format = Some(hw_get_format);
@@ -318,6 +337,7 @@ pub(crate) fn transfer_if_hw_frame(
         }
         let copy_rc = ffi::av_frame_copy_props(sw_ptr, src_ptr);
         if copy_rc < 0 {
+            ffi::av_frame_unref(sw_ptr);
             return Err(copy_rc);
         }
     }

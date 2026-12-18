@@ -79,7 +79,10 @@ impl PlaybackEngine {
 
     pub(super) fn clear_workers_async(&mut self) {
         let drained: Vec<(MediaId, (VideoDecoderWorker, Instant))> = self.workers.drain().collect();
-        for (_id, (w, _)) in drained {
+        for (id, (w, _)) in drained {
+            if let Some(idx) = w.pts_index() {
+                self.pts_indexes.insert(id, idx);
+            }
             // Cancel every evicted worker immediately before handing it to the sequential reaper
             // so in-flight decodes stop touching FrameCache right away.
             w.cancel();
@@ -100,9 +103,14 @@ impl PlaybackEngine {
             .collect();
         for id in to_remove {
             if let Some((w, _)) = self.workers.remove(&id) {
+                if let Some(idx) = w.pts_index() {
+                    self.pts_indexes.insert(id, idx);
+                }
                 w.cancel();
                 if let Some(tx) = &self.reaper_tx {
                     let _ = tx.send(w);
+                } else {
+                    drop(w);
                 }
             }
         }
@@ -533,7 +541,7 @@ impl PlaybackEngine {
         // Skip audio chunk prefetch while scrubbing or shuttling at non-1x rates (audio is muted
         // when rate != 1.0), avoiding unnecessary CPU/RAM churn on fast shuttle.
         let is_non_unity_shuttle =
-            matches!(self.state, PlaybackState::Playing { rate } if (rate - 1.0).abs() >= 0.01);
+            matches!(self.state, PlaybackState::Playing { rate } if (rate - 1.0).abs() >= 1e-4);
         if !matches!(self.state, PlaybackState::Scrubbing) && !is_non_unity_shuttle {
             self.prefetch_audio_around(&proj, t);
         }
@@ -607,7 +615,7 @@ impl PlaybackEngine {
                 ActiveVideoSource::Single { clip, source_time } => {
                     if let Some((rc, is_image, video_dims)) = resolve_clip(clip, source_time) {
                         hash = hash.wrapping_mul(1315423911) ^ (rc.frame.pts.0 as u64);
-                        hash = hash.rotate_left(7) ^ (Arc::as_ptr(&rc.frame) as usize as u64);
+                        hash = hash_frame_identity(hash, &rc.frame);
                         hash = hash_clip_visuals(hash, &rc);
                         let frame_w = rc.frame.width;
                         let frame_h = rc.frame.height;
@@ -666,9 +674,8 @@ impl PlaybackEngine {
                                 ^ (r.frame.pts.0 as u64).rotate_left(13)
                                 ^ f32_canonical_bits(progress)
                                 ^ (kind.to_u32() as u64).rotate_left(29);
-                            hash = hash.rotate_left(7)
-                                ^ (Arc::as_ptr(&l.frame) as usize as u64)
-                                ^ (Arc::as_ptr(&r.frame) as usize as u64).rotate_left(3);
+                            hash = hash_frame_identity(hash, &l.frame);
+                            hash = hash_frame_identity(hash.rotate_left(3), &r.frame);
                             hash = hash_clip_visuals(hash, &l);
                             hash = hash_clip_visuals(hash, &r);
                             layers.push(ResolvedLayer::Transition {
@@ -681,14 +688,14 @@ impl PlaybackEngine {
                         (Some((l, _, _)), None) => {
                             hash =
                                 hash.wrapping_mul(1315423911) ^ (l.frame.pts.0 as u64) ^ 0x1111_u64;
-                            hash = hash.rotate_left(7) ^ (Arc::as_ptr(&l.frame) as usize as u64);
+                            hash = hash_frame_identity(hash, &l.frame);
                             hash = hash_clip_visuals(hash, &l);
                             layers.push(ResolvedLayer::Single(l));
                         }
                         (None, Some((r, _, _))) => {
                             hash =
                                 hash.wrapping_mul(1315423911) ^ (r.frame.pts.0 as u64) ^ 0x2222_u64;
-                            hash = hash.rotate_left(7) ^ (Arc::as_ptr(&r.frame) as usize as u64);
+                            hash = hash_frame_identity(hash, &r.frame);
                             hash = hash_clip_visuals(hash, &r);
                             layers.push(ResolvedLayer::Single(r));
                         }
@@ -705,6 +712,19 @@ impl PlaybackEngine {
             content_hash: hash,
         }
     }
+}
+
+#[inline]
+fn hash_frame_identity(mut hash: u64, frame: &kadr_core::VideoFrame) -> u64 {
+    let fmt_tag: u64 = match frame.format {
+        kadr_core::PixelFormat::Yuv420p => 0,
+        kadr_core::PixelFormat::Nv12 => 1,
+        kadr_core::PixelFormat::Rgba8 => 2,
+    };
+    hash = hash.rotate_left(7) ^ frame.frame_id;
+    hash = hash.rotate_left(7) ^ (((frame.width as u64) << 32) | (frame.height as u64));
+    hash = hash.rotate_left(7) ^ fmt_tag;
+    hash
 }
 
 fn is_opaque_fullscreen_rect(

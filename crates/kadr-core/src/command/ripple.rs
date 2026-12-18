@@ -63,7 +63,7 @@ impl Command for RippleDelete {
                 let mut s = Time::ZERO;
                 for &(rem_start, rem_dur) in &removed_spans {
                     if c.timeline_start >= rem_start {
-                        s += rem_dur;
+                        s = s.saturating_add(rem_dur);
                     }
                 }
                 shifts.insert(c.id, s);
@@ -240,19 +240,33 @@ impl Command for RippleTrim {
                         }
                         TrimEdge::Left => {
                             let speed = c.speed;
-                            c.source_in += self.delta.scale(speed);
+                            let prev_source_in = c.source_in;
+                            c.source_in = prev_source_in.saturating_add(self.delta.scale(speed));
                             c.duration -= self.delta;
+                            let mut clamped = false;
                             if let Some(asset) = project.media.get(c.source)
                                 && !asset.is_image
                                 && c.source_end() > asset.duration
                             {
                                 let max_in = asset.duration.saturating_sub(c.duration.scale(speed));
-                                c.source_in = c.source_in.min(max_in);
+                                if c.source_in > max_in {
+                                    c.source_in = max_in;
+                                    clamped = true;
+                                }
                             }
-                            c.keyframes.shift_on_left_trim(self.delta);
+                            let actual_delta = if clamped && speed.num > 0 && speed.den > 0 {
+                                let src_delta =
+                                    (c.source_in.0 as i128) - (prev_source_in.0 as i128);
+                                let tl_delta =
+                                    (src_delta * (speed.den as i128)) / (speed.num as i128);
+                                Time(tl_delta.clamp(i64::MIN as i128, i64::MAX as i128) as i64)
+                            } else {
+                                self.delta
+                            };
+                            c.keyframes.shift_on_left_trim(actual_delta);
                         }
                     }
-                    cumulative += shift_per_target;
+                    cumulative = cumulative.saturating_add(shift_per_target);
                 } else if cumulative != Time::ZERO {
                     shifts.insert(c.id, cumulative);
                 }
@@ -308,7 +322,7 @@ impl Command for RippleTrim {
                     for c in &trk.clips {
                         let cur = shifts.get(&c.id).copied().unwrap_or(Time::ZERO);
                         let min_start = prev_new_end;
-                        let candidate = c.timeline_start + cur;
+                        let candidate = c.timeline_start.saturating_add(cur);
                         let clamped = if candidate < min_start {
                             Time((min_start - c.timeline_start).0.min(0))
                         } else {
@@ -318,7 +332,10 @@ impl Command for RippleTrim {
                             shifts.insert(c.id, clamped);
                             changed = true;
                         }
-                        prev_new_end = (c.timeline_start + clamped) + c.duration;
+                        prev_new_end = c
+                            .timeline_start
+                            .saturating_add(clamped)
+                            .saturating_add(c.duration);
                     }
                 }
                 if !self.unlinked {
@@ -375,7 +392,7 @@ impl Command for RippleTrim {
                     let mut prev_new_end = Time::ZERO;
                     for c in &trk.clips {
                         let mut cur = shifts.get(&c.id).copied().unwrap_or(Time::ZERO);
-                        let new_start = c.timeline_start + cur;
+                        let new_start = c.timeline_start.saturating_add(cur);
                         if new_start < prev_new_end {
                             if trk.locked {
                                 locked_track = Some(trk.id);
@@ -385,7 +402,10 @@ impl Command for RippleTrim {
                             shifts.insert(c.id, cur);
                             changed = true;
                         }
-                        prev_new_end = (c.timeline_start + cur) + c.duration;
+                        prev_new_end = c
+                            .timeline_start
+                            .saturating_add(cur)
+                            .saturating_add(c.duration);
                     }
                     if locked_track.is_some() {
                         break;
@@ -405,7 +425,7 @@ impl Command for RippleTrim {
                 if let Some(&s) = shifts.get(&c.id)
                     && s != Time::ZERO
                 {
-                    c.timeline_start += s;
+                    c.timeline_start = c.timeline_start.saturating_add(s);
                     track_touched = true;
                 }
             }

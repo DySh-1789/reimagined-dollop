@@ -2,6 +2,8 @@ use super::AppAction;
 use crate::i18n::Language;
 use crate::theme;
 use egui::{Color32, RichText};
+use kadr_core::captions::CaptionStyle;
+use kadr_core::lut::{CinemaLutPreset, LutGradeParams, parse_cube_lut};
 use kadr_core::{
     BlendMode, Clip, ClipAudioDsp, ClipId, ClipPropsSnapshot, ColorPreset, Easing, KeyframeParam,
     LinkClips, Project, Rational, RemoveTransition, SetClipProps, SetTransitionDuration,
@@ -82,6 +84,84 @@ const fn easing_from_u8(v: u8) -> Easing {
         4 => Easing::Hold,
         _ => Easing::Linear,
     }
+}
+
+/// Computes the uniform scale factor (`>= 1.0`, clamped to `1.0..=8.0`) needed
+/// for a clip of size `(src_w, src_h)` (with optional 90/270-degree base rotation)
+/// to completely fill a `(seq_w, seq_h)` sequence frame with zero black bars.
+pub fn compute_cover_scale(
+    seq_w: u32,
+    seq_h: u32,
+    src_w: u32,
+    src_h: u32,
+    base_rotation_deg: i16,
+) -> f32 {
+    if seq_w == 0 || seq_h == 0 || src_w == 0 || src_h == 0 {
+        return 1.0;
+    }
+    let rotated = base_rotation_deg.rem_euclid(180) == 90;
+    let (eff_w, eff_h) = if rotated {
+        (src_h, src_w)
+    } else {
+        (src_w, src_h)
+    };
+    let seq_ar = seq_w as f32 / seq_h as f32;
+    let src_ar = eff_w as f32 / eff_h as f32;
+    let ratio = if src_ar >= seq_ar {
+        src_ar / seq_ar
+    } else {
+        seq_ar / src_ar
+    };
+    ratio.clamp(1.0, 8.0)
+}
+
+fn apply_lut_grade(clip: &Clip, grade: LutGradeParams, actions: &mut Vec<AppAction>) {
+    actions.push(AppAction::ApplyLutGrade {
+        clip_id: clip.id,
+        grade,
+    });
+}
+
+fn show_caption_style_card(
+    ui: &mut egui::Ui,
+    project: &Project,
+    lang: Language,
+    actions: &mut Vec<AppAction>,
+) {
+    if project.timeline.captions.is_empty() {
+        return;
+    }
+    let mut style = project.timeline.caption_style;
+    let current_lbl = lang.t_str(style.label(), style.label_ru());
+    theme::section_card(
+        ui,
+        lang.t(
+            "Caption Style (Shorts/Reels)",
+            "Стиль субтитров (Shorts/Reels)",
+        ),
+        false,
+        None,
+        |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(lang.t("Style:", "Стиль:"))
+                        .size(11.0)
+                        .color(theme::TEXT_MUTED),
+                );
+                egui::ComboBox::from_id_salt("insp_caption_style")
+                    .selected_text(current_lbl)
+                    .width(150.0)
+                    .show_ui(ui, |ui| {
+                        for &preset in CaptionStyle::ALL {
+                            let lbl = lang.t_str(preset.label(), preset.label_ru());
+                            if ui.selectable_value(&mut style, preset, lbl).changed() {
+                                actions.push(AppAction::SetCaptionStyle(style));
+                            }
+                        }
+                    });
+            });
+        },
+    );
 }
 
 /// Slider with double-click-to-reset support.
@@ -467,6 +547,7 @@ fn show_title_inspector(
             },
         );
         let _ = reset;
+        show_caption_style_card(ui, project, lang, actions);
     });
 
     if changed {
@@ -597,6 +678,10 @@ pub fn show(
                 .color(theme::TEXT_MUTED),
             );
         });
+        if !project.timeline.captions.is_empty() {
+            ui.add_space(10.0);
+            show_caption_style_card(ui, project, lang, actions);
+        }
         return;
     }
 
@@ -808,7 +893,7 @@ pub fn show(
                         local_t,
                         default_easing,
                         &mut transform.scale_x,
-                        0.1..=3.0,
+                        0.1..=8.0,
                         1.0,
                         lang.t("Scale X", "Масштаб X"),
                         lang,
@@ -821,7 +906,7 @@ pub fn show(
                         local_t,
                         default_easing,
                         &mut transform.scale_y,
-                        0.1..=3.0,
+                        0.1..=8.0,
                         1.0,
                         lang.t("Scale Y", "Масштаб Y"),
                         lang,
@@ -873,6 +958,69 @@ pub fn show(
                                 }
                             });
                     });
+                    ui.add_space(6.0);
+                    let (src_w, src_h, src_rot) = project
+                        .media
+                        .get(clip.source)
+                        .and_then(|a| a.video.as_ref())
+                        .map(|v| (v.width, v.height, v.rotation_deg as i16))
+                        .unwrap_or((project.settings.width, project.settings.height, 0));
+                    let cover = compute_cover_scale(
+                        project.settings.width,
+                        project.settings.height,
+                        src_w,
+                        src_h,
+                        src_rot,
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .small_button(lang.t("Fill Frame (9:16)", "Заполнить кадр (9:16)"))
+                            .on_hover_text(lang.t(
+                                "Scale clip to fill the sequence frame with no black bars (preserves X pan)",
+                                "Масштабировать клип, чтобы заполнить кадр без черных полос (сохраняет X)",
+                            ))
+                            .clicked()
+                        {
+                            let mut t = clip.transform;
+                            t.scale_x = cover;
+                            t.scale_y = cover;
+                            t.y = 0.0;
+                            actions.push(AppAction::ExecuteCommand(Box::new(SetClipProps::new(
+                                clip_id,
+                                ClipPropsSnapshot {
+                                    transform: t,
+                                    opacity: clip.opacity,
+                                    audio: clip.audio,
+                                    color_adjust: clip.color_adjust(),
+                                },
+                                None,
+                            ))));
+                        }
+                        if ui
+                            .small_button(lang.t("Fit Frame", "Вписать"))
+                            .on_hover_text(lang.t(
+                                "Reset scale and position to fit inside frame",
+                                "Сбросить масштаб и позицию по размеру кадра",
+                            ))
+                            .clicked()
+                        {
+                            let mut t = clip.transform;
+                            t.scale_x = 1.0;
+                            t.scale_y = 1.0;
+                            t.x = 0.0;
+                            t.y = 0.0;
+                            actions.push(AppAction::ExecuteCommand(Box::new(SetClipProps::new(
+                                clip_id,
+                                ClipPropsSnapshot {
+                                    transform: t,
+                                    opacity: clip.opacity,
+                                    audio: clip.audio,
+                                    color_adjust: clip.color_adjust(),
+                                },
+                                None,
+                            ))));
+                        }
+                    });
                 },
             ) {
                 transform = Default::default();
@@ -892,6 +1040,8 @@ pub fn show(
                     }
                 }
             }
+
+            show_caption_style_card(ui, project, lang, actions);
 
             let crop_modified = effects.has_crop() || effects.flip_h || effects.flip_v;
             if theme::section_card(
@@ -1050,6 +1200,84 @@ pub fn show(
                                     .clicked()
                                 {
                                     actions.push(AppAction::ApplyColorPreset(preset));
+                                }
+                                if idx % 2 == 1 {
+                                    ui.end_row();
+                                }
+                            }
+                        });
+                },
+            );
+
+            theme::section_card(
+                ui,
+                lang.t("LUT & Cinema Presets", "LUT и кинопресеты"),
+                false,
+                None,
+                |ui| {
+                    if ui
+                        .button(lang.t("Load .cube LUT...", "Загрузить .cube LUT..."))
+                        .clicked()
+                        && let Some(path) = rfd::FileDialog::new()
+                            .add_filter("3D LUT", &["cube"])
+                            .pick_file()
+                    {
+                        match std::fs::read_to_string(&path) {
+                            Ok(content) => match parse_cube_lut(&content) {
+                                Ok(lut) => {
+                                    let grade = lut.fit_grade(1.0);
+                                    apply_lut_grade(clip, grade, actions);
+                                    let fname = path
+                                        .file_name()
+                                        .and_then(|n| n.to_str())
+                                        .unwrap_or("LUT");
+                                    actions.push(AppAction::SetStatus(format!(
+                                        "{}: {fname}",
+                                        lang.t("Applied 3D LUT", "Применен 3D LUT")
+                                    )));
+                                }
+                                Err(err) => {
+                                    actions.push(AppAction::SetStatus(format!(
+                                        "{}: {err}",
+                                        lang.t(
+                                            "Failed to parse .cube LUT",
+                                            "Ошибка чтения .cube LUT",
+                                        )
+                                    )));
+                                }
+                            },
+                            Err(err) => {
+                                actions.push(AppAction::SetStatus(format!(
+                                    "{}: {err}",
+                                    lang.t(
+                                        "Failed to read LUT file",
+                                        "Не удалось открыть файл LUT",
+                                    )
+                                )));
+                            }
+                        }
+                    }
+
+                    ui.add_space(6.0);
+                    egui::Grid::new("insp_cinema_lut_grid")
+                        .num_columns(2)
+                        .spacing([4.0, 4.0])
+                        .show(ui, |ui| {
+                            for (idx, &preset) in CinemaLutPreset::ALL.iter().enumerate() {
+                                let lbl = lang.t_str(preset.label(), preset.label_ru());
+                                if ui
+                                    .add(
+                                        egui::Button::new(RichText::new(lbl).size(10.5))
+                                            .min_size(egui::vec2(106.0, 22.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    let grade = preset.grade(0.85);
+                                    apply_lut_grade(clip, grade, actions);
+                                    actions.push(AppAction::SetStatus(format!(
+                                        "{}: {lbl}",
+                                        lang.t("Applied cinema LUT", "Применен кинопресет LUT")
+                                    )));
                                 }
                                 if idx % 2 == 1 {
                                     ui.end_row();
@@ -1237,10 +1465,7 @@ pub fn show(
                 ui,
                 lang.t("Blend & Filters", "Наложение и фильтры"),
                 filters_modified,
-                Some(lang.t(
-                    "Reset blend, blur & sharpen",
-                    "Сбросить наложение и фильтры",
-                )),
+                Some(lang.t("Reset blend, blur & sharpen", "Сбросить наложение и фильтры")),
                 |ui| {
                     ui.horizontal(|ui| {
                         ui.label(
@@ -1386,15 +1611,14 @@ pub fn show(
                         if ui.small_button(replace_lbl).clicked() {
                             actions.push(AppAction::ReplaceClipAudioFromFile(clip_id));
                         }
-                        if linked_audio_target.is_some()
-                            && clip.link.is_some()
+                        if linked_audio_target.is_some() && clip.link.is_some()
                             && ui
                                 .small_button(lang.t("Detach Audio", "Отделить звук"))
                                 .clicked()
                         {
-                            actions.push(AppAction::ExecuteCommand(Box::new(UnlinkClips::new(
-                                vec![clip_id],
-                            ))));
+                            actions.push(AppAction::ExecuteCommand(Box::new(
+                                UnlinkClips::new(vec![clip_id]),
+                            )));
                         }
                         if linked_audio_target.is_some()
                             && ui
@@ -1424,9 +1648,10 @@ pub fn show(
                         ui.add_space(4.0);
                         egui::ComboBox::from_id_salt(("insp_replace_audio_pool", clip_id))
                             .width(190.0)
-                            .selected_text(
-                                lang.t("Replace from Media Pool...", "Заменить из медиатеки..."),
-                            )
+                            .selected_text(lang.t(
+                                "Replace from Media Pool...",
+                                "Заменить из медиатеки...",
+                            ))
                             .show_ui(ui, |ui| {
                                 for asset in audio_assets {
                                     if ui.selectable_label(false, &asset.name).clicked() {
@@ -1442,165 +1667,165 @@ pub fn show(
             );
 
             if let Some((_, a_clip)) = linked_audio_target {
-                let a_clip_id = a_clip.id;
-                let level_modified = audio.gain_db.abs() > 1e-3
-                    || audio.pan.abs() > 1e-3
-                    || !a_clip.keyframes.volume_db.is_empty();
-                if theme::section_card(
-                    ui,
-                    lang.t("Volume & Pan", "Громкость и панорама"),
-                    level_modified,
-                    Some(lang.t("Reset volume & pan", "Сбросить громкость и панораму")),
-                    |ui| {
-                        audio_props_changed |= keyframed_slider_row(
-                            ui,
-                            a_clip,
-                            KeyframeParam::VolumeDb,
-                            audio_local_t,
-                            default_easing,
-                            &mut audio.gain_db,
-                            -48.0..=12.0,
-                            0.0,
-                            lang.t("Gain (dB)", "Громк. (дБ)"),
-                            lang,
-                            actions,
-                        );
-                        audio_props_changed |= slider_f32_reset(
-                            ui,
-                            &mut audio.pan,
-                            -1.0..=1.0,
-                            0.0,
-                            lang.t("Pan", "Панорама"),
-                            Some(2),
-                        );
-                    },
-                ) {
-                    audio.gain_db = 0.0;
-                    audio.pan = 0.0;
-                    reset_audio = true;
-                    audio_props_changed = true;
-                    if !a_clip.keyframes.volume_db.is_empty() {
-                        actions.push(AppAction::ClearKeyframes {
-                            clip_id: a_clip_id,
-                            param: KeyframeParam::VolumeDb,
-                        });
+            let a_clip_id = a_clip.id;
+            let level_modified = audio.gain_db.abs() > 1e-3
+                || audio.pan.abs() > 1e-3
+                || !a_clip.keyframes.volume_db.is_empty();
+            if theme::section_card(
+                ui,
+                lang.t("Volume & Pan", "Громкость и панорама"),
+                level_modified,
+                Some(lang.t("Reset volume & pan", "Сбросить громкость и панораму")),
+                |ui| {
+                    audio_props_changed |= keyframed_slider_row(
+                        ui,
+                        a_clip,
+                        KeyframeParam::VolumeDb,
+                        audio_local_t,
+                        default_easing,
+                        &mut audio.gain_db,
+                        -48.0..=12.0,
+                        0.0,
+                        lang.t("Gain (dB)", "Громк. (дБ)"),
+                        lang,
+                        actions,
+                    );
+                    audio_props_changed |= slider_f32_reset(
+                        ui,
+                        &mut audio.pan,
+                        -1.0..=1.0,
+                        0.0,
+                        lang.t("Pan", "Панорама"),
+                        Some(2),
+                    );
+                },
+            ) {
+                audio.gain_db = 0.0;
+                audio.pan = 0.0;
+                reset_audio = true;
+                audio_props_changed = true;
+                if !a_clip.keyframes.volume_db.is_empty() {
+                    actions.push(AppAction::ClearKeyframes {
+                        clip_id: a_clip_id,
+                        param: KeyframeParam::VolumeDb,
+                    });
+                }
+            }
+
+            if theme::section_card(
+                ui,
+                lang.t("Fade In / Out (ms)", "Фейды (мс)"),
+                dsp.has_fades(),
+                Some(lang.t("Reset fades", "Сбросить фейды")),
+                |ui| {
+                    let mut fade_in_ms = (dsp.fade_in.as_secs_f64() * 1000.0).round() as i64;
+                    let r_in = ui.add(
+                        egui::Slider::new(&mut fade_in_ms, 0..=5000)
+                            .text(lang.t("Fade In", "Появление")),
+                    );
+                    if r_in.double_clicked() && fade_in_ms != 0 {
+                        dsp.fade_in = Time::ZERO;
+                        dsp_changed = true;
+                    } else if r_in.changed() {
+                        dsp.fade_in = Time::from_millis(fade_in_ms.max(0));
+                        dsp_changed = true;
                     }
-                }
 
-                if theme::section_card(
-                    ui,
-                    lang.t("Fade In / Out (ms)", "Фейды (мс)"),
-                    dsp.has_fades(),
-                    Some(lang.t("Reset fades", "Сбросить фейды")),
-                    |ui| {
-                        let mut fade_in_ms = (dsp.fade_in.as_secs_f64() * 1000.0).round() as i64;
-                        let r_in = ui.add(
-                            egui::Slider::new(&mut fade_in_ms, 0..=5000)
-                                .text(lang.t("Fade In", "Появление")),
-                        );
-                        if r_in.double_clicked() && fade_in_ms != 0 {
-                            dsp.fade_in = Time::ZERO;
-                            dsp_changed = true;
-                        } else if r_in.changed() {
-                            dsp.fade_in = Time::from_millis(fade_in_ms.max(0));
-                            dsp_changed = true;
-                        }
+                    let mut fade_out_ms = (dsp.fade_out.as_secs_f64() * 1000.0).round() as i64;
+                    let r_out = ui.add(
+                        egui::Slider::new(&mut fade_out_ms, 0..=5000)
+                            .text(lang.t("Fade Out", "Затухание")),
+                    );
+                    if r_out.double_clicked() && fade_out_ms != 0 {
+                        dsp.fade_out = Time::ZERO;
+                        dsp_changed = true;
+                    } else if r_out.changed() {
+                        dsp.fade_out = Time::from_millis(fade_out_ms.max(0));
+                        dsp_changed = true;
+                    }
+                },
+            ) {
+                dsp.fade_in = Time::ZERO;
+                dsp.fade_out = Time::ZERO;
+                dsp_changed = true;
+            }
 
-                        let mut fade_out_ms = (dsp.fade_out.as_secs_f64() * 1000.0).round() as i64;
-                        let r_out = ui.add(
-                            egui::Slider::new(&mut fade_out_ms, 0..=5000)
-                                .text(lang.t("Fade Out", "Затухание")),
-                        );
-                        if r_out.double_clicked() && fade_out_ms != 0 {
-                            dsp.fade_out = Time::ZERO;
-                            dsp_changed = true;
-                        } else if r_out.changed() {
-                            dsp.fade_out = Time::from_millis(fade_out_ms.max(0));
-                            dsp_changed = true;
-                        }
-                    },
-                ) {
-                    dsp.fade_in = Time::ZERO;
-                    dsp.fade_out = Time::ZERO;
-                    dsp_changed = true;
-                }
+            if theme::section_card(
+                ui,
+                lang.t("3-Band EQ (dB)", "3-полосный EQ (дБ)"),
+                dsp.has_eq(),
+                Some(lang.t("Reset 3-band EQ", "Сбросить эквалайзер")),
+                |ui| {
+                    dsp_changed |= slider_f32_reset(
+                        ui,
+                        &mut dsp.low_db,
+                        -18.0..=18.0,
+                        0.0,
+                        lang.t("Low", "Низкие"),
+                        Some(1),
+                    );
+                    dsp_changed |= slider_f32_reset(
+                        ui,
+                        &mut dsp.mid_db,
+                        -18.0..=18.0,
+                        0.0,
+                        lang.t("Mid", "Средние"),
+                        Some(1),
+                    );
+                    dsp_changed |= slider_f32_reset(
+                        ui,
+                        &mut dsp.high_db,
+                        -18.0..=18.0,
+                        0.0,
+                        lang.t("High", "Высокие"),
+                        Some(1),
+                    );
+                },
+            ) {
+                dsp.low_db = 0.0;
+                dsp.mid_db = 0.0;
+                dsp.high_db = 0.0;
+                dsp_changed = true;
+            }
 
-                if theme::section_card(
-                    ui,
-                    lang.t("3-Band EQ (dB)", "3-полосный EQ (дБ)"),
-                    dsp.has_eq(),
-                    Some(lang.t("Reset 3-band EQ", "Сбросить эквалайзер")),
-                    |ui| {
-                        dsp_changed |= slider_f32_reset(
-                            ui,
-                            &mut dsp.low_db,
-                            -18.0..=18.0,
-                            0.0,
-                            lang.t("Low", "Низкие"),
-                            Some(1),
-                        );
-                        dsp_changed |= slider_f32_reset(
-                            ui,
-                            &mut dsp.mid_db,
-                            -18.0..=18.0,
-                            0.0,
-                            lang.t("Mid", "Средние"),
-                            Some(1),
-                        );
-                        dsp_changed |= slider_f32_reset(
-                            ui,
-                            &mut dsp.high_db,
-                            -18.0..=18.0,
-                            0.0,
-                            lang.t("High", "Высокие"),
-                            Some(1),
-                        );
-                    },
-                ) {
-                    dsp.low_db = 0.0;
-                    dsp.mid_db = 0.0;
-                    dsp.high_db = 0.0;
-                    dsp_changed = true;
-                }
-
-                if theme::section_card(
-                    ui,
-                    lang.t("Gate & Compressor", "Шумоподавление и компрессор"),
-                    dsp.has_dynamics(),
-                    Some(lang.t("Reset dynamics", "Сбросить динамику")),
-                    |ui| {
-                        dsp_changed |= slider_f32_reset(
-                            ui,
-                            &mut dsp.gate_threshold_db,
-                            -80.0..=0.0,
-                            -80.0,
-                            lang.t("Noise Gate (dB)", "Шумоподав. (дБ)"),
-                            Some(1),
-                        );
-                        dsp_changed |= slider_f32_reset(
-                            ui,
-                            &mut dsp.comp_threshold_db,
-                            -60.0..=0.0,
-                            0.0,
-                            lang.t("Comp Thresh (dB)", "Порог компр."),
-                            Some(1),
-                        );
-                        dsp_changed |= slider_f32_reset(
-                            ui,
-                            &mut dsp.comp_ratio,
-                            1.0..=20.0,
-                            1.0,
-                            lang.t("Comp Ratio", "Степень компр."),
-                            Some(1),
-                        );
-                    },
-                ) {
-                    let def = ClipAudioDsp::default();
-                    dsp.gate_threshold_db = def.gate_threshold_db;
-                    dsp.comp_threshold_db = def.comp_threshold_db;
-                    dsp.comp_ratio = def.comp_ratio;
-                    dsp_changed = true;
-                }
+            if theme::section_card(
+                ui,
+                lang.t("Gate & Compressor", "Шумоподавление и компрессор"),
+                dsp.has_dynamics(),
+                Some(lang.t("Reset dynamics", "Сбросить динамику")),
+                |ui| {
+                    dsp_changed |= slider_f32_reset(
+                        ui,
+                        &mut dsp.gate_threshold_db,
+                        -80.0..=0.0,
+                        -80.0,
+                        lang.t("Noise Gate (dB)", "Шумоподав. (дБ)"),
+                        Some(1),
+                    );
+                    dsp_changed |= slider_f32_reset(
+                        ui,
+                        &mut dsp.comp_threshold_db,
+                        -60.0..=0.0,
+                        0.0,
+                        lang.t("Comp Thresh (dB)", "Порог компр."),
+                        Some(1),
+                    );
+                    dsp_changed |= slider_f32_reset(
+                        ui,
+                        &mut dsp.comp_ratio,
+                        1.0..=20.0,
+                        1.0,
+                        lang.t("Comp Ratio", "Степень компр."),
+                        Some(1),
+                    );
+                },
+            ) {
+                let def = ClipAudioDsp::default();
+                dsp.gate_threshold_db = def.gate_threshold_db;
+                dsp.comp_threshold_db = def.comp_threshold_db;
+                dsp.comp_ratio = def.comp_ratio;
+                dsp_changed = true;
+            }
             }
         }
     });
@@ -1691,5 +1916,34 @@ pub fn show(
             clip_id: a_cid,
             dsp,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compute_cover_scale_landscape_in_vertical_9_16() {
+        let scale = compute_cover_scale(1080, 1920, 1920, 1080, 0);
+        assert!(
+            (scale - 3.160_493_9).abs() < 1e-3,
+            "expected ~3.1605x for 16:9 clip in 9:16 sequence, got {scale}"
+        );
+    }
+
+    #[test]
+    fn compute_cover_scale_handles_rotation_and_matching_aspect() {
+        let same = compute_cover_scale(1920, 1080, 1920, 1080, 0);
+        assert!((same - 1.0).abs() < 1e-5);
+
+        let rotated = compute_cover_scale(1080, 1920, 1920, 1080, 90);
+        assert!((rotated - 1.0).abs() < 1e-5);
+
+        let zero_guard = compute_cover_scale(0, 1920, 1920, 1080, 0);
+        assert!((zero_guard - 1.0).abs() < 1e-5);
+
+        let clamped = compute_cover_scale(100, 1000, 1000, 100, 0);
+        assert!((clamped - 8.0).abs() < 1e-5);
     }
 }

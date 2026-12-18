@@ -316,6 +316,9 @@ pub struct Timeline {
     /// Subtitles / AI-generated captions. Defaults to empty for backward compatibility.
     #[serde(default)]
     pub captions: Vec<crate::captions::CaptionCue>,
+    /// Active visual style preset for rendered captions. Defaults to `Classic` for backward compatibility.
+    #[serde(default)]
+    pub caption_style: crate::captions::CaptionStyle,
     /// Text/title overlays rendered above video layers. Defaults to empty for backward compatibility.
     #[serde(default)]
     pub titles: Vec<TitleOverlay>,
@@ -349,11 +352,16 @@ impl Timeline {
         if t >= last.start && t < last.end {
             return Some(last);
         }
-        let start_idx = pos.saturating_sub(33);
-        self.captions[start_idx..pos - 1]
+        self.captions[..pos - 1]
             .iter()
             .rev()
             .find(|c| t >= c.start && t < c.end)
+    }
+
+    /// Returns the caption cue active at timeline timestamp `t` (`start <= t < end`).
+    #[inline]
+    pub fn caption_cue_at(&self, t: Time) -> Option<&crate::captions::CaptionCue> {
+        self.caption_at(t)
     }
 
     pub fn find_marker(&self, id: crate::marker::MarkerId) -> Option<&crate::marker::Marker> {
@@ -513,6 +521,9 @@ impl Timeline {
                     } else {
                         None
                     };
+                    if tr.duration.0 <= 0 {
+                        continue;
+                    }
                     if let Some((left, right)) = pair {
                         let (start, end) = tr.span_at_junction(left.timeline_end());
                         if t >= start && t < end {
@@ -580,6 +591,9 @@ impl Timeline {
                     } else {
                         None
                     };
+                    if tr.duration.0 <= 0 {
+                        continue;
+                    }
                     if let Some((left, right)) = pair {
                         let (start, end) = tr.span_at_junction(left.timeline_end());
                         if t >= start && t < end {
@@ -642,6 +656,21 @@ pub fn is_opaque_fullscreen_geometry(
         return false;
     }
     if clip.transform.rotation_deg.abs() > 1e-3 {
+        return false;
+    }
+    let kf = &clip.keyframes;
+    if !kf.opacity.is_empty()
+        || !kf.scale_x.is_empty()
+        || !kf.scale_y.is_empty()
+        || !kf.pos_x.is_empty()
+        || !kf.pos_y.is_empty()
+        || !kf.rotation_deg.is_empty()
+    {
+        return false;
+    }
+    let eff = clip.effects_params();
+    if eff.chroma_key_enabled || eff.has_crop() || eff.blend_mode != crate::clip::BlendMode::Normal
+    {
         return false;
     }
     let Some(v) = &asset.video else {

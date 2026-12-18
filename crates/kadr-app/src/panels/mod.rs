@@ -7,9 +7,9 @@ pub mod vu_meter;
 
 use crate::i18n::Language;
 use kadr_core::{
-    AspectPreset, ClipAudioDsp, ClipEffectsParams, ClipId, ColorPreset, Command, Easing,
-    KeyframeParam, MarkerId, MediaId, Rational, Time, TitleId, TitleOverlay, TitlePreset, TrackId,
-    TransitionId, TransitionKind,
+    AspectPreset, CaptionStyle, ClipAudioDsp, ClipEffectsParams, ClipId, ColorPreset, Command,
+    Easing, KeyframeParam, LutGradeParams, MarkerId, MediaId, Rational, Time, TitleId,
+    TitleOverlay, TitlePreset, TrackId, TransitionId, TransitionKind,
 };
 use kadr_media::ProxyResolution;
 
@@ -108,6 +108,10 @@ pub enum AppAction {
         speed: Rational,
     },
     ApplyColorPreset(ColorPreset),
+    ApplyLutGrade {
+        clip_id: ClipId,
+        grade: LutGradeParams,
+    },
     ApplyAspectPreset(AspectPreset),
     CopyClipAttributes,
     PasteClipAttributes,
@@ -124,6 +128,7 @@ pub enum AppAction {
     AddTitlePreset(TitlePreset),
     UpdateTitle(TitleOverlay),
     RemoveTitle(TitleId),
+    SetCaptionStyle(CaptionStyle),
     ToggleScopes,
     ToggleEffectsBypass,
     #[allow(dead_code)]

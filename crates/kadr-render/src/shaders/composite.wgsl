@@ -95,7 +95,7 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
 }
 
 fn srgb_to_linear_ch(c: f32) -> f32 {
-    let x = clamp(c, 0.0, 1.0);
+    let x = clamp(select(0.0, c, c == c), 0.0, 1.0);
     if x <= 0.04045 {
         return x / 12.92;
     }
@@ -194,16 +194,16 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let blur_radius = params.grade_misc.y;
     var gamma_rgba: vec4<f32>;
     if blur_radius > 0.0001 {
-        let step = vec2<f32>(blur_radius * 12.0) / safe_src_size;
+        let blur_step = vec2<f32>(blur_radius * 2.0) / safe_src_size;
         let c00 = sample_source_srgb(src_uv) * 0.25;
-        let c10 = sample_source_srgb(src_uv + vec2<f32>( step.x, 0.0)) * 0.125;
-        let cm0 = sample_source_srgb(src_uv + vec2<f32>(-step.x, 0.0)) * 0.125;
-        let c01 = sample_source_srgb(src_uv + vec2<f32>(0.0,  step.y)) * 0.125;
-        let c0m = sample_source_srgb(src_uv + vec2<f32>(0.0, -step.y)) * 0.125;
-        let c11 = sample_source_srgb(src_uv + vec2<f32>( step.x,  step.y)) * 0.0625;
-        let cm1 = sample_source_srgb(src_uv + vec2<f32>(-step.x,  step.y)) * 0.0625;
-        let c1m = sample_source_srgb(src_uv + vec2<f32>( step.x, -step.y)) * 0.0625;
-        let cmm = sample_source_srgb(src_uv + vec2<f32>(-step.x, -step.y)) * 0.0625;
+        let c10 = sample_source_srgb(src_uv + vec2<f32>( blur_step.x, 0.0)) * 0.125;
+        let cm0 = sample_source_srgb(src_uv + vec2<f32>(-blur_step.x, 0.0)) * 0.125;
+        let c01 = sample_source_srgb(src_uv + vec2<f32>(0.0,  blur_step.y)) * 0.125;
+        let c0m = sample_source_srgb(src_uv + vec2<f32>(0.0, -blur_step.y)) * 0.125;
+        let c11 = sample_source_srgb(src_uv + vec2<f32>( blur_step.x,  blur_step.y)) * 0.0625;
+        let cm1 = sample_source_srgb(src_uv + vec2<f32>(-blur_step.x,  blur_step.y)) * 0.0625;
+        let c1m = sample_source_srgb(src_uv + vec2<f32>( blur_step.x, -blur_step.y)) * 0.0625;
+        let cmm = sample_source_srgb(src_uv + vec2<f32>(-blur_step.x, -blur_step.y)) * 0.0625;
         gamma_rgba = c00 + c10 + cm0 + c01 + c0m + c11 + cm1 + c1m + cmm;
     } else {
         gamma_rgba = sample_source_srgb(src_uv);
@@ -211,9 +211,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     var g = gamma_rgba.rgb;
 
-    // 4. Sharpen (5-tap Unsharp Mask)
+    // 4. Sharpen (5-tap Unsharp Mask; skipped while blur is active to avoid conflicting double-sampling)
     let sharpen_amount = params.grade_misc.z;
-    if sharpen_amount > 0.0001 {
+    if sharpen_amount > 0.0001 && blur_radius <= 0.0001 {
         let px = vec2<f32>(1.0) / safe_src_size;
         let n1 = sample_source_srgb(src_uv + vec2<f32>( px.x, 0.0)).rgb;
         let n2 = sample_source_srgb(src_uv + vec2<f32>(-px.x, 0.0)).rgb;

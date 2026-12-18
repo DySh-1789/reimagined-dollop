@@ -72,18 +72,57 @@ fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
 /// using `i128` arithmetic and rounding half away from zero.
 pub fn rescale_i128(val: i64, src_num: i64, src_den: i64, dst_num: i64, dst_den: i64) -> i64 {
     assert!(src_den != 0 && dst_num != 0, "invalid rescale denominator");
-    let mut num = (val as i128) * (src_num as i128) * (dst_den as i128);
-    let mut den = (src_den as i128) * (dst_num as i128);
-    if den < 0 {
-        num = -num;
-        den = -den;
+    if val == 0 || src_num == 0 || dst_den == 0 {
+        return 0;
     }
-    let rounded = if num >= 0 {
-        (num + den / 2) / den
+    let mut n_a = (val as i128).unsigned_abs();
+    let mut n_b = (src_num as i128).unsigned_abs();
+    let mut n_c = (dst_den as i128).unsigned_abs();
+    let mut d_a = (src_den as i128).unsigned_abs();
+    let mut d_b = (dst_num as i128).unsigned_abs();
+    let neg = (val < 0) ^ (src_num < 0) ^ (dst_den < 0) ^ (src_den < 0) ^ (dst_num < 0);
+
+    for d in [&mut d_a, &mut d_b] {
+        for n in [&mut n_a, &mut n_b, &mut n_c] {
+            let g = gcd_u128(*n, *d);
+            if g > 1 {
+                *n /= g;
+                *d /= g;
+            }
+        }
+    }
+
+    let rounded = if let (Some(num), Some(den)) = (
+        n_a.checked_mul(n_b).and_then(|x| x.checked_mul(n_c)),
+        d_a.checked_mul(d_b),
+    ) {
+        let half = den / 2;
+        match num.checked_add(half) {
+            Some(sum) => sum / den,
+            None => {
+                let q = num / den;
+                let r = num % den;
+                q.saturating_add(u128::from(r >= den - half))
+            }
+        }
     } else {
-        -((-num + den / 2) / den)
+        let approx = (n_a as f64) * (n_b as f64) * (n_c as f64) / ((d_a as f64) * (d_b as f64));
+        if !approx.is_finite() || approx >= (i64::MAX as f64) {
+            return if neg { i64::MIN } else { i64::MAX };
+        }
+        approx.round() as u128
     };
-    rounded.clamp(i64::MIN as i128, i64::MAX as i128) as i64
+
+    if neg {
+        let max_abs = (i64::MAX as u128) + 1;
+        if rounded >= max_abs {
+            i64::MIN
+        } else {
+            -(rounded as i64)
+        }
+    } else {
+        rounded.min(i64::MAX as u128) as i64
+    }
 }
 
 impl Time {
@@ -98,6 +137,9 @@ impl Time {
     }
 
     pub fn from_secs_f64(secs: f64) -> Self {
+        if !secs.is_finite() {
+            return Self::ZERO;
+        }
         Self((secs * TICKS_PER_SECOND as f64).round() as i64)
     }
 
@@ -132,6 +174,7 @@ impl Time {
     }
 
     pub fn to_frame_floor(self, fps: Rational) -> i64 {
+        assert!(fps.num > 0 && fps.den > 0, "fps must be strictly positive");
         let num = (self.0 as i128) * (fps.num as i128);
         let den = (TICKS_PER_SECOND as i128) * (fps.den as i128);
         num.div_euclid(den)

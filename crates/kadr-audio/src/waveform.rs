@@ -75,7 +75,7 @@ impl WaveformPeaks {
             for frame in frames {
                 let l = if frame[0].is_finite() { frame[0] } else { 0.0 };
                 let r = if frame[1].is_finite() { frame[1] } else { 0.0 };
-                let mono = 0.5 * (l + r);
+                let mono = if l.abs() >= r.abs() { l } else { r };
                 if first {
                     min_v = mono;
                     max_v = mono;
@@ -157,6 +157,8 @@ impl WaveformPeaks {
             let mut lo = f32::MAX;
             let mut hi = f32::MIN;
             for &(mn, mx) in &src[p0..p1] {
+                let mn = if mn.is_finite() { mn } else { 0.0 };
+                let mx = if mx.is_finite() { mx } else { 0.0 };
                 lo = lo.min(mn);
                 hi = hi.max(mx);
             }

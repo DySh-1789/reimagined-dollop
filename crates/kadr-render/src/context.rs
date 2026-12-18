@@ -44,11 +44,16 @@ pub fn adapter_supports_view_formats(adapter: &wgpu::Adapter) -> bool {
 
 impl GpuContext {
     pub fn from_shared(device: wgpu::Device, queue: wgpu::Queue) -> Self {
+        // Without an `Adapter`, `get_texture_format_features(Rgba16Float)` and
+        // `get_downlevel_capabilities()` (`VIEW_FORMATS`) cannot be queried from `Device` alone.
+        // Default conservatively to `false`; callers with an adapter should use
+        // `from_shared_with_adapter`.
+        let _ = device.features();
         Self {
             device,
             queue,
-            supports_rgba16float: true,
-            supports_view_formats: true,
+            supports_rgba16float: false,
+            supports_view_formats: false,
         }
     }
 

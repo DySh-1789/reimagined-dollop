@@ -187,7 +187,9 @@ fn run_audio_decode_loop(shared: Arc<AudioSharedState>) {
         let is_failed = shared.failed_audio.read().contains(&req.media_id);
         if !already_cached && !is_failed {
             if !req.path.exists() {
-                shared.failed_audio.write().insert(req.media_id);
+                if shared.cache_epoch.load(Ordering::Acquire) == req.epoch {
+                    shared.failed_audio.write().insert(req.media_id);
+                }
             } else if is_audio_media_used(&shared.project, req.media_id) {
                 dec_tick = dec_tick.wrapping_add(1);
                 let cap = shared.max_audio_decoders.load(Ordering::Relaxed).max(1);
@@ -223,7 +225,9 @@ fn run_audio_decode_loop(shared: Arc<AudioSharedState>) {
                                 "audio decode open failed for {}: {e}",
                                 req.path.display()
                             );
-                            shared.failed_audio.write().insert(req.media_id);
+                            if shared.cache_epoch.load(Ordering::Acquire) == req.epoch {
+                                shared.failed_audio.write().insert(req.media_id);
+                            }
                         }
                     }
                 }
@@ -345,7 +349,7 @@ fn run_audio_feed_loop(shared: Arc<AudioSharedState>, mut prod: rtrb::Producer<f
                         return false;
                     }
                     let first_c = s_min / chunk_frames as u64;
-                    let last_c = (s_min.saturating_add(win_frames as u64 - 1)
+                    let raw_last_c = (s_min.saturating_add(win_frames as u64 - 1)
                         / chunk_frames as u64)
                         .min(first_c.saturating_add(6));
                     let max_chunk = proj
@@ -357,7 +361,8 @@ fn run_audio_feed_loop(shared: Arc<AudioSharedState>, mut prod: rtrb::Producer<f
                                 .ceil() as u64;
                             total_samples.saturating_sub(1) / chunk_frames as u64
                         })
-                        .unwrap_or(last_c);
+                        .unwrap_or(raw_last_c);
+                    let last_c = raw_last_c.min(max_chunk);
 
                     // Hold audio_chunks lock ONLY for quick HashMap lookups, then
                     // release immediately before converting i16->f32 and mixing.
@@ -442,19 +447,10 @@ fn run_audio_feed_loop(shared: Arc<AudioSharedState>, mut prod: rtrb::Producer<f
         {
             continue;
         }
-        if shared
-            .feed_sample
-            .compare_exchange(
-                start_sample,
-                start_sample + AUDIO_FEED_BLOCK_FRAMES as u64,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_err()
+        if shared.reset_generation.load(Ordering::Acquire) != gen_before
+            || !shared.playing_unity.load(Ordering::Acquire)
+            || shared.cache_epoch.load(Ordering::Acquire) != epoch_before
         {
-            continue;
-        }
-        if shared.reset_generation.load(Ordering::Acquire) != gen_before {
             continue;
         }
         if let Ok(mut chunk) = prod.write_chunk(AUDIO_FEED_BLOCK_FRAMES * 2) {
@@ -465,6 +461,12 @@ fn run_audio_feed_loop(shared: Arc<AudioSharedState>, mut prod: rtrb::Producer<f
                 s2.copy_from_slice(&mix_buf[n1..]);
             }
             chunk.commit_all();
+            let _ = shared.feed_sample.compare_exchange(
+                start_sample,
+                start_sample + AUDIO_FEED_BLOCK_FRAMES as u64,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
         }
     }
 }

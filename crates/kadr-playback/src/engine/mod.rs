@@ -789,7 +789,7 @@ impl PlaybackEngine {
         if rate > 0.0 && self.playhead >= dur && dur > Time::ZERO {
             self.playhead = Time::ZERO;
         }
-        let unity = (rate - 1.0).abs() < 0.01;
+        let unity = (rate - 1.0).abs() < 1e-4;
         self.state = PlaybackState::Playing { rate };
         let start_sample = (self.playhead.as_secs_f64() * self.sink.sample_rate() as f64)
             .round()
@@ -844,7 +844,7 @@ impl PlaybackEngine {
             .reset_generation
             .fetch_add(1, Ordering::AcqRel);
         self.audio_shared.notify_feed();
-        self.schedule_decodes(clamped, false);
+        self.schedule_decodes(clamped, matches!(self.state, PlaybackState::Playing { .. }));
         (self.repaint)();
     }
 
@@ -885,7 +885,7 @@ impl PlaybackEngine {
         let mut changed = false;
 
         if let PlaybackState::Playing { rate } = self.state {
-            let unity = (rate - 1.0).abs() < 0.01;
+            let unity = (rate - 1.0).abs() < 1e-4;
             let delta_secs = if unity {
                 let played = self
                     .sink
@@ -900,7 +900,13 @@ impl PlaybackEngine {
             let next_t = self.play_origin_time + Time::from_secs_f64(delta_secs);
             let dur = self.project.read().timeline.duration();
 
-            if rate > 0.0 && next_t >= dur && dur > Time::ZERO {
+            if dur == Time::ZERO {
+                if self.playhead != Time::ZERO {
+                    self.playhead = Time::ZERO;
+                    changed = true;
+                }
+                self.pause();
+            } else if rate > 0.0 && next_t >= dur {
                 self.playhead = dur;
                 self.pause();
                 changed = true;

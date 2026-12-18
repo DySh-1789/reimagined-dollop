@@ -14,7 +14,7 @@ struct RgbToYuvParams {
 @group(0) @binding(2) var<storage, read_write> yuv_out: array<u32>;
 
 fn linear_to_srgb_ch(c: f32) -> f32 {
-    let x = clamp(c, 0.0, 1.0);
+    let x = clamp(select(0.0, c, c == c), 0.0, 1.0);
     if x <= 0.0031308 {
         return x * 12.92;
     }

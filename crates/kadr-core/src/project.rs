@@ -118,6 +118,7 @@ impl Project {
                 ],
                 markers: Vec::new(),
                 captions: Vec::new(),
+                caption_style: crate::captions::CaptionStyle::default(),
                 titles: Vec::new(),
             },
         }
@@ -135,7 +136,12 @@ impl Project {
                 ));
             }
         }
+        let mut seen_title_ids =
+            std::collections::HashSet::with_capacity(self.timeline.titles.len());
         for title in &self.timeline.titles {
+            if !seen_title_ids.insert(title.id) {
+                return Err(format!("duplicate title id {:?}", title.id));
+            }
             if title.start.0 < 0 || title.duration.0 <= 0 {
                 return Err(format!(
                     "title {:?} has invalid timing (start={}, duration={})",
@@ -159,8 +165,35 @@ impl Project {
                 ));
             }
         }
+        let mut seen_caption_ids =
+            std::collections::HashSet::with_capacity(self.timeline.captions.len());
+        for caption in &self.timeline.captions {
+            if !seen_caption_ids.insert(caption.id) {
+                return Err(format!("duplicate caption id {:?}", caption.id));
+            }
+            if caption.start.0 < 0 || caption.end <= caption.start {
+                return Err(format!(
+                    "caption {:?} has invalid timing (start={}, end={})",
+                    caption.id, caption.start.0, caption.end.0
+                ));
+            }
+        }
+        let mut seen_track_ids = std::collections::HashSet::new();
+        let mut seen_clip_ids = std::collections::HashSet::new();
+        let mut seen_transition_ids = std::collections::HashSet::new();
         for trk in self.timeline.all_tracks() {
+            if !seen_track_ids.insert(trk.id) {
+                return Err(format!("duplicate track id {:?}", trk.id));
+            }
+            for tr in &trk.transitions {
+                if !seen_transition_ids.insert(tr.id) {
+                    return Err(format!("duplicate transition id {:?}", tr.id));
+                }
+            }
             for clip in &trk.clips {
+                if !seen_clip_ids.insert(clip.id) {
+                    return Err(format!("duplicate clip id {:?}", clip.id));
+                }
                 let t = &clip.transform;
                 if !(t.x.is_finite()
                     && t.y.is_finite()
@@ -208,10 +241,18 @@ impl Project {
                                 && right.is_finite()
                                 && top.is_finite()
                                 && bottom.is_finite()
+                                && *left >= 0.0
+                                && *right >= 0.0
+                                && *top >= 0.0
+                                && *bottom >= 0.0
+                                && (*left + *right) < 1.0
+                                && (*top + *bottom) < 1.0
                         }
                         crate::clip::EffectKind::Flip { .. } => true,
                         crate::clip::EffectKind::HueShift { degrees } => degrees.is_finite(),
-                        crate::clip::EffectKind::Blur { radius } => radius.is_finite(),
+                        crate::clip::EffectKind::Blur { radius } => {
+                            radius.is_finite() && *radius >= 0.0
+                        }
                         crate::clip::EffectKind::Sharpen { amount } => amount.is_finite(),
                         crate::clip::EffectKind::ColorWheels { lift, gamma, gain } => {
                             lift.iter().all(|c| c.is_finite())
@@ -232,6 +273,7 @@ impl Project {
                             gate_threshold_db.is_finite()
                                 && comp_threshold_db.is_finite()
                                 && comp_ratio.is_finite()
+                                && *comp_ratio > 0.0
                         }
                         crate::clip::EffectKind::AudioFades { .. } => true,
                     };

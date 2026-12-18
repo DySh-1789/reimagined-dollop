@@ -43,6 +43,11 @@ impl SetKeyframe {
 
 impl Command for SetKeyframe {
     fn apply(&mut self, project: &mut Project) -> Result<(), EditError> {
+        if self.time.0 < 0 {
+            return Err(EditError::InvalidEdit(
+                "keyframe timestamp cannot be negative",
+            ));
+        }
         if !self.value.is_finite() {
             return Err(EditError::InvalidEdit("keyframe value must be finite"));
         }
@@ -327,6 +332,24 @@ fn sanitize_audio_dsp(new: ClipAudioDsp, cur: ClipAudioDsp) -> ClipAudioDsp {
     }
 }
 
+fn sanitize_keyframe_track(track: &mut crate::keyframes::KeyframeTrack) {
+    track.keys.retain(|k| k.value.is_finite() && k.time.0 >= 0);
+    track.keys.sort_by_key(|k| k.time);
+}
+
+fn sanitize_keyframes(kf: &mut ClipKeyframes) {
+    sanitize_keyframe_track(&mut kf.pos_x);
+    sanitize_keyframe_track(&mut kf.pos_y);
+    sanitize_keyframe_track(&mut kf.scale_x);
+    sanitize_keyframe_track(&mut kf.scale_y);
+    sanitize_keyframe_track(&mut kf.rotation_deg);
+    sanitize_keyframe_track(&mut kf.opacity);
+    sanitize_keyframe_track(&mut kf.brightness);
+    sanitize_keyframe_track(&mut kf.contrast);
+    sanitize_keyframe_track(&mut kf.saturation);
+    sanitize_keyframe_track(&mut kf.volume_db);
+}
+
 // ---------------------------------------------------------------------------
 // SetClipEffects
 // ---------------------------------------------------------------------------
@@ -603,7 +626,9 @@ impl Command for PasteClipAttributes {
                     clip.set_effects_params(sanitized_fx);
                 }
                 if self.copy_keyframes {
-                    clip.keyframes = self.clipboard.keyframes.clone();
+                    let mut sanitized_kf = self.clipboard.keyframes.clone();
+                    sanitize_keyframes(&mut sanitized_kf);
+                    clip.keyframes = sanitized_kf;
                 }
                 if self.copy_audio {
                     let def_aud = ClipAudio::default();

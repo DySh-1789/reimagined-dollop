@@ -16,7 +16,7 @@ pub const ACCENT_EMERALD: Color32 = Color32::from_rgb(16, 185, 129); // #10B981
 pub const ACCENT_PURPLE: Color32 = Color32::from_rgb(168, 85, 247); // #A855F7
 pub const ACCENT_RED: Color32 = Color32::from_rgb(239, 68, 68); // #EF4444
 
-/// Applies the unified Kadr v0.7.0 dark theme (`egui 0.38.0` compatible).
+/// Applies the unified Kadr v0.8.1 dark theme (`egui 0.38.0` compatible).
 pub fn apply_kadr_theme(ctx: &egui::Context) {
     ctx.global_style_mut(|style| {
         let mut visuals = egui::Visuals::dark();
@@ -69,8 +69,8 @@ pub fn apply_kadr_theme(ctx: &egui::Context) {
     });
 }
 
-/// Renders a clean inspector section card with an optional amber modification dot and a `↺` reset button.
-/// Returns `true` when the card's reset button (`↺`) was clicked.
+/// Renders a clean inspector section card with an optional amber modification dot and an `R` reset button.
+/// Returns `true` when the card's reset button (`R`) was clicked.
 pub fn section_card(
     ui: &mut egui::Ui,
     title: &str,

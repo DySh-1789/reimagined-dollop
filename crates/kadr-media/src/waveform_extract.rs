@@ -12,12 +12,14 @@ const WAVE_CACHE_VERSION: u32 = 2;
 const WAVE_HEADER_LEN: usize = 16;
 
 fn encode_waveform_binary(peaks: &WaveformPeaks) -> Vec<u8> {
-    let mut out = Vec::with_capacity(WAVE_HEADER_LEN + peaks.peaks.len() * 8);
+    let count = u32::try_from(peaks.peaks.len()).unwrap_or(u32::MAX);
+    let write_len = count as usize;
+    let mut out = Vec::with_capacity(WAVE_HEADER_LEN + write_len * 8);
     out.extend_from_slice(WAVE_CACHE_MAGIC);
     out.extend_from_slice(&WAVE_CACHE_VERSION.to_le_bytes());
     out.extend_from_slice(&peaks.samples_per_peak.to_le_bytes());
-    out.extend_from_slice(&(peaks.peaks.len() as u32).to_le_bytes());
-    for &(mn, mx) in &peaks.peaks {
+    out.extend_from_slice(&count.to_le_bytes());
+    for &(mn, mx) in &peaks.peaks[..write_len] {
         out.extend_from_slice(&mn.to_le_bytes());
         out.extend_from_slice(&mx.to_le_bytes());
     }
@@ -41,8 +43,10 @@ fn decode_waveform_binary(bytes: &[u8]) -> Option<WaveformPeaks> {
     let mut peaks = Vec::with_capacity(count);
     let mut pos = WAVE_HEADER_LEN;
     for _ in 0..count {
-        let mn = f32::from_le_bytes(bytes[pos..pos + 4].try_into().ok()?);
-        let mx = f32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().ok()?);
+        let raw_mn = f32::from_le_bytes(bytes[pos..pos + 4].try_into().ok()?);
+        let raw_mx = f32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().ok()?);
+        let mn = if raw_mn.is_finite() { raw_mn } else { 0.0 };
+        let mx = if raw_mx.is_finite() { raw_mx } else { 0.0 };
         peaks.push((mn, mx));
         pos += 8;
     }

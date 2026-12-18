@@ -55,18 +55,21 @@ impl KeyframeTrack {
             return;
         }
         let time = time.max(Time::ZERO);
-        if let Some(existing) = self
-            .keys
-            .iter_mut()
-            .find(|k| k.time.0.abs_diff(time.0) <= 1)
-        {
+        let pos = self.keys.partition_point(|k| k.time < time);
+        if pos > 0 && self.keys[pos - 1].time.0.abs_diff(time.0) <= 1 {
+            let existing = &mut self.keys[pos - 1];
             existing.time = time;
             existing.value = value;
             existing.easing = easing;
-            self.keys.sort_by_key(|k| k.time);
             return;
         }
-        let pos = self.keys.partition_point(|k| k.time < time);
+        if pos < self.keys.len() && self.keys[pos].time.0.abs_diff(time.0) <= 1 {
+            let existing = &mut self.keys[pos];
+            existing.time = time;
+            existing.value = value;
+            existing.easing = easing;
+            return;
+        }
         self.keys.insert(
             pos,
             Keyframe {
@@ -141,7 +144,7 @@ impl KeyframeTrack {
             };
         }
         let elapsed = (local_t.0 as i128) - (a.time.0 as i128);
-        let t = ((elapsed as f64) / (dt as f64)).clamp(0.0, 1.0) as f32;
+        let t = ((elapsed as f64) / (dt as f64)).clamp(0.0, 1.0);
         let u = match a.easing {
             Easing::Linear => t,
             Easing::EaseIn => t * t,
@@ -152,7 +155,7 @@ impl KeyframeTrack {
             Easing::EaseInOut => t * t * (3.0 - 2.0 * t),
             Easing::Hold => 0.0,
         };
-        let out = (a.value as f64 + (b.value as f64 - a.value as f64) * (u as f64)) as f32;
+        let out = (a.value as f64 + (b.value as f64 - a.value as f64) * u) as f32;
         if out.is_finite() { out } else { safe_default }
     }
 
@@ -175,15 +178,33 @@ impl KeyframeTrack {
         let local_split = local_split.max(Time::ZERO);
         let mut left = Vec::new();
         let mut right = Vec::new();
+        let mut has_exact_split = false;
         for k in &self.keys {
             if k.time < local_split {
                 left.push(*k);
             } else {
+                if k.time.0.abs_diff(local_split.0) <= 1 {
+                    has_exact_split = true;
+                }
                 right.push(Keyframe {
                     time: k.time.saturating_sub(local_split),
                     value: k.value,
                     easing: k.easing,
                 });
+            }
+        }
+        if !has_exact_split && !left.is_empty() && !right.is_empty() {
+            let boundary_val = self.sample(local_split, 0.0);
+            let boundary_easing = left[left.len() - 1].easing;
+            if boundary_val.is_finite() {
+                right.insert(
+                    0,
+                    Keyframe {
+                        time: Time::ZERO,
+                        value: boundary_val,
+                        easing: boundary_easing,
+                    },
+                );
             }
         }
         (Self { keys: left }, Self { keys: right })

@@ -2,11 +2,16 @@ use crate::context::{GpuContext, RenderError};
 use crate::effects::RgbToYuvUniform;
 use crate::wgpu;
 use std::collections::VecDeque;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
+
+const MAP_POLL_TIMEOUT: Duration = Duration::from_secs(10);
+const MAP_POLL_STEP: Duration = Duration::from_millis(1);
 
 pub fn align_bytes_per_row(unaligned: u32) -> u32 {
     let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-    unaligned.div_ceil(align) * align
+    unaligned.div_ceil(align).checked_mul(align).unwrap_or(0)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -21,7 +26,7 @@ pub struct Yuv420pPlanes {
 struct StagingSlot {
     buf: wgpu::Buffer,
     size: u64,
-    in_use: bool,
+    in_use: Arc<AtomicBool>,
 }
 
 impl StagingSlot {
@@ -36,7 +41,7 @@ impl StagingSlot {
         Self {
             buf,
             size: alloc,
-            in_use: false,
+            in_use: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -61,15 +66,19 @@ impl StagingPool {
         Self { slots, cursor: 0 }
     }
 
-    fn acquire_slot_idx(&mut self, device: &wgpu::Device, total_size: u64) -> Option<usize> {
+    fn acquire_slot_idx(
+        &mut self,
+        device: &wgpu::Device,
+        total_size: u64,
+    ) -> Option<(usize, Arc<AtomicBool>)> {
         let n = self.slots.len();
         for offset in 0..n {
             let idx = (self.cursor + offset) % n;
-            if !self.slots[idx].in_use {
+            if !self.slots[idx].in_use.load(Ordering::Acquire) {
                 self.cursor = (idx + 1) % n;
                 self.slots[idx].ensure_size(device, total_size);
-                self.slots[idx].in_use = true;
-                return Some(idx);
+                self.slots[idx].in_use.store(true, Ordering::Release);
+                return Some((idx, Arc::clone(&self.slots[idx].in_use)));
             }
         }
         None
@@ -80,6 +89,8 @@ impl StagingPool {
 /// immediately after the command encoder has been submitted to the GPU queue.
 pub struct EncodedYuvJob {
     slot_idx: usize,
+    slot_in_use: Arc<AtomicBool>,
+    consumed: bool,
     width: u32,
     height: u32,
     uv_w: u32,
@@ -89,6 +100,14 @@ pub struct EncodedYuvJob {
     y_size: u64,
     uv_size: u64,
     total_size: u64,
+}
+
+impl Drop for EncodedYuvJob {
+    fn drop(&mut self) {
+        if !self.consumed {
+            self.slot_in_use.store(false, Ordering::Release);
+        }
+    }
 }
 
 struct PendingReadback {
@@ -248,6 +267,9 @@ impl YuvReadback {
         let uv_h = height.div_ceil(2);
         let y_stride = align_bytes_per_row(width);
         let uv_stride = align_bytes_per_row(uv_w);
+        if y_stride == 0 || uv_stride == 0 {
+            return Err(RenderError::InvalidDimensions(width, height));
+        }
         let y_size = (y_stride as u64) * (height as u64);
         let uv_size = (uv_stride as u64) * (uv_h as u64);
         let total_size = y_size + uv_size * 2;
@@ -299,7 +321,7 @@ impl YuvReadback {
             self.cached_bg = Some((src_view.clone(), self.gpu_buf_gen, bg));
         }
 
-        let slot_idx = self
+        let (slot_idx, slot_in_use) = self
             .staging
             .acquire_slot_idx(&ctx.device, total_size)
             .ok_or(RenderError::StagingPoolExhausted)?;
@@ -321,6 +343,8 @@ impl YuvReadback {
 
         Ok(EncodedYuvJob {
             slot_idx,
+            slot_in_use,
+            consumed: false,
             width,
             height,
             uv_w,
@@ -334,7 +358,8 @@ impl YuvReadback {
     }
 
     /// Starts async readback mapping for a job encoded via [`Self::encode_convert`] after submit.
-    pub fn finish_enqueue(&mut self, job: EncodedYuvJob, frame_idx: i64) {
+    pub fn finish_enqueue(&mut self, mut job: EncodedYuvJob, frame_idx: i64) {
+        job.consumed = true;
         let slot = &self.staging.slots[job.slot_idx];
         let rx = start_map_async(&slot.buf, job.total_size);
         self.pending.push_back(PendingReadback {
@@ -383,7 +408,7 @@ impl YuvReadback {
         if let Err(e) = await_map_rx(ctx, &req.rx) {
             let slot = &mut self.staging.slots[req.slot_idx];
             slot.buf.unmap();
-            slot.in_use = false;
+            slot.in_use.store(false, Ordering::Release);
             return Err(e);
         }
 
@@ -407,7 +432,7 @@ impl YuvReadback {
 
         let slot = &mut self.staging.slots[req.slot_idx];
         slot.buf.unmap();
-        slot.in_use = false;
+        slot.in_use.store(false, Ordering::Release);
         copy_res?;
 
         dst.width = req.width;
@@ -431,7 +456,7 @@ impl YuvReadback {
             let _ = await_map_rx(ctx, &req.rx);
             let slot = &mut self.staging.slots[req.slot_idx];
             slot.buf.unmap();
-            slot.in_use = false;
+            slot.in_use.store(false, Ordering::Release);
         }
     }
 
@@ -570,13 +595,28 @@ pub fn rgba8_to_yuv420p_bt709(rgba: &[u8], width: u32, height: u32, dst: &mut Yu
     let ch = height.div_ceil(2) as usize;
     dst.width = width;
     dst.height = height;
-    dst.y.resize(w * h, 16);
-    dst.u.resize(cw * ch, 128);
-    dst.v.resize(cw * ch, 128);
 
-    if w == 0 || h == 0 || rgba.len() < w * h * 4 {
+    let (Some(y_len), Some(uv_len), Some(needed_rgba)) = (
+        w.checked_mul(h),
+        cw.checked_mul(ch),
+        w.checked_mul(h).and_then(|px| px.checked_mul(4)),
+    ) else {
+        dst.y.clear();
+        dst.u.clear();
+        dst.v.clear();
+        return;
+    };
+
+    if w == 0 || h == 0 || rgba.len() < needed_rgba {
+        dst.y.clear();
+        dst.u.clear();
+        dst.v.clear();
         return;
     }
+
+    dst.y.resize(y_len, 16);
+    dst.u.resize(uv_len, 128);
+    dst.v.resize(uv_len, 128);
 
     let threads = if w * h >= 640 * 360 {
         std::thread::available_parallelism()
@@ -638,8 +678,13 @@ impl RgbaReadback {
         if width == 0 || height == 0 {
             return Err(RenderError::InvalidDimensions(width, height));
         }
-        let row_bytes = width * 4;
+        let row_bytes = width
+            .checked_mul(4)
+            .ok_or(RenderError::InvalidDimensions(width, height))?;
         let padded_bpr = align_bytes_per_row(row_bytes);
+        if padded_bpr == 0 {
+            return Err(RenderError::InvalidDimensions(width, height));
+        }
         let total_size = (padded_bpr as u64) * (height as u64);
 
         let needs_alloc = self.staging.as_ref().is_none_or(|(_, sz)| *sz < total_size);
@@ -747,6 +792,7 @@ fn await_map_rx(
     ctx: &GpuContext,
     rx: &mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
 ) -> Result<(), RenderError> {
+    let deadline = Instant::now() + MAP_POLL_TIMEOUT;
     loop {
         match rx.try_recv() {
             Ok(res) => return Ok(res?),
@@ -754,7 +800,11 @@ fn await_map_rx(
                 return Err(RenderError::BufferAsync(wgpu::BufferAsyncError));
             }
             Err(mpsc::TryRecvError::Empty) => {
-                ctx.device.poll(wgpu::PollType::wait_indefinitely())?;
+                if Instant::now() >= deadline {
+                    return Err(RenderError::BufferAsync(wgpu::BufferAsyncError));
+                }
+                ctx.device.poll(wgpu::PollType::Poll)?;
+                std::thread::sleep(MAP_POLL_STEP);
             }
         }
     }

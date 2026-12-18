@@ -47,8 +47,14 @@ pub(crate) fn read_packet(
 /// 3. Rewind to the start of the stream (`i64::MIN, ..`) as a final fallback.
 #[inline]
 pub(crate) fn seek_with_fallback(ictx: &mut ffmpeg_next::format::context::Input, seek_us: i64) {
-    if ictx.seek(seek_us, ..seek_us).is_err() && ictx.seek(seek_us, ..).is_err() {
-        let _ = ictx.seek(i64::MIN, ..);
+    if let Err(e1) = ictx.seek(seek_us, ..seek_us) {
+        tracing::debug!("backward seek to {seek_us}us failed ({e1}), trying unbounded seek");
+        if let Err(e2) = ictx.seek(seek_us, ..) {
+            tracing::debug!("unbounded seek to {seek_us}us failed ({e2}), rewinding to start");
+            if let Err(e3) = ictx.seek(i64::MIN, ..) {
+                tracing::warn!("all seek fallbacks failed for target {seek_us}us: {e3}");
+            }
+        }
     }
 }
 

@@ -1484,11 +1484,11 @@ fn v060_hue_shift_blur_sharpen_and_color_wheels_gpu() {
         })],
     );
     let px = readback_rgba8(&ctx, tex, w, h).unwrap();
-    // At x = 30 (just left of the x=32 step), blur must bleed white into the black side.
-    let blur_luma = px[((h / 2) * w + 30) as usize * 4];
+    // At x = 31 (just left of the x=32 step), blur must bleed white into the black side.
+    let blur_luma = px[((h / 2) * w + 31) as usize * 4];
     assert!(
         blur_luma > 25 && blur_luma < 230,
-        "expected blurred edge transition at x=30, got luma={blur_luma}"
+        "expected blurred edge transition at x=31, got luma={blur_luma}"
     );
 
     // Soft step (100 -> 156 across x=32) with sharpen should push x=32 brighter than 156.

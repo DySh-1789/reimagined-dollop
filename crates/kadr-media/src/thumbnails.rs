@@ -98,8 +98,17 @@ fn decode_single_video_thumb(
             if pkt.stream() != stream_index {
                 continue;
             }
-            if decoder.send_packet(&pkt).is_err() {
-                continue;
+            match decoder.send_packet(&pkt) {
+                Ok(()) => {}
+                Err(ffmpeg_next::Error::Other { errno }) if errno == ffmpeg_next::error::EAGAIN => {
+                    if decoder.receive_frame(&mut ff_frame).is_ok() {
+                        return true;
+                    }
+                    if decoder.send_packet(&pkt).is_err() {
+                        continue;
+                    }
+                }
+                Err(_) => continue,
             }
             if decoder.receive_frame(&mut ff_frame).is_ok() {
                 return true;
@@ -146,10 +155,10 @@ fn decode_single_video_thumb(
         if start < data.len() {
             out.extend_from_slice(&data[start..end]);
             if end - start < row_bytes {
-                out.resize(out.len() + (row_bytes - (end - start)), 255);
+                out.resize(out.len() + (row_bytes - (end - start)), 0);
             }
         } else {
-            out.resize(out.len() + row_bytes, 255);
+            out.resize(out.len() + row_bytes, 0);
         }
     }
     Ok(Thumbnail {
@@ -281,6 +290,7 @@ fn decode_video_scrub_strip(
     let mut rgba_frame = frame::Video::empty();
     let mut pkt = Packet::empty();
     let mut got_any = false;
+    let mut last_valid_tile: Option<u32> = None;
 
     for idx in 0..SCRUB_STRIP_FRAMES {
         if cancel.load(std::sync::atomic::Ordering::Acquire) {
@@ -300,8 +310,18 @@ fn decode_video_scrub_strip(
             if pkt.stream() != stream_index {
                 continue;
             }
-            if decoder.send_packet(&pkt).is_err() {
-                continue;
+            match decoder.send_packet(&pkt) {
+                Ok(()) => {}
+                Err(ffmpeg_next::Error::Other { errno }) if errno == ffmpeg_next::error::EAGAIN => {
+                    if decoder.receive_frame(&mut ff_frame).is_ok() {
+                        decoded = true;
+                        break;
+                    }
+                    if decoder.send_packet(&pkt).is_err() {
+                        continue;
+                    }
+                }
+                Err(_) => continue,
             }
             if decoder.receive_frame(&mut ff_frame).is_ok() {
                 decoded = true;
@@ -324,8 +344,20 @@ fn decode_video_scrub_strip(
                 if pkt.stream() != stream_index {
                     continue;
                 }
-                if decoder.send_packet(&pkt).is_err() {
-                    continue;
+                match decoder.send_packet(&pkt) {
+                    Ok(()) => {}
+                    Err(ffmpeg_next::Error::Other { errno })
+                        if errno == ffmpeg_next::error::EAGAIN =>
+                    {
+                        if decoder.receive_frame(&mut ff_frame).is_ok() {
+                            decoded = true;
+                            break;
+                        }
+                        if decoder.send_packet(&pkt).is_err() {
+                            continue;
+                        }
+                    }
+                    Err(_) => continue,
                 }
                 if decoder.receive_frame(&mut ff_frame).is_ok() {
                     decoded = true;
@@ -340,6 +372,19 @@ fn decode_video_scrub_strip(
             }
         }
         if !decoded {
+            if let Some(prev_idx) = last_valid_tile {
+                let row_bytes = (dst_w * 4) as usize;
+                let dst_stride = (total_w * 4) as usize;
+                let src_x = (prev_idx * dst_w * 4) as usize;
+                let dst_x = (idx * dst_w * 4) as usize;
+                for r in 0..dst_h as usize {
+                    let s0 = r * dst_stride + src_x;
+                    let d0 = r * dst_stride + dst_x;
+                    if s0 + row_bytes <= strip_rgba.len() && d0 + row_bytes <= strip_rgba.len() {
+                        strip_rgba.copy_within(s0..s0 + row_bytes, d0);
+                    }
+                }
+            }
             continue;
         }
         got_any = true;
@@ -378,6 +423,7 @@ fn decode_video_scrub_strip(
                 strip_rgba[d0..d0 + (s1 - s0)].copy_from_slice(&src_data[s0..s1]);
             }
         }
+        last_valid_tile = Some(idx);
     }
 
     if !got_any {

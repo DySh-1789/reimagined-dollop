@@ -113,7 +113,11 @@ fn rename_with_retry(src: &std::path::Path, dst: &std::path::Path) -> std::io::R
 fn write_file_atomic(dst: &std::path::Path, content: &[u8]) -> std::io::Result<()> {
     let tmp = temp_export_path(dst);
     let mut guard = TempFileGuard::new(tmp.clone());
-    std::fs::write(&tmp, content)?;
+    {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(content)?;
+        file.sync_all()?;
+    }
     rename_with_retry(&tmp, dst)?;
     guard.disarm();
     Ok(())
@@ -234,10 +238,14 @@ impl ExportPreset {
     }
 
     pub fn matching(width: u32, height: u32, fps: Rational) -> Self {
+        if fps.den <= 0 {
+            return Self::Custom;
+        }
         for &preset in Self::ALL {
             if let Some((pw, ph, pfps)) = preset.spec()
                 && pw == width
                 && ph == height
+                && pfps.den > 0
                 && (fps.num as i128) * (pfps.den as i128) == (pfps.num as i128) * (fps.den as i128)
             {
                 return preset;
@@ -336,10 +344,17 @@ impl ExportSettings {
                 "output path cannot be empty".into(),
             ));
         }
-        if self.sample_rate == 0 {
-            return Err(ExportError::InvalidSettings(
-                "sample_rate must be > 0".into(),
-            ));
+        if self.output_path.is_dir() {
+            return Err(ExportError::InvalidSettings(format!(
+                "output path '{}' is a directory",
+                self.output_path.display()
+            )));
+        }
+        if self.sample_rate == 0 || self.sample_rate > 384_000 {
+            return Err(ExportError::InvalidSettings(format!(
+                "sample_rate {} must be in 1..=384000",
+                self.sample_rate
+            )));
         }
         if self.audio_only_wav {
             return Ok(());
@@ -360,6 +375,17 @@ impl ExportSettings {
             return Err(ExportError::InvalidSettings(format!(
                 "fps {}/{} must be strictly positive",
                 self.fps.num, self.fps.den
+            )));
+        }
+        let is_h264_or_hevc = self.encoder_preference.is_empty()
+            || self.encoder_preference.iter().any(|e| {
+                let l = e.to_ascii_lowercase();
+                l.contains("264") || l.contains("265") || l.contains("hevc")
+            });
+        if is_h264_or_hevc && self.crf > 51 {
+            return Err(ExportError::InvalidSettings(format!(
+                "crf {} must be in 0..=51 for H.264/HEVC",
+                self.crf
             )));
         }
         if let Some(kbps) = self.bitrate_kbps
@@ -433,20 +459,31 @@ pub fn spawn_export_with_repaint(
     match thread::Builder::new()
         .name("kadr-export".into())
         .spawn(move || {
+            let mut last_progress: Option<ExportProgress> = None;
             let res = export_project_sync_inner(
                 &project,
                 &settings,
                 &cancel_bg,
                 Some(&tx),
                 on_progress.as_deref(),
+                Some(&mut last_progress),
             );
             if let Err(ref e) = res {
+                let (current_frame, total_frames, fraction, encoder_name) = match last_progress {
+                    Some(p) => (
+                        p.current_frame,
+                        p.total_frames.max(1),
+                        p.fraction,
+                        p.encoder_name,
+                    ),
+                    None => (0, 1, 0.0, None),
+                };
                 let _ = tx.send(ExportProgress {
-                    current_frame: 0,
-                    total_frames: 1,
-                    fraction: 0.0,
+                    current_frame,
+                    total_frames,
+                    fraction,
                     eta_secs: 0.0,
-                    encoder_name: None,
+                    encoder_name,
                     done: true,
                     error: Some(e.to_string()),
                 });
@@ -492,7 +529,7 @@ pub fn export_project_sync(
     cancel: &AtomicBool,
     progress_tx: Option<&Sender<ExportProgress>>,
 ) -> Result<(), ExportError> {
-    export_project_sync_inner(project, settings, cancel, progress_tx, None)
+    export_project_sync_inner(project, settings, cancel, progress_tx, None, None)
 }
 
 struct EvaluatedClipParams {
@@ -1054,6 +1091,7 @@ struct FrameEmitter<'a> {
     opened_encoder: String,
     progress_tx: Option<&'a Sender<ExportProgress>>,
     on_progress: Option<&'a (dyn Fn() + Send + Sync)>,
+    last_progress: Option<&'a mut Option<ExportProgress>>,
     t_start: Instant,
     last_progress_sent: Instant,
     audio_samples_emitted: u64,
@@ -1062,6 +1100,7 @@ struct FrameEmitter<'a> {
 }
 
 impl<'a> FrameEmitter<'a> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         project: &'a Project,
         settings: &'a ExportSettings,
@@ -1070,6 +1109,7 @@ impl<'a> FrameEmitter<'a> {
         opened_encoder: String,
         progress_tx: Option<&'a Sender<ExportProgress>>,
         on_progress: Option<&'a (dyn Fn() + Send + Sync)>,
+        last_progress: Option<&'a mut Option<ExportProgress>>,
     ) -> Self {
         Self {
             project,
@@ -1079,6 +1119,7 @@ impl<'a> FrameEmitter<'a> {
             opened_encoder,
             progress_tx,
             on_progress,
+            last_progress,
             t_start: Instant::now(),
             last_progress_sent: Instant::now()
                 .checked_sub(Duration::from_millis(PROGRESS_THROTTLE_MS))
@@ -1089,17 +1130,21 @@ impl<'a> FrameEmitter<'a> {
         }
     }
 
-    fn send_progress(&self, current_frame: u64, fraction: f32, eta_secs: f64, done: bool) {
+    fn send_progress(&mut self, current_frame: u64, fraction: f32, eta_secs: f64, done: bool) {
+        let prog = ExportProgress {
+            current_frame,
+            total_frames: self.total_frames,
+            fraction,
+            eta_secs,
+            encoder_name: Some(self.opened_encoder.clone()),
+            done,
+            error: None,
+        };
+        if let Some(last) = self.last_progress.as_deref_mut() {
+            *last = Some(prog.clone());
+        }
         if let Some(tx) = self.progress_tx {
-            let _ = tx.send(ExportProgress {
-                current_frame,
-                total_frames: self.total_frames,
-                fraction,
-                eta_secs,
-                encoder_name: Some(self.opened_encoder.clone()),
-                done,
-                error: None,
-            });
+            let _ = tx.send(prog);
             if let Some(cb) = self.on_progress {
                 cb();
             }
@@ -1157,7 +1202,7 @@ impl<'a> FrameEmitter<'a> {
                 let frac = done_n as f32 / self.total_frames as f32;
                 let elapsed = self.t_start.elapsed().as_secs_f64();
                 let eta = if done_n > 0 {
-                    elapsed * ((self.total_frames - done_n) as f64 / done_n as f64)
+                    elapsed * (self.total_frames.saturating_sub(done_n) as f64 / done_n as f64)
                 } else {
                     0.0
                 };
@@ -1192,12 +1237,16 @@ fn write_caption_sidecars(project: &Project, settings: &ExportSettings) -> Resul
     Ok(())
 }
 
-fn build_wav_header(sample_rate: u32, data_bytes: u32) -> [u8; 44] {
+fn build_wav_header(sample_rate: u32, data_bytes: u32) -> Result<[u8; 44], ExportError> {
     let channels: u16 = 2;
     let bits_per_sample: u16 = 16;
     let block_align: u16 = channels * (bits_per_sample / 8);
-    let byte_rate: u32 = sample_rate.saturating_mul(block_align as u32);
-    let riff_size: u32 = 36u32.saturating_add(data_bytes);
+    let byte_rate: u32 = sample_rate.checked_mul(block_align as u32).ok_or_else(|| {
+        ExportError::InvalidSettings("sample_rate overflows WAV byte_rate".into())
+    })?;
+    let riff_size: u32 = 36u32.checked_add(data_bytes).ok_or_else(|| {
+        ExportError::InvalidSettings("WAV output exceeds 4 GB RIFF container limit".into())
+    })?;
 
     let mut hdr = [0u8; 44];
     hdr[0..4].copy_from_slice(b"RIFF");
@@ -1213,7 +1262,7 @@ fn build_wav_header(sample_rate: u32, data_bytes: u32) -> [u8; 44] {
     hdr[34..36].copy_from_slice(&bits_per_sample.to_le_bytes());
     hdr[36..40].copy_from_slice(b"data");
     hdr[40..44].copy_from_slice(&data_bytes.to_le_bytes());
-    hdr
+    Ok(hdr)
 }
 
 fn export_audio_only_wav(
@@ -1222,18 +1271,19 @@ fn export_audio_only_wav(
     cancel: &AtomicBool,
     progress_tx: Option<&Sender<ExportProgress>>,
     on_progress: Option<&(dyn Fn() + Send + Sync)>,
+    mut last_progress: Option<&mut Option<ExportProgress>>,
 ) -> Result<(), ExportError> {
     let sr = settings.sample_rate;
     let sr_f64 = sr as f64;
     let dur = project.timeline.duration();
     let total_samples = ((dur.as_secs_f64() * sr_f64).ceil() as u64).max(1);
-    let data_bytes_u64 = total_samples.saturating_mul(4);
-    if data_bytes_u64 > (u32::MAX as u64 - 36) {
-        return Err(ExportError::InvalidSettings(
-            "WAV output exceeds 4 GB RIFF container limit".into(),
-        ));
-    }
-    let data_bytes = data_bytes_u64 as u32;
+    let data_bytes_u64 = total_samples.checked_mul(4).ok_or_else(|| {
+        ExportError::InvalidSettings("WAV output exceeds 4 GB RIFF container limit".into())
+    })?;
+    let data_bytes = u32::try_from(data_bytes_u64).map_err(|_| {
+        ExportError::InvalidSettings("WAV output exceeds 4 GB RIFF container limit".into())
+    })?;
+    let header = build_wav_header(sr, data_bytes)?;
 
     let lifetimes = ExportLifetimes::compute(project);
     let mut media_pool = ExportMediaPool::new(1);
@@ -1244,17 +1294,21 @@ fn export_audio_only_wav(
         return Err(ExportError::Cancelled);
     }
 
-    let send_progress = |cur: u64, frac: f32, eta: f64, done: bool| {
+    let mut send_progress = |cur: u64, frac: f32, eta: f64, done: bool| {
+        let prog = ExportProgress {
+            current_frame: cur,
+            total_frames: total_samples,
+            fraction: frac,
+            eta_secs: eta,
+            encoder_name: Some("pcm_s16le (WAV)".into()),
+            done,
+            error: None,
+        };
+        if let Some(last) = last_progress.as_deref_mut() {
+            *last = Some(prog.clone());
+        }
         if let Some(tx) = progress_tx {
-            let _ = tx.send(ExportProgress {
-                current_frame: cur,
-                total_frames: total_samples,
-                fraction: frac,
-                eta_secs: eta,
-                encoder_name: Some("pcm_s16le (WAV)".into()),
-                done,
-                error: None,
-            });
+            let _ = tx.send(prog);
             if let Some(cb) = on_progress {
                 cb();
             }
@@ -1271,7 +1325,6 @@ fn export_audio_only_wav(
     {
         let file = std::fs::File::create(&temp_path)?;
         let mut writer = BufWriter::with_capacity(64 * 1024, file);
-        let header = build_wav_header(sr, data_bytes);
         writer.write_all(&header)?;
 
         let mut audio_buf = vec![0.0_f32; WAV_STREAM_BLOCK_FRAMES * 2];
@@ -1340,6 +1393,7 @@ fn export_audio_only_wav(
         }
 
         writer.flush()?;
+        writer.get_ref().sync_all()?;
     }
 
     if cancel.load(Ordering::Acquire) {
@@ -1348,6 +1402,9 @@ fn export_audio_only_wav(
 
     rename_with_retry(&temp_path, &settings.output_path)?;
     temp_guard.disarm();
+    if cancel.load(Ordering::Acquire) {
+        return Err(ExportError::Cancelled);
+    }
     write_caption_sidecars(project, settings)?;
     send_progress(total_samples, 1.0, 0.0, true);
     Ok(())
@@ -1359,6 +1416,7 @@ fn export_project_sync_inner(
     cancel: &AtomicBool,
     progress_tx: Option<&Sender<ExportProgress>>,
     on_progress: Option<&(dyn Fn() + Send + Sync)>,
+    last_progress: Option<&mut Option<ExportProgress>>,
 ) -> Result<(), ExportError> {
     settings.validate()?;
     if cancel.load(Ordering::Acquire) {
@@ -1373,7 +1431,14 @@ fn export_project_sync_inner(
     }
 
     if settings.audio_only_wav {
-        return export_audio_only_wav(project, settings, cancel, progress_tx, on_progress);
+        return export_audio_only_wav(
+            project,
+            settings,
+            cancel,
+            progress_tx,
+            on_progress,
+            last_progress,
+        );
     }
 
     let dur = project.timeline.duration();
@@ -1455,6 +1520,7 @@ fn export_project_sync_inner(
         opened_encoder,
         progress_tx,
         on_progress,
+        last_progress,
     );
     emitter.send_progress(0, 0.0, 0.0, false);
 
@@ -1525,6 +1591,9 @@ fn export_project_sync_inner(
     encoder.finish()?;
     rename_with_retry(&temp_path, &settings.output_path)?;
     temp_guard.disarm();
+    if cancel.load(Ordering::Acquire) {
+        return Err(ExportError::Cancelled);
+    }
     write_caption_sidecars(project, settings)?;
     emitter.send_progress(total_frames, 1.0, 0.0, true);
     Ok(())
@@ -1620,7 +1689,7 @@ mod tests {
 
     #[test]
     fn build_wav_header_and_empty_timeline_wav_edge_cases() {
-        let hdr = build_wav_header(48_000, 192_000);
+        let hdr = build_wav_header(48_000, 192_000).unwrap();
         assert_eq!(&hdr[0..4], b"RIFF");
         assert_eq!(
             u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]),

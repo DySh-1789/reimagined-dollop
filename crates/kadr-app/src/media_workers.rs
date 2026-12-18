@@ -224,16 +224,18 @@ impl MediaWorkerPool {
     pub fn try_recv_proxy(&self) -> Result<ProxyWorkerEvent, TryRecvError> {
         let rx = self.proxy_rx.as_ref().ok_or(TryRecvError::Disconnected)?;
         let cur = self.proxy_generation.load(Ordering::Acquire);
+        let mut media_gens: Option<HashMap<MediaId, u64>> = None;
         loop {
             let (g, mgen, ev) = rx.try_recv()?;
             if g != cur {
                 continue;
             }
-            let cur_mgen = {
+            let gens = media_gens.get_or_insert_with(|| {
                 let (lock, _) = &*self.proxy_state;
                 let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                guard.media_gens.get(&ev.media_id()).copied().unwrap_or(0)
-            };
+                guard.media_gens.clone()
+            });
+            let cur_mgen = gens.get(&ev.media_id()).copied().unwrap_or(0);
             if mgen == cur_mgen {
                 return Ok(ev);
             }
@@ -615,6 +617,7 @@ impl MediaWorkerPool {
             let (lock, _) = &*self.proxy_state;
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             guard.jobs.clear();
+            guard.pending_deletes.clear();
             guard.media_gens.clear();
             if let Some((_, c)) = &guard.active_job {
                 c.store(true, Ordering::Release);
@@ -704,6 +707,7 @@ impl MediaWorkerPool {
             let (lock, _) = &*self.proxy_state;
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             guard.jobs.clear();
+            guard.pending_deletes.clear();
             guard.media_gens.clear();
             if let Some((_, c)) = &guard.active_job {
                 c.store(true, Ordering::Release);

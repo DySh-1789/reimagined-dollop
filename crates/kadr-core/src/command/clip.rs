@@ -227,11 +227,23 @@ impl Command for MoveClips {
         }
         let backup = project.timeline.clone();
 
+        // Deduplicate moves by clip_id (keep last entry per clip_id) before computing deltas.
+        let mut deduped: Vec<ClipMove> = Vec::with_capacity(self.moves.len());
+        let mut seen_ids: HashMap<ClipId, usize> = HashMap::new();
+        for mv in &self.moves {
+            if let Some(&idx) = seen_ids.get(&mv.clip_id) {
+                deduped[idx] = mv.clone();
+            } else {
+                seen_ids.insert(mv.clip_id, deduped.len());
+                deduped.push(mv.clone());
+            }
+        }
+
         // Build complete map of ClipId -> (target_track, new_start)
         let mut plan: HashMap<ClipId, (TrackId, Time)> = HashMap::new();
         let mut delta_by_link: HashMap<LinkId, Time> = HashMap::new();
         let mut primary_delta = Time::ZERO;
-        if let Some(first) = self.moves.first() {
+        if let Some(first) = deduped.first() {
             let (_, c) = project
                 .timeline
                 .find_clip(first.clip_id)
@@ -239,7 +251,7 @@ impl Command for MoveClips {
             primary_delta = first.new_start - c.timeline_start;
         }
 
-        for mv in &self.moves {
+        for mv in &deduped {
             let (src_trk, src_clip) = project
                 .timeline
                 .find_clip(mv.clip_id)
@@ -266,7 +278,7 @@ impl Command for MoveClips {
         }
 
         if !self.unlinked {
-            let explicit_ids: Vec<ClipId> = self.moves.iter().map(|m| m.clip_id).collect();
+            let explicit_ids: Vec<ClipId> = deduped.iter().map(|m| m.clip_id).collect();
             for sibling_id in expand_linked(&project.timeline, &explicit_ids, false)? {
                 if let std::collections::hash_map::Entry::Vacant(entry) = plan.entry(sibling_id) {
                     let (trk, clip) = project
@@ -478,6 +490,16 @@ impl SplitAt {
 impl Command for SplitAt {
     fn apply(&mut self, project: &mut Project) -> Result<(), EditError> {
         if let Some(after) = &self.after_delta {
+            for (i, _) in &after.video_tracks {
+                if let Some(trk) = project.timeline.video_tracks.get(*i) {
+                    ensure_unlocked(&project.timeline, trk.id)?;
+                }
+            }
+            for (i, _) in &after.audio_tracks {
+                if let Some(trk) = project.timeline.audio_tracks.get(*i) {
+                    ensure_unlocked(&project.timeline, trk.id)?;
+                }
+            }
             self.prev_delta = Some(TimelineDelta::capture_matching(&project.timeline, after));
             after.clone().restore(&mut project.timeline);
             return Ok(());
@@ -953,6 +975,7 @@ impl InsertFreezeFrame {
 impl Command for InsertFreezeFrame {
     fn apply(&mut self, project: &mut Project) -> Result<(), EditError> {
         if let Some(after) = &self.after_delta {
+            ensure_unlocked(&project.timeline, self.track_id)?;
             self.prev_delta = Some(TimelineDelta::capture_matching(&project.timeline, after));
             after.clone().restore(&mut project.timeline);
             return Ok(());
@@ -1231,6 +1254,8 @@ pub struct ReplaceClipAudio {
     pub preferred_track: Option<TrackId>,
     pub resulting_audio_clip: Option<ClipId>,
     created_track_id: Option<TrackId>,
+    created_link_id: Option<LinkId>,
+    did_create_track: bool,
     prev_delta: Option<TimelineDelta>,
 }
 
@@ -1242,6 +1267,8 @@ impl ReplaceClipAudio {
             preferred_track: None,
             resulting_audio_clip: None,
             created_track_id: None,
+            created_link_id: None,
+            did_create_track: false,
             prev_delta: None,
         }
     }
@@ -1280,7 +1307,7 @@ impl Command for ReplaceClipAudio {
         let min_dur = Time::from_millis(40).min(asset.duration);
         let next_dur = clip_dur.min(asset.duration).max(min_dur);
         let backup = project.timeline.clone();
-        self.created_track_id = None;
+        self.did_create_track = false;
 
         match trk_kind {
             TrackKind::Audio => {
@@ -1300,7 +1327,7 @@ impl Command for ReplaceClipAudio {
                 c.duration = next_dur;
                 c.speed = crate::time::Rational::new(1, 1);
                 trk.sort_clips();
-                trk.remove_broken_transitions();
+                prune_invalid_transitions_on_track(trk, &project.media);
                 self.resulting_audio_clip = Some(self.clip_id);
             }
             TrackKind::Video => {
@@ -1334,7 +1361,7 @@ impl Command for ReplaceClipAudio {
                     c.duration = next_dur;
                     c.speed = crate::time::Rational::new(1, 1);
                     a_trk.sort_clips();
-                    a_trk.remove_broken_transitions();
+                    prune_invalid_transitions_on_track(a_trk, &project.media);
                     self.resulting_audio_clip = Some(a_clip_id);
                 } else {
                     if trk_locked {
@@ -1370,14 +1397,23 @@ impl Command for ReplaceClipAudio {
                         id
                     } else {
                         let name = format!("A{}", project.timeline.audio_tracks.len() + 1);
-                        let new_trk = crate::timeline::Track::new(name, TrackKind::Audio);
+                        let mut new_trk = crate::timeline::Track::new(name, TrackKind::Audio);
+                        if let Some(prev_tid) = self.created_track_id {
+                            new_trk.id = prev_tid;
+                        } else {
+                            self.created_track_id = Some(new_trk.id);
+                        }
                         let new_id = new_trk.id;
                         project.timeline.audio_tracks.push(new_trk);
-                        self.created_track_id = Some(new_id);
+                        self.did_create_track = true;
                         new_id
                     };
 
-                    let link = clip_link.unwrap_or_else(LinkId::new);
+                    let link = clip_link.unwrap_or_else(|| {
+                        let id = self.created_link_id.unwrap_or_default();
+                        self.created_link_id = Some(id);
+                        id
+                    });
                     if let Some(v_trk) = project.timeline.find_track_mut(trk_id)
                         && let Some(v_clip) = v_trk.find_clip_mut(self.clip_id)
                     {
@@ -1409,8 +1445,11 @@ impl Command for ReplaceClipAudio {
         }
 
         if let Err(e) = project.timeline.validate(&project.media) {
-            if let Some(tid) = self.created_track_id.take() {
+            if self.did_create_track
+                && let Some(tid) = self.created_track_id
+            {
                 project.timeline.audio_tracks.retain(|t| t.id != tid);
+                self.did_create_track = false;
             }
             project.timeline = backup;
             return Err(e.into());
@@ -1420,8 +1459,11 @@ impl Command for ReplaceClipAudio {
     }
 
     fn revert(&mut self, project: &mut Project) {
-        if let Some(tid) = self.created_track_id.take() {
+        if self.did_create_track
+            && let Some(tid) = self.created_track_id
+        {
             project.timeline.audio_tracks.retain(|t| t.id != tid);
+            self.did_create_track = false;
         }
         if let Some(delta) = self.prev_delta.take() {
             delta.restore(&mut project.timeline);

@@ -29,6 +29,7 @@ pub enum PaletteCommand {
     AddTitlePreset(TitlePreset),
     ApplyColorPreset(ColorPreset),
     ApplyAspectPreset(AspectPreset),
+    AutoReframeVertical,
     AddVideoTrack,
     AddAudioTrack,
     ToggleScopes,
@@ -81,6 +82,12 @@ pub fn build_palette_entries() -> Vec<PaletteEntry> {
             "Split Clip at Playhead",
             "Разрезать клип по курсору",
             "S",
+        ),
+        static_entry(
+            PaletteCommand::AutoReframeVertical,
+            "Auto-Reframe Selected Clip (Fill 9:16)",
+            "Авто-кадрирование клипа (заполнить 9:16)",
+            "",
         ),
         static_entry(
             PaletteCommand::InsertFreezeFrame,
@@ -564,6 +571,13 @@ mod tests {
             pal.filtered_entries()
                 .iter()
                 .any(|e| e.cmd == PaletteCommand::ApplyAspectPreset(AspectPreset::VerticalShorts))
+        );
+
+        pal.query = "reframe".into();
+        assert!(
+            pal.filtered_entries()
+                .iter()
+                .any(|e| e.cmd == PaletteCommand::AutoReframeVertical)
         );
     }
 }

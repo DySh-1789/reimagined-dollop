@@ -30,19 +30,29 @@ pub enum ShortcutAction {
     Import,
 }
 
+#[allow(dead_code)]
 pub fn poll_shortcuts(ctx: &egui::Context) -> Option<ShortcutAction> {
-    // Allow Ctrl+K and Ctrl+Shift+P even when another widget has focus
+    poll_shortcuts_with_palette(ctx, false)
+}
+
+pub fn poll_shortcuts_with_palette(
+    ctx: &egui::Context,
+    palette_open: bool,
+) -> Option<ShortcutAction> {
+    let wants_kb = ctx.egui_wants_keyboard_input();
+    // Keep Ctrl+Shift+P global; allow Ctrl+K when no text widget has focus or while toggling closed.
     let palette_pressed = ctx.input(|i| {
-        (i.modifiers.command && !i.modifiers.shift && !i.modifiers.alt && i.key_pressed(Key::K))
-            || (i.modifiers.command
-                && i.modifiers.shift
+        (i.modifiers.command && i.modifiers.shift && !i.modifiers.alt && i.key_pressed(Key::P))
+            || ((!wants_kb || palette_open)
+                && i.modifiers.command
+                && !i.modifiers.shift
                 && !i.modifiers.alt
-                && i.key_pressed(Key::P))
+                && i.key_pressed(Key::K))
     });
     if palette_pressed {
         return Some(ShortcutAction::CommandPalette);
     }
-    if ctx.egui_wants_keyboard_input() {
+    if wants_kb {
         return None;
     }
     ctx.input(|i| {

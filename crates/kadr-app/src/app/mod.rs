@@ -382,6 +382,15 @@ impl KadrApp {
         {
             self.selected_title = None;
         }
+        if let Some((trk_id, tr_id)) = self.selected_transition
+            && !self
+                .project
+                .timeline
+                .find_track(trk_id)
+                .is_some_and(|t| t.transitions.iter().any(|tr| tr.id == tr_id))
+        {
+            self.selected_transition = None;
+        }
         self.mark_dirty();
         self.playback.sync_project(&self.project);
     }

@@ -16,7 +16,7 @@ fn vs_main(@builtin(vertex_index) idx: u32) -> VsOut {
 }
 
 fn linear_to_srgb_ch(c: f32) -> f32 {
-    let x = clamp(c, 0.0, 1.0);
+    let x = clamp(select(0.0, c, c == c), 0.0, 1.0);
     if x <= 0.0031308 {
         return x * 12.92;
     }

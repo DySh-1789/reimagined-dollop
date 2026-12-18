@@ -239,6 +239,11 @@ where
                 meter_cb.decay_silence_dt(block_dt);
                 return;
             }
+            if seek_gen_cb.load(Ordering::Acquire) != local_ack {
+                data.fill(T::EQUILIBRIUM);
+                meter_cb.decay_silence_dt(block_dt);
+                return;
+            }
             let avail_frames = (consumer.slots() / 2).min(out_frames);
             let mut pk_l = 0.0_f32;
             let mut pk_r = 0.0_f32;
@@ -300,12 +305,11 @@ where
                 played_cb.fetch_add(avail_frames as u64, Ordering::Release);
             }
         },
-        move |err| {
+        move |_err| {
             err_failed.store(true, Ordering::Release);
             // Release any pending flush barrier immediately if the output device fails/disconnects.
             let sg = err_seek_gen.load(Ordering::Acquire);
             err_ack_gen.fetch_max(sg, Ordering::AcqRel);
-            tracing::warn!("cpal output stream error: {err}");
         },
         None,
     )?;

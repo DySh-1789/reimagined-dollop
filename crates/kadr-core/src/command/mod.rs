@@ -304,7 +304,7 @@ pub(super) fn prune_invalid_transitions_on_track(
         if lh > left.duration || rh > right.duration {
             return false;
         }
-        if !la.is_image && left.source_end() + rh.scale(left.speed) > la.duration {
+        if !la.is_image && left.source_end().saturating_add(rh.scale(left.speed)) > la.duration {
             return false;
         }
         if !ra.is_image && right.source_in < lh.scale(right.speed) {

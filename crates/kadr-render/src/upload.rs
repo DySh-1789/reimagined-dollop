@@ -39,6 +39,8 @@ struct CachedFrame {
 pub struct FrameUploader {
     dummy_view: wgpu::TextureView,
     _dummy_tex: wgpu::Texture,
+    dummy_uv_view: wgpu::TextureView,
+    _dummy_uv_tex: wgpu::Texture,
     free_pool: HashMap<PlaneKey, Vec<PooledTex>>,
     cached_frames: HashMap<u64, CachedFrame>,
     scratch_used: Vec<(PlaneKey, PooledTex)>,
@@ -86,9 +88,45 @@ impl FrameUploader {
             },
         );
         let dummy_view = dummy_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let dummy_uv_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("kadr_dummy_uv_1x1"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rg8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &dummy_uv_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &[128u8, 128u8],
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(2),
+                rows_per_image: Some(1),
+            },
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+        let dummy_uv_view = dummy_uv_tex.create_view(&wgpu::TextureViewDescriptor::default());
         Self {
             dummy_view,
             _dummy_tex: dummy_tex,
+            dummy_uv_view,
+            _dummy_uv_tex: dummy_uv_tex,
             free_pool: HashMap::new(),
             cached_frames: HashMap::new(),
             scratch_used: Vec::new(),
@@ -269,7 +307,13 @@ impl FrameUploader {
                     .planes
                     .get(1)
                     .map(|(_, pt)| pt.view.clone())
-                    .unwrap_or_else(|| self.dummy_view.clone());
+                    .unwrap_or_else(|| {
+                        if frame.format == PixelFormat::Nv12 {
+                            self.dummy_uv_view.clone()
+                        } else {
+                            self.dummy_view.clone()
+                        }
+                    });
                 let p2 = entry
                     .planes
                     .get(2)
@@ -296,7 +340,9 @@ impl FrameUploader {
 
         let mut uploaded_planes: Vec<(PlaneKey, PooledTex)> = Vec::with_capacity(3);
         let dummy = self.dummy_view.clone();
+        let dummy_uv = self.dummy_uv_view.clone();
         let dummy_triple = || (dummy.clone(), dummy.clone(), dummy.clone());
+        let dummy_nv12_triple = || (dummy.clone(), dummy_uv.clone(), dummy.clone());
         let (p0, p1, p2) = match frame.format {
             PixelFormat::Yuv420p => {
                 if frame.planes.len() < 3 {
@@ -358,7 +404,7 @@ impl FrameUploader {
             }
             PixelFormat::Nv12 => {
                 if frame.planes.len() < 2 {
-                    dummy_triple()
+                    dummy_nv12_triple()
                 } else {
                     let cw = w.div_ceil(2);
                     let ch = h.div_ceil(2);
@@ -396,7 +442,7 @@ impl FrameUploader {
                             for (k, pt) in [t0, t1].into_iter().flatten() {
                                 self.free_pool.entry(k).or_default().push(pt);
                             }
-                            dummy_triple()
+                            dummy_nv12_triple()
                         }
                     }
                 }
@@ -424,7 +470,9 @@ impl FrameUploader {
             }
         };
 
-        self.upload_count = self.upload_count.saturating_add(1);
+        if !uploaded_planes.is_empty() {
+            self.upload_count = self.upload_count.saturating_add(1);
+        }
         let entry_bytes: usize = uploaded_planes.iter().map(|(_, pt)| pt.bytes).sum();
 
         if frame.frame_id != 0 && !uploaded_planes.is_empty() {
@@ -500,7 +548,10 @@ impl FrameUploader {
             return None;
         }
         let min_row = width.checked_mul(bpp)?;
-        let bpr = stride.max(min_row);
+        if stride < min_row {
+            return None;
+        }
+        let bpr = stride;
         let needed_bytes = (bpr as usize)
             .checked_mul(height.saturating_sub(1) as usize)?
             .checked_add(min_row as usize)?;

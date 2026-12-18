@@ -5,6 +5,7 @@ pub mod command;
 pub mod frame;
 pub mod io;
 pub mod keyframes;
+pub mod lut;
 pub mod marker;
 pub mod media;
 pub mod project;
@@ -15,7 +16,8 @@ pub mod transition;
 
 pub use budget::{MemoryBudget, MemoryBudgetPreset};
 pub use captions::{
-    CaptionCue, CaptionId, format_ass, format_srt, format_vtt, parse_srt, parse_vtt,
+    CaptionCue, CaptionId, CaptionStyle, caption_active_word_index, caption_pop_scale, format_ass,
+    format_srt, format_vtt, parse_srt, parse_vtt,
 };
 pub use clip::{
     BlendMode, Clip, ClipAudio, ClipAudioDsp, ClipEffectsParams, ClipId, ColorPreset, EffectId,
@@ -37,6 +39,7 @@ pub use io::{
     save_project, write_autosave,
 };
 pub use keyframes::{ClipKeyframes, Easing, Keyframe, KeyframeParam, KeyframeTrack};
+pub use lut::{CinemaLutPreset, CubeLut, LutGradeParams, parse_cube_lut};
 pub use marker::{Marker, MarkerColor, MarkerId, format_youtube_chapters};
 pub use media::{
     AudioStreamInfo, ColorInfo, ColorRange, ColorSpace, MediaAsset, MediaId, MediaPool,

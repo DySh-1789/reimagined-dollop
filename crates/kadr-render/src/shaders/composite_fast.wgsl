@@ -95,7 +95,7 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
 }
 
 fn srgb_to_linear_ch(c: f32) -> f32 {
-    let x = clamp(c, 0.0, 1.0);
+    let x = clamp(select(0.0, c, c == c), 0.0, 1.0);
     if x <= 0.04045 {
         return x / 12.92;
     }

@@ -54,11 +54,11 @@ pub fn detect_silences(
     let padding = if cfg.padding_secs.is_finite() {
         cfg.padding_secs.max(0.0) as f64
     } else {
-        0.0
+        SilenceConfig::default().padding_secs as f64
     };
 
     let sr = sample_rate as f64;
-    let win_frames = ((sample_rate as usize * 20) / 1000).max(1);
+    let win_frames = ((sample_rate as u64 * 20) / 1000).max(1) as usize;
 
     let mut intervals = Vec::new();
     let mut silent_start: Option<usize> = None;

@@ -1,4 +1,6 @@
-use super::{Command, EditError, TimelineDelta, ensure_unlocked};
+use super::{
+    Command, EditError, TimelineDelta, ensure_unlocked, prune_invalid_transitions_on_track,
+};
 use crate::clip::ClipId;
 use crate::project::Project;
 use crate::time::{Rational, Time};
@@ -9,7 +11,7 @@ const MIN_AUTO_TRIM_CLIP_DURATION_MS: i64 = 80;
 const MIN_AUTO_TRIM_TRANSITION_DURATION_MS: i64 = 80;
 
 fn floor_div_speed(source: Time, speed: Rational) -> Time {
-    if source.0 <= 0 {
+    if source.0 <= 0 || speed.num == 0 {
         return Time::ZERO;
     }
     let ticks = ((source.0 as i128) * (speed.den as i128)) / (speed.num as i128);
@@ -247,18 +249,27 @@ impl Command for AddTransition {
                         clip.timeline_start -= ripple_shift;
                     }
                 }
+                if need_left.0 > 0 || need_right.0 > 0 {
+                    prune_invalid_transitions_on_track(trk, &project.media);
+                }
 
                 effective_dur
             }
         } else {
-            let max_dur = trk
-                .max_transition_duration(left_idx, &project.media)
-                .ok_or(EditError::InsufficientHandles)?;
-            if trk.clips.get(left_idx + 1).map(|c| c.id) != Some(self.right) {
+            let right_idx = left_idx + 1;
+            if trk.clips.get(right_idx).map(|c| c.id) != Some(self.right) {
                 return Err(EditError::Validation(
                     ValidationError::TransitionNotAdjacent(TransitionId::new()),
                 ));
             }
+            if trk.clips[left_idx].timeline_end() != trk.clips[right_idx].timeline_start {
+                return Err(EditError::Validation(
+                    ValidationError::TransitionNotAdjacent(TransitionId::new()),
+                ));
+            }
+            let max_dur = trk
+                .max_transition_duration(left_idx, &project.media)
+                .ok_or(EditError::InsufficientHandles)?;
             let clamped = self.duration.min(max_dur);
             if clamped.0 <= 0 {
                 return Err(EditError::InsufficientHandles);
@@ -423,6 +434,7 @@ impl Command for SetTransitionDuration {
         };
         if let Some(other) = next.as_any_mut().downcast_mut::<Self>()
             && other.merge_key == Some(k)
+            && other.track_id == self.track_id
             && other.transition_id == self.transition_id
         {
             self.duration = other.duration;

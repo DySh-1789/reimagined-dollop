@@ -62,6 +62,7 @@ pub struct Mp4Encoder {
     v_ost_tb: ffmpeg_next::Rational,
     v_pix_fmt: format::Pixel,
     v_frame: frame::Video,
+    v_last_dts: Option<i64>,
     a_stream_idx: usize,
     a_encoder: encoder::Audio,
     a_enc_tb: ffmpeg_next::Rational,
@@ -71,6 +72,8 @@ pub struct Mp4Encoder {
     a_pending_interleaved: Vec<f32>,
     a_pending_offset: usize,
     a_samples_written: i64,
+    a_last_pts: Option<i64>,
+    a_last_dts: Option<i64>,
     width: u32,
     height: u32,
     encoder_name: String,
@@ -113,11 +116,9 @@ impl Mp4Encoder {
         let mut v_ost = octx.add_stream(v_codec)?;
         let v_stream_idx = v_ost.index();
         v_ost.set_parameters(&v_opened);
-        let v_enc_tb = ffmpeg_next::Rational(cfg.fps.den as i32, cfg.fps.num as i32);
-        v_ost.set_avg_frame_rate(ffmpeg_next::Rational(
-            cfg.fps.num as i32,
-            cfg.fps.den as i32,
-        ));
+        let (fps_num, fps_den) = fps_to_i32(cfg.fps)?;
+        let v_enc_tb = ffmpeg_next::Rational(fps_den, fps_num);
+        v_ost.set_avg_frame_rate(ffmpeg_next::Rational(fps_num, fps_den));
         v_ost.set_time_base(v_enc_tb);
 
         // 2. Open AAC audio encoder (planar f32 stereo)
@@ -171,6 +172,7 @@ impl Mp4Encoder {
             v_ost_tb,
             v_pix_fmt,
             v_frame,
+            v_last_dts: None,
             a_stream_idx,
             a_encoder: a_opened,
             a_enc_tb,
@@ -180,6 +182,8 @@ impl Mp4Encoder {
             a_pending_interleaved: Vec::new(),
             a_pending_offset: 0,
             a_samples_written: 0,
+            a_last_pts: None,
+            a_last_dts: None,
             width: cfg.width,
             height: cfg.height,
             encoder_name,
@@ -241,6 +245,15 @@ impl Mp4Encoder {
     }
 
     pub fn write_audio_interleaved(&mut self, samples_f32: &[f32]) -> Result<(), MediaError> {
+        if !samples_f32.len().is_multiple_of(2) {
+            return Err(MediaError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "interleaved stereo audio buffer must have an even length, got {}",
+                    samples_f32.len()
+                ),
+            )));
+        }
         self.a_pending_interleaved.extend_from_slice(samples_f32);
         let chunk_len = self.a_frame_size * 2;
         while self.a_pending_interleaved.len() - self.a_pending_offset >= chunk_len {
@@ -251,6 +264,8 @@ impl Mp4Encoder {
                 &mut self.a_frame,
                 &mut self.a_encoder,
                 &mut self.a_samples_written,
+                &mut self.a_last_pts,
+                &mut self.a_last_dts,
                 self.a_stream_idx,
                 self.a_enc_tb,
                 self.a_ost_tb,
@@ -281,6 +296,19 @@ impl Mp4Encoder {
                     }
                     pkt.set_stream(self.v_stream_idx);
                     pkt.rescale_ts(self.v_enc_tb, self.v_ost_tb);
+                    if let Some(dts) = pkt.dts() {
+                        let dts = match self.v_last_dts {
+                            Some(prev) if dts <= prev => prev.saturating_add(1),
+                            _ => dts,
+                        };
+                        pkt.set_dts(Some(dts));
+                        self.v_last_dts = Some(dts);
+                        if let Some(pts) = pkt.pts()
+                            && pts < dts
+                        {
+                            pkt.set_pts(Some(dts));
+                        }
+                    }
                     pkt.write_interleaved(&mut self.octx)?;
                 }
                 Err(ffmpeg_next::Error::Other { errno }) if errno == ffmpeg_next::error::EAGAIN => {
@@ -299,6 +327,8 @@ impl Mp4Encoder {
             self.a_stream_idx,
             self.a_enc_tb,
             self.a_ost_tb,
+            &mut self.a_last_pts,
+            &mut self.a_last_dts,
             &mut self.octx,
         )
     }
@@ -316,6 +346,8 @@ impl Mp4Encoder {
                 &mut self.a_frame,
                 &mut self.a_encoder,
                 &mut self.a_samples_written,
+                &mut self.a_last_pts,
+                &mut self.a_last_dts,
                 self.a_stream_idx,
                 self.a_enc_tb,
                 self.a_ost_tb,
@@ -331,6 +363,22 @@ impl Mp4Encoder {
     }
 }
 
+fn fps_to_i32(fps: Rational) -> Result<(i32, i32), MediaError> {
+    let num = i32::try_from(fps.num).map_err(|_| {
+        MediaError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("export fps numerator out of i32 range: {}", fps.num),
+        ))
+    })?;
+    let den = i32::try_from(fps.den).map_err(|_| {
+        MediaError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("export fps denominator out of i32 range: {}", fps.den),
+        ))
+    })?;
+    Ok((num, den))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn encode_audio_slice(
     interleaved: &[f32],
@@ -338,6 +386,8 @@ fn encode_audio_slice(
     a_frame: &mut frame::Audio,
     a_encoder: &mut encoder::Audio,
     a_samples_written: &mut i64,
+    a_last_pts: &mut Option<i64>,
+    a_last_dts: &mut Option<i64>,
     a_stream_idx: usize,
     a_enc_tb: ffmpeg_next::Rational,
     a_ost_tb: ffmpeg_next::Rational,
@@ -374,7 +424,15 @@ fn encode_audio_slice(
     }
 
     a_encoder.send_frame(a_frame)?;
-    drain_audio_packets_inner(a_encoder, a_stream_idx, a_enc_tb, a_ost_tb, octx)
+    drain_audio_packets_inner(
+        a_encoder,
+        a_stream_idx,
+        a_enc_tb,
+        a_ost_tb,
+        a_last_pts,
+        a_last_dts,
+        octx,
+    )
 }
 
 fn drain_audio_packets_inner(
@@ -382,6 +440,8 @@ fn drain_audio_packets_inner(
     a_stream_idx: usize,
     a_enc_tb: ffmpeg_next::Rational,
     a_ost_tb: ffmpeg_next::Rational,
+    last_pts: &mut Option<i64>,
+    last_dts: &mut Option<i64>,
     octx: &mut format::context::Output,
 ) -> Result<(), MediaError> {
     let mut pkt = Packet::empty();
@@ -390,6 +450,30 @@ fn drain_audio_packets_inner(
             Ok(()) => {
                 pkt.set_stream(a_stream_idx);
                 pkt.rescale_ts(a_enc_tb, a_ost_tb);
+                if let Some(dts) = pkt.dts() {
+                    let dts = match *last_dts {
+                        Some(prev) if dts <= prev => prev.saturating_add(1),
+                        _ => dts,
+                    };
+                    pkt.set_dts(Some(dts));
+                    *last_dts = Some(dts);
+                }
+                if let Some(pts) = pkt.pts() {
+                    let mut pts = match *last_pts {
+                        Some(prev) if pts <= prev => prev.saturating_add(1),
+                        _ => pts,
+                    };
+                    if let Some(dts) = pkt.dts()
+                        && pts < dts
+                    {
+                        pts = dts;
+                    }
+                    pkt.set_pts(Some(pts));
+                    *last_pts = Some(pts);
+                }
+                if pkt.duration() <= 0 {
+                    pkt.set_duration(1);
+                }
                 pkt.write_interleaved(octx)?;
             }
             Err(ffmpeg_next::Error::Other { errno }) if errno == ffmpeg_next::error::EAGAIN => {
@@ -495,12 +579,10 @@ fn open_video_encoder(
             enc.set_width(cfg.width);
             enc.set_height(cfg.height);
             enc.set_format(pix_fmt);
-            let fps_rat = ffmpeg_next::Rational(cfg.fps.num as i32, cfg.fps.den as i32);
+            let (fps_num, fps_den) = fps_to_i32(cfg.fps)?;
+            let fps_rat = ffmpeg_next::Rational(fps_num, fps_den);
             enc.set_frame_rate(Some(fps_rat));
-            enc.set_time_base(ffmpeg_next::Rational(
-                cfg.fps.den as i32,
-                cfg.fps.num as i32,
-            ));
+            enc.set_time_base(ffmpeg_next::Rational(fps_den, fps_num));
             enc.set_gop((cfg.fps.as_f64().round() as u32).max(1) * 2);
             enc.set_colorspace(color::Space::BT709);
             enc.set_color_range(color::Range::MPEG);

@@ -5,10 +5,10 @@ use crate::panels::{AppAction, EditTool};
 use crate::shortcuts::{self, ShortcutAction};
 use crate::workspace::WorkspacePreset;
 use kadr_core::{
-    AddClips, AddMarker, AddTitle, AddTrack, AspectPreset, ClearKeyframes, Clip,
+    AddClips, AddMarker, AddTitle, AddTrack, AspectPreset, CaptionStyle, ClearKeyframes, Clip,
     ClipAttributesClipboard, ClipId, ClipPropsSnapshot, ColorPreset, Command, EditError,
-    InsertFreezeFrame, LinkId, Marker, MarkerColor, MediaId, PasteClipAttributes, Project,
-    Rational, RemoveAudioOnly, RemoveClips, RemoveKeyframe, RemoveTitle, RemoveTransition,
+    InsertFreezeFrame, LinkId, LutGradeParams, Marker, MarkerColor, MediaId, PasteClipAttributes,
+    Project, Rational, RemoveAudioOnly, RemoveClips, RemoveKeyframe, RemoveTitle, RemoveTransition,
     ReplaceClipAudio, RippleDelete, SetClipAudioDsp, SetClipEffects, SetClipProps, SetKeyframe,
     SetSequenceSettings, SetTransitionKind, SplitAt, Time, TitlePreset, Track, TrackId, TrackKind,
     UnlinkClips, UpdateTitle, format_youtube_chapters, remove_autosave,
@@ -64,6 +64,16 @@ impl Command for SetClipSpeedCmd {
                 let old_rate = clip.speed.as_f64().max(1e-4);
                 let src_span_ticks = (clip.duration.0 as f64 * old_rate).round();
                 let next_dur = Time((src_span_ticks / new_rate).round().max(40_000.0) as i64);
+                let new_end = clip.timeline_start + next_dur;
+                if trk.clips.iter().any(|other| {
+                    other.id != cid
+                        && other.timeline_start < new_end
+                        && other.timeline_end() > clip.timeline_start
+                }) {
+                    return Err(EditError::InvalidEdit(
+                        "speed change would overlap adjacent clip",
+                    ));
+                }
                 updates.push((trk.id, cid, clip.speed, clip.duration, next_dur));
             }
         }
@@ -93,6 +103,181 @@ impl Command for SetClipSpeedCmd {
 
     fn label(&self) -> &str {
         "Set Clip Speed"
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+/// Single-step undoable command applying both basic color adjustments and 3-way color wheels
+/// from a `.cube` LUT or built-in cinema LUT preset.
+#[derive(Debug)]
+struct ApplyLutGradeCmd {
+    props_cmd: SetClipProps,
+    effects_cmd: SetClipEffects,
+}
+
+impl ApplyLutGradeCmd {
+    fn new(clip: &Clip, grade: LutGradeParams) -> Self {
+        let mut snap = ClipPropsSnapshot::from_clip(clip);
+        snap.color_adjust = (grade.brightness, grade.contrast, grade.saturation);
+        let mut next_fx = clip.effects_params();
+        next_fx.temperature = grade.temperature;
+        next_fx.tint = grade.tint;
+        next_fx.lift = grade.lift;
+        next_fx.gamma = [
+            (1.0 + grade.gamma[0]).clamp(0.1, 4.0),
+            (1.0 + grade.gamma[1]).clamp(0.1, 4.0),
+            (1.0 + grade.gamma[2]).clamp(0.1, 4.0),
+        ];
+        next_fx.gain = [
+            (1.0 + grade.gain[0]).clamp(0.0, 4.0),
+            (1.0 + grade.gain[1]).clamp(0.0, 4.0),
+            (1.0 + grade.gain[2]).clamp(0.0, 4.0),
+        ];
+        Self {
+            props_cmd: SetClipProps::new(clip.id, snap, None),
+            effects_cmd: SetClipEffects::new(clip.id, next_fx),
+        }
+    }
+}
+
+impl Command for ApplyLutGradeCmd {
+    fn apply(&mut self, project: &mut Project) -> Result<(), EditError> {
+        self.props_cmd.apply(project)?;
+        if let Err(err) = self.effects_cmd.apply(project) {
+            self.props_cmd.revert(project);
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn revert(&mut self, project: &mut Project) {
+        self.effects_cmd.revert(project);
+        self.props_cmd.revert(project);
+    }
+
+    fn label(&self) -> &str {
+        "Apply 3D LUT Grade"
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+/// Single-step undoable command applying both basic color adjustments and effect parameters
+/// for a color preset so a single Undo reverts both.
+#[derive(Debug)]
+struct ApplyColorGradeCmd {
+    props_cmd: SetClipProps,
+    effects_cmd: SetClipEffects,
+}
+
+impl ApplyColorGradeCmd {
+    fn new(
+        clip_id: ClipId,
+        props: ClipPropsSnapshot,
+        effects: kadr_core::ClipEffectsParams,
+    ) -> Self {
+        Self {
+            props_cmd: SetClipProps::new(clip_id, props, None),
+            effects_cmd: SetClipEffects::new(clip_id, effects),
+        }
+    }
+}
+
+impl Command for ApplyColorGradeCmd {
+    fn apply(&mut self, project: &mut Project) -> Result<(), EditError> {
+        self.props_cmd.apply(project)?;
+        if let Err(err) = self.effects_cmd.apply(project) {
+            self.props_cmd.revert(project);
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn revert(&mut self, project: &mut Project) {
+        self.effects_cmd.revert(project);
+        self.props_cmd.revert(project);
+    }
+
+    fn label(&self) -> &str {
+        "Apply Color Preset"
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+/// Atomic undoable command updating audio gain on a clip and its linked siblings together.
+#[derive(Debug)]
+struct SetClipsGainCmd {
+    cmds: Vec<SetClipProps>,
+}
+
+impl Command for SetClipsGainCmd {
+    fn apply(&mut self, project: &mut Project) -> Result<(), EditError> {
+        for i in 0..self.cmds.len() {
+            if let Err(err) = self.cmds[i].apply(project) {
+                for j in (0..i).rev() {
+                    self.cmds[j].revert(project);
+                }
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
+    fn revert(&mut self, project: &mut Project) {
+        for cmd in self.cmds.iter_mut().rev() {
+            cmd.revert(project);
+        }
+    }
+
+    fn label(&self) -> &str {
+        "Adjust Clip Gain"
+    }
+
+    fn is_clip_props_only(&self) -> bool {
+        true
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+/// Local undoable command for switching the active Shorts/Reels caption style preset.
+#[derive(Debug)]
+struct SetCaptionStyleCmd {
+    next: CaptionStyle,
+    prev: Option<CaptionStyle>,
+}
+
+impl SetCaptionStyleCmd {
+    fn new(next: CaptionStyle) -> Self {
+        Self { next, prev: None }
+    }
+}
+
+impl Command for SetCaptionStyleCmd {
+    fn apply(&mut self, project: &mut Project) -> Result<(), EditError> {
+        self.prev = Some(project.timeline.caption_style);
+        project.timeline.caption_style = self.next;
+        Ok(())
+    }
+
+    fn revert(&mut self, project: &mut Project) {
+        if let Some(prev) = self.prev {
+            project.timeline.caption_style = prev;
+        }
+    }
+
+    fn label(&self) -> &str {
+        "Set Caption Style"
     }
 
     fn as_any_mut(&mut self) -> &mut dyn Any {
@@ -461,8 +646,7 @@ impl KadrApp {
 
         let mut props = ClipPropsSnapshot::from_clip(clip);
         props.color_adjust = color_adjust;
-        self.execute_command(Box::new(SetClipProps::new(cid, props, None)));
-        self.execute_command(Box::new(SetClipEffects::new(cid, next_fx)));
+        self.execute_command(Box::new(ApplyColorGradeCmd::new(cid, props, next_fx)));
         self.set_status(format!(
             "{}: {}",
             self.lang.t("Color preset", "Цветовой пресет"),
@@ -522,12 +706,16 @@ impl KadrApp {
                 }
             }
         }
+        let mut cmds = Vec::with_capacity(target_ids.len());
         for cid in target_ids {
             if let Some((_, clip)) = self.project.timeline.find_clip(cid) {
                 let mut snap = ClipPropsSnapshot::from_clip(clip);
                 snap.audio.gain_db = (snap.audio.gain_db + gain_db).clamp(-60.0, 24.0);
-                self.execute_command(Box::new(SetClipProps::new(cid, snap, None)));
+                cmds.push(SetClipProps::new(cid, snap, None));
             }
+        }
+        if !cmds.is_empty() {
+            self.execute_command(Box::new(SetClipsGainCmd { cmds }));
         }
     }
 
@@ -646,6 +834,61 @@ impl KadrApp {
             self.lang
                 .t("Removed silent segments", "Удалено пауз тишины")
         ));
+    }
+
+    fn auto_reframe_selected_clip(&mut self) {
+        let Some(cid) = self.primary_selected_clip() else {
+            self.set_status(self.lang.t(
+                "Select a video clip first to auto-reframe",
+                "Сначала выберите видеоклип для авто-кадрирования",
+            ));
+            return;
+        };
+        let Some((trk, clip)) = self.project.timeline.find_clip(cid) else {
+            return;
+        };
+        if trk.kind != TrackKind::Video {
+            self.set_status(self.lang.t(
+                "Auto-reframe applies to video clips only",
+                "Авто-кадрирование применимо только к видеоклипам",
+            ));
+            return;
+        }
+        let (src_w, src_h, src_rot) = self
+            .project
+            .media
+            .get(clip.source)
+            .and_then(|a| a.video.as_ref())
+            .map(|v| (v.width, v.height, v.rotation_deg as i16))
+            .unwrap_or((self.project.settings.width, self.project.settings.height, 0));
+        let cover = crate::panels::inspector::compute_cover_scale(
+            self.project.settings.width,
+            self.project.settings.height,
+            src_w,
+            src_h,
+            src_rot,
+        );
+        let mut next_t = clip.transform;
+        next_t.scale_x = cover;
+        next_t.scale_y = cover;
+        next_t.y = 0.0;
+        let snap = ClipPropsSnapshot {
+            transform: next_t,
+            opacity: clip.opacity,
+            audio: clip.audio,
+            color_adjust: clip.color_adjust(),
+        };
+        let before_rev = self.history.revision();
+        self.execute_command(Box::new(SetClipProps::new(cid, snap, None)));
+        if self.history.revision() != before_rev {
+            self.set_status(format!(
+                "{} ({cover:.2}x)",
+                self.lang.t(
+                    "Auto-reframed clip to fill frame",
+                    "Клип масштабирован под кадр"
+                )
+            ));
+        }
     }
 
     fn copy_youtube_chapters(&mut self, ctx: &egui::Context) {
@@ -939,6 +1182,7 @@ impl KadrApp {
             PaletteCommand::AddTitlePreset(preset) => self.add_title_preset(preset, None),
             PaletteCommand::ApplyColorPreset(preset) => self.apply_color_preset(None, preset),
             PaletteCommand::ApplyAspectPreset(preset) => self.apply_aspect_preset(preset),
+            PaletteCommand::AutoReframeVertical => self.auto_reframe_selected_clip(),
             PaletteCommand::AddVideoTrack => {
                 let n = self.project.timeline.video_tracks.len() + 1;
                 self.execute_command(Box::new(AddTrack::new(TrackKind::Video, format!("V{n}"))));
@@ -997,6 +1241,7 @@ impl KadrApp {
                     .dropped_files
                     .iter()
                     .map(|f| f.path().to_path_buf())
+                    .filter(|p| !p.as_os_str().is_empty())
                     .collect()
             });
             if !dropped.is_empty() {
@@ -1011,7 +1256,8 @@ impl KadrApp {
             && !self.dialogs.ai_dialog.open
             && !self.dialogs.close_confirm_open
             && self.dialogs.marker_edit.is_none()
-            && let Some(act) = shortcuts::poll_shortcuts(ctx)
+            && let Some(act) =
+                shortcuts::poll_shortcuts_with_palette(ctx, self.dialogs.command_palette.open)
             && (act == ShortcutAction::CommandPalette || !self.dialogs.command_palette.open)
         {
             self.handle_shortcut(ctx, act);
@@ -1067,6 +1313,16 @@ impl KadrApp {
                 AppAction::ApplyColorPreset(preset) => {
                     self.apply_color_preset(None, preset);
                 }
+                AppAction::ApplyLutGrade { clip_id, grade } => {
+                    if let Some(clip) = self
+                        .project
+                        .timeline
+                        .find_clip(clip_id)
+                        .map(|(_, c)| c.clone())
+                    {
+                        self.execute_command(Box::new(ApplyLutGradeCmd::new(&clip, grade)));
+                    }
+                }
                 AppAction::ApplyAspectPreset(preset) => self.apply_aspect_preset(preset),
                 AppAction::CopyClipAttributes => self.copy_clip_attributes(None),
                 AppAction::PasteClipAttributes => self.paste_clip_attributes(),
@@ -1106,6 +1362,17 @@ impl KadrApp {
                     self.execute_command(Box::new(RemoveTitle::new(tid)));
                     if self.history.revision() != before_rev && self.selected_title == Some(tid) {
                         self.selected_title = None;
+                    }
+                }
+                AppAction::SetCaptionStyle(style) => {
+                    let before_rev = self.history.revision();
+                    self.execute_command(Box::new(SetCaptionStyleCmd::new(style)));
+                    if self.history.revision() != before_rev {
+                        self.set_status(format!(
+                            "{}: {}",
+                            self.lang.t("Caption style", "Стиль субтитров"),
+                            self.lang.t(style.label(), style.label_ru())
+                        ));
                     }
                 }
                 AppAction::ToggleScopes => {

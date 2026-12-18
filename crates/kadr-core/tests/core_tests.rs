@@ -1467,8 +1467,9 @@ fn v033_keyframe_interpolation_easing_and_split() {
     assert_eq!(left.pos_x.keys.len(), 1);
     assert_eq!(left.opacity.keys.len(), 1);
     assert!(right.pos_x.is_empty());
-    assert_eq!(right.opacity.keys.len(), 1);
-    assert_eq!(right.opacity.keys[0].time, t3 - t2);
+    assert_eq!(right.opacity.keys.len(), 2);
+    assert_eq!(right.opacity.keys[0].time, Time::ZERO);
+    assert_eq!(right.opacity.keys[1].time, t3 - t2);
 }
 
 #[test]
@@ -2742,9 +2743,9 @@ fn remove_audio_only_keeps_video_and_undoes_cleanly() {
             width: 1920,
             height: 1080,
             fps: Rational::fps(30, 1),
-            rotation_deg: 0,
-            color: ColorInfo::default(),
             is_vfr: false,
+            color: ColorInfo::default(),
+            rotation_deg: 0,
         }),
         audio: Some(AudioStreamInfo {
             stream_index: StreamIndex(1),
@@ -2827,9 +2828,9 @@ fn replace_clip_audio_replaces_existing_and_attaches_when_missing() {
             width: 1920,
             height: 1080,
             fps: Rational::fps(30, 1),
-            rotation_deg: 0,
-            color: ColorInfo::default(),
             is_vfr: false,
+            color: ColorInfo::default(),
+            rotation_deg: 0,
         }),
         audio: Some(AudioStreamInfo {
             stream_index: StreamIndex(1),
@@ -3126,4 +3127,129 @@ fn add_transition_auto_trim_keeps_existing_handles_untouched() {
     assert_eq!(proj, before);
     assert!(hist.redo(&mut proj).unwrap());
     assert_eq!(proj, after);
+}
+
+#[test]
+fn caption_style_default_labels_and_serde_backward_compat() {
+    use kadr_core::captions::CaptionStyle;
+
+    assert_eq!(CaptionStyle::default(), CaptionStyle::Classic);
+    assert_eq!(CaptionStyle::ALL.len(), 4);
+    for &style in CaptionStyle::ALL {
+        assert!(!style.label().is_empty());
+        assert!(!style.label_ru().is_empty());
+        let encoded = ron::to_string(&style).unwrap();
+        let decoded: CaptionStyle = ron::from_str(&encoded).unwrap();
+        assert_eq!(decoded, style);
+    }
+
+    // Legacy RON Timeline without `caption_style` field must deserialize to Classic.
+    let legacy_timeline_ron = "(video_tracks: [], audio_tracks: [])";
+    let tl: Timeline = ron::from_str(legacy_timeline_ron).unwrap();
+    assert_eq!(tl.caption_style, CaptionStyle::Classic);
+
+    // Round-trip non-default caption_style on Timeline.
+    let mut tl2 = Timeline {
+        caption_style: CaptionStyle::KaraokeHighlight,
+        ..Timeline::default()
+    };
+    let cue = CaptionCue::new(
+        Time::from_millis(500),
+        Time::from_millis(2000),
+        "hello world",
+    );
+    tl2.captions.push(cue.clone());
+    assert_eq!(tl2.caption_cue_at(Time::from_millis(499)), None);
+    assert_eq!(tl2.caption_cue_at(Time::from_millis(500)), Some(&cue));
+    assert_eq!(tl2.caption_cue_at(Time::from_millis(1999)), Some(&cue));
+    assert_eq!(tl2.caption_cue_at(Time::from_millis(2000)), None);
+
+    let encoded_tl = ron::to_string(&tl2).unwrap();
+    let decoded_tl: Timeline = ron::from_str(&encoded_tl).unwrap();
+    assert_eq!(decoded_tl.caption_style, CaptionStyle::KaraokeHighlight);
+}
+
+#[test]
+fn caption_active_word_index_uses_proportional_character_weights() {
+    use kadr_core::captions::caption_active_word_index;
+
+    // Empty / whitespace-only cues always return None.
+    let empty_cue = CaptionCue::new(Time::ZERO, Time::from_secs_f64(2.0), "   \t\n ");
+    assert_eq!(
+        caption_active_word_index(&empty_cue, Time::from_millis(500)),
+        None
+    );
+
+    // "hi" (2 chars) + "superlongword" (13 chars) = 15 chars over 1500ms:
+    // word 0 -> [0ms, 200ms), word 1 -> [200ms, 1500ms).
+    let cue = CaptionCue::new(
+        Time::from_millis(1000),
+        Time::from_millis(2500),
+        "hi superlongword",
+    );
+    assert_eq!(
+        caption_active_word_index(&cue, Time::from_millis(999)),
+        None
+    );
+    assert_eq!(
+        caption_active_word_index(&cue, Time::from_millis(1000)),
+        Some(0)
+    );
+    assert_eq!(
+        caption_active_word_index(&cue, Time::from_millis(1199)),
+        Some(0)
+    );
+    assert_eq!(
+        caption_active_word_index(&cue, Time::from_millis(1200)),
+        Some(1)
+    );
+    assert_eq!(
+        caption_active_word_index(&cue, Time::from_millis(2499)),
+        Some(1)
+    );
+    assert_eq!(
+        caption_active_word_index(&cue, Time::from_millis(2500)),
+        None
+    );
+
+    // Multi-byte UTF-8 (Cyrillic) counts chars, not bytes: "да" (2) vs "привет" (6) => 2:6 over 800ms.
+    let ru_cue = CaptionCue::new(Time::ZERO, Time::from_millis(800), "да привет");
+    assert_eq!(
+        caption_active_word_index(&ru_cue, Time::from_millis(199)),
+        Some(0)
+    );
+    assert_eq!(
+        caption_active_word_index(&ru_cue, Time::from_millis(200)),
+        Some(1)
+    );
+}
+
+#[test]
+fn caption_pop_scale_bounds_and_settles_after_120ms() {
+    use kadr_core::captions::caption_pop_scale;
+
+    let cue = CaptionCue::new(Time::from_millis(1000), Time::from_millis(3000), "one two");
+
+    // Outside the cue -> 1.0
+    assert!((caption_pop_scale(&cue, Time::from_millis(999)) - 1.0).abs() < 1e-6);
+    assert!((caption_pop_scale(&cue, Time::from_millis(3000)) - 1.0).abs() < 1e-6);
+
+    // During first 120ms of word 0 ([1000ms, 2000ms)) -> strictly in 1.0..=1.18 and > 1.0 near start
+    for ms in [1000, 1020, 1060, 1100, 1119] {
+        let s = caption_pop_scale(&cue, Time::from_millis(ms));
+        assert!(
+            (1.0..=1.18).contains(&s),
+            "scale {s} out of bounds at {ms}ms"
+        );
+        assert!(s > 1.0, "expected pop > 1.0 at {ms}ms, got {s}");
+    }
+
+    // Settled back to 1.0 at and after 120ms into word 0
+    assert!((caption_pop_scale(&cue, Time::from_millis(1120)) - 1.0).abs() < 1e-6);
+    assert!((caption_pop_scale(&cue, Time::from_millis(1500)) - 1.0).abs() < 1e-6);
+
+    // Pops again at start of word 1 (2000ms), then settles by 2120ms
+    let word1_start = caption_pop_scale(&cue, Time::from_millis(2000));
+    assert!((1.0..=1.18).contains(&word1_start) && word1_start > 1.0);
+    assert!((caption_pop_scale(&cue, Time::from_millis(2120)) - 1.0).abs() < 1e-6);
 }

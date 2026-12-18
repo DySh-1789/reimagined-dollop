@@ -27,7 +27,7 @@ fn unpack_hold_and_clip(packed: u64) -> (f32, f32, bool, bool) {
     (hl, hr, cl, cr)
 }
 
-/// Converts linear amplitude (`>= 0.0`) to dBFS, clamped to `[METER_MIN_DB, 0.0]`.
+/// Converts linear amplitude (`>= 0.0`) to dBFS, clamped to `[METER_MIN_DB, 6.0]`.
 #[inline]
 pub fn linear_to_dbfs(linear: f32) -> f32 {
     if !linear.is_finite() || linear <= 1e-6 {
@@ -224,7 +224,7 @@ impl AudioMeterState {
         // Lock-free bounded CAS on packed hold + clip flags prevents any TOCTOU clobbering
         // when the UI calls `reset_clip()` concurrently.
         let mut cur = self.hold_and_clip.load(Ordering::Acquire);
-        for _ in 0..4 {
+        for _ in 0..16 {
             let (prev_hl, prev_hr, prev_cl, prev_cr) = unpack_hold_and_clip(cur);
             let next_hl = flush_denormal(pk_l.max(prev_hl * hold_decay));
             let next_hr = flush_denormal(pk_r.max(prev_hr * hold_decay));

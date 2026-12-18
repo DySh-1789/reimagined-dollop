@@ -38,6 +38,99 @@ impl CaptionCue {
     }
 }
 
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CaptionStyle {
+    #[default]
+    Classic,
+    ShortsPop,
+    KaraokeHighlight,
+    BoldBox,
+}
+
+impl CaptionStyle {
+    pub const ALL: &'static [CaptionStyle] = &[
+        Self::Classic,
+        Self::ShortsPop,
+        Self::KaraokeHighlight,
+        Self::BoldBox,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Classic => "Classic",
+            Self::ShortsPop => "Shorts Pop",
+            Self::KaraokeHighlight => "Karaoke Highlight",
+            Self::BoldBox => "Bold Box",
+        }
+    }
+
+    pub const fn label_ru(self) -> &'static str {
+        match self {
+            Self::Classic => "Классический",
+            Self::ShortsPop => "Shorts Pop",
+            Self::KaraokeHighlight => "Караоке",
+            Self::BoldBox => "Жирная плашка",
+        }
+    }
+}
+
+/// Returns `(active_word_index, elapsed_in_word_slice)` for `playhead` within `[cue.start, cue.end)`.
+fn caption_active_word_slice(cue: &CaptionCue, playhead: Time) -> Option<(usize, Time)> {
+    if playhead < cue.start || playhead >= cue.end {
+        return None;
+    }
+    let total_ticks = (cue.end - cue.start).0;
+    if total_ticks <= 0 {
+        return None;
+    }
+    let mut word_count: usize = 0;
+    let mut total_weight: u128 = 0;
+    for w in cue.text.split_whitespace() {
+        word_count += 1;
+        total_weight += w.chars().count().max(1) as u128;
+    }
+    if word_count == 0 || total_weight == 0 {
+        return None;
+    }
+    let elapsed_ticks = (playhead - cue.start).0 as u128;
+    let total_ticks_u128 = total_ticks as u128;
+
+    let mut acc_weight: u128 = 0;
+    for (idx, w) in cue.text.split_whitespace().enumerate() {
+        let weight = w.chars().count().max(1) as u128;
+        let slice_start = (acc_weight * total_ticks_u128) / total_weight;
+        acc_weight += weight;
+        let slice_end = (acc_weight * total_ticks_u128) / total_weight;
+        if idx + 1 == word_count || elapsed_ticks < slice_end {
+            let elapsed_in_word = elapsed_ticks.saturating_sub(slice_start);
+            return Some((idx, Time(elapsed_in_word.min(i64::MAX as u128) as i64)));
+        }
+    }
+    None
+}
+
+/// Returns the 0-based index of the active word in `cue` at `playhead`, weighting each
+/// whitespace-delimited word by its character count across `[cue.start, cue.end)`.
+pub fn caption_active_word_index(cue: &CaptionCue, playhead: Time) -> Option<usize> {
+    caption_active_word_slice(cue, playhead).map(|(idx, _)| idx)
+}
+
+/// Returns a smooth pop scale (`1.0..=1.18`) during the first `120ms` of the active
+/// word's time slice, settling back to `1.0`.
+pub fn caption_pop_scale(cue: &CaptionCue, playhead: Time) -> f32 {
+    let Some((_, elapsed)) = caption_active_word_slice(cue, playhead) else {
+        return 1.0;
+    };
+    const POP_WINDOW_MS: f64 = 120.0;
+    let elapsed_ms = (elapsed.as_secs_f64() * 1000.0).max(0.0);
+    if elapsed_ms >= POP_WINDOW_MS {
+        return 1.0;
+    }
+    let u = (elapsed_ms / POP_WINDOW_MS) as f32;
+    let ease = 0.5 * (1.0 + (std::f32::consts::PI * u).cos());
+    (1.0 + 0.18 * ease).clamp(1.0, 1.18)
+}
+
 fn parse_non_neg_digits(s: &str) -> Option<i64> {
     let trimmed = s.trim();
     if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
@@ -169,6 +262,27 @@ pub fn parse_srt(input: &str) -> Vec<CaptionCue> {
     parse_blocks(input, false)
 }
 
+fn sanitize_cue_text(text: &str, escape_arrow: bool) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut first = true;
+    for raw_line in text.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.trim().is_empty() {
+            continue;
+        }
+        if !first {
+            out.push('\n');
+        }
+        first = false;
+        if escape_arrow && line.contains("-->") {
+            out.push_str(&line.replace("-->", "->"));
+        } else {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
 /// Formats `CaptionCue` entries as SubRip (`.srt`) subtitle text.
 pub fn format_srt(cues: &[CaptionCue]) -> String {
     let mut out = String::new();
@@ -183,7 +297,7 @@ pub fn format_srt(cues: &[CaptionCue]) -> String {
             format_timestamp(cue.start, ','),
             format_timestamp(cue.end, ',')
         );
-        let _ = writeln!(out, "{}", cue.text);
+        let _ = writeln!(out, "{}", sanitize_cue_text(&cue.text, false));
     }
     out
 }
@@ -204,7 +318,7 @@ pub fn format_vtt(cues: &[CaptionCue]) -> String {
             format_timestamp(cue.start, '.'),
             format_timestamp(cue.end, '.')
         );
-        let _ = writeln!(out, "{}", cue.text);
+        let _ = writeln!(out, "{}", sanitize_cue_text(&cue.text, true));
     }
     out
 }
@@ -221,6 +335,12 @@ fn escape_ass_text(text: &str) -> String {
                 out.push_str("\\N");
             }
             '\n' => out.push_str("\\N"),
+            '\\' => {
+                out.push_str("\\\\");
+                if matches!(chars.peek(), Some('N' | 'n' | 'h')) {
+                    out.push('\u{200b}');
+                }
+            }
             '{' => out.push('('),
             '}' => out.push(')'),
             other => out.push(other),
