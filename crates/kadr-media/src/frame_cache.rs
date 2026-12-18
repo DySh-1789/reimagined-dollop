@@ -124,7 +124,7 @@ impl FrameCache {
         } else {
             self.entry_count += 1;
         }
-        self.total_bytes += bytes;
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
         self.lru.push_back((media_id, pts_ticks, entry_gen));
         self.write_gen.fetch_add(1, Ordering::Release);
 

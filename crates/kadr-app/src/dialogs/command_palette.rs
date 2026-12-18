@@ -3,7 +3,6 @@ use kadr_core::{AspectPreset, ColorPreset, TitlePreset};
 
 /// Parsed quick-jump navigation target from Command Palette queries.
 #[derive(Copy, Clone, Debug, PartialEq)]
-#[allow(dead_code)]
 pub enum QuickJumpTarget {
     AbsoluteSecs(f64),
     DeltaFrames(i64),
@@ -12,7 +11,6 @@ pub enum QuickJumpTarget {
 
 /// Parses quick-jump queries such as `:12.5` (absolute seconds),
 /// `+15f` / `-5f` (frame delta), and `+2s` / `-1.5s` (seconds delta).
-#[allow(dead_code)]
 pub fn parse_quick_jump(query: &str) -> Option<QuickJumpTarget> {
     let q = query.trim();
     if let Some(rest) = q.strip_prefix(':') {
@@ -434,6 +432,7 @@ pub struct CommandPaletteState {
     pub query: String,
     pub selected_idx: usize,
     pub focus_input: bool,
+    pub pending_quick_jump: Option<QuickJumpTarget>,
     entries: Vec<PaletteEntry>,
 }
 
@@ -444,6 +443,7 @@ impl Default for CommandPaletteState {
             query: String::new(),
             selected_idx: 0,
             focus_input: false,
+            pending_quick_jump: None,
             entries: build_palette_entries(),
         }
     }
@@ -501,6 +501,7 @@ impl CommandPaletteState {
             self.selected_idx = filtered_cmds.len() - 1;
         }
 
+        let quick_jump = parse_quick_jump(&self.query);
         let mut nav_changed = false;
         // Consume navigation keys before drawing TextEdit so focus/cursor never conflicts
         ctx.input_mut(|i| {
@@ -520,11 +521,14 @@ impl CommandPaletteState {
                     self.selected_idx - 1
                 };
                 nav_changed = true;
-            } else if i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
-                && let Some((cmd, _, _)) = filtered_cmds.get(self.selected_idx)
-            {
-                chosen = Some(*cmd);
-                close = true;
+            } else if i.consume_key(egui::Modifiers::NONE, egui::Key::Enter) {
+                if let Some(target) = quick_jump {
+                    self.pending_quick_jump = Some(target);
+                    close = true;
+                } else if let Some((cmd, _, _)) = filtered_cmds.get(self.selected_idx) {
+                    chosen = Some(*cmd);
+                    close = true;
+                }
             }
         });
 
@@ -555,7 +559,25 @@ impl CommandPaletteState {
                 egui::ScrollArea::vertical()
                     .max_height(340.0)
                     .show(ui, |ui| {
-                        if filtered_cmds.is_empty() {
+                        if let Some(target) = quick_jump {
+                            let label = match target {
+                                QuickJumpTarget::AbsoluteSecs(s) => {
+                                    format!("{} {s:.2}s", lang.t("Jump to", "Перейти к"))
+                                }
+                                QuickJumpTarget::DeltaFrames(f) => {
+                                    format!("{} {f:+}f", lang.t("Jump", "Сдвиг"))
+                                }
+                                QuickJumpTarget::DeltaSecs(s) => {
+                                    format!("{} {s:+.2}s", lang.t("Jump", "Сдвиг"))
+                                }
+                            };
+                            if ui.selectable_label(true, label).clicked() {
+                                self.pending_quick_jump = Some(target);
+                                close = true;
+                            }
+                            ui.separator();
+                        }
+                        if filtered_cmds.is_empty() && quick_jump.is_none() {
                             ui.weak(lang.t("No matching commands", "Команды не найдены"));
                         } else {
                             for (idx, (cmd, label, shortcut)) in filtered_cmds.iter().enumerate() {

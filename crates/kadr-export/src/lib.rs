@@ -875,7 +875,16 @@ impl ExportChunkManifest {
                     );
                 }
                 "output_path" => {
-                    output_path = Some(PathBuf::from(val));
+                    if val.contains('\0') {
+                        return Err(invalid("output_path contains NUL byte"));
+                    }
+                    let p = PathBuf::from(val);
+                    if p.components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+                    {
+                        return Err(invalid("output_path must not contain '..' components"));
+                    }
+                    output_path = Some(p);
                 }
                 "width" => {
                     width = Some(

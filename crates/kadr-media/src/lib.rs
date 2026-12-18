@@ -60,7 +60,7 @@ pub(crate) fn seek_with_fallback(ictx: &mut ffmpeg_next::format::context::Input,
 
 pub use audio_decoder::{
     StreamingAudioDecoder, decode_audio_full, decode_audio_full_i16, decode_audio_streaming,
-    slice_stereo_range,
+    decode_audio_streaming_cancellable, slice_stereo_range,
 };
 pub use encoder::{
     ExportCodecConfig, Mp4Encoder, available_h264_encoders, recommended_bitrate_bps,

@@ -126,7 +126,13 @@ struct PendingReadback {
     rx: mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
 }
 
+/// Computes the 4-byte-aligned NV12 interleaved UV plane stride (`uv_w * 2` rounded up to 4).
+pub const fn nv12_uv_stride(uv_w: u32) -> u32 {
+    uv_w.saturating_mul(2).saturating_add(3) & !3
+}
+
 pub struct YuvReadback {
+    nv12: bool,
     bgl: wgpu::BindGroupLayout,
     pipeline: wgpu::ComputePipeline,
     uniform_buf: wgpu::Buffer,
@@ -151,10 +157,22 @@ impl YuvReadback {
         if !supports_compute_yuv_readback(device) {
             return None;
         }
-        Some(Self::new_unchecked(device))
+        Some(Self::new_unchecked(device, false))
     }
 
-    fn new_unchecked(device: &wgpu::Device) -> Self {
+    /// Creates a compute readback pipeline targeting the interleaved NV12 entry point (`cs_nv12`).
+    pub fn try_new_nv12(device: &wgpu::Device) -> Option<Self> {
+        if !supports_compute_yuv_readback(device) {
+            return None;
+        }
+        Some(Self::new_unchecked(device, true))
+    }
+
+    pub const fn is_nv12(&self) -> bool {
+        self.nv12
+    }
+
+    fn new_unchecked(device: &wgpu::Device, nv12: bool) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("rgb_to_yuv_shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/rgb_to_yuv.wgsl").into()),
@@ -206,7 +224,7 @@ impl YuvReadback {
             label: Some("rgb_to_yuv_pipe"),
             layout: Some(&pl),
             module: &shader,
-            entry_point: Some("cs_yuv"),
+            entry_point: Some(if nv12 { "cs_nv12" } else { "cs_yuv" }),
             compilation_options: Default::default(),
             cache: None,
         });
@@ -221,6 +239,7 @@ impl YuvReadback {
         let gpu_buf = alloc_gpu_storage(device, 256);
 
         Self {
+            nv12,
             bgl,
             pipeline,
             uniform_buf,
@@ -269,13 +288,21 @@ impl YuvReadback {
         // Compute shader writes into a storage buffer copied via copy_buffer_to_buffer,
         // which only requires 4-byte alignment (matches y_u32_stride / uv_u32_stride).
         let y_stride = (width.saturating_add(3)) & !3;
-        let uv_stride = (uv_w.saturating_add(3)) & !3;
+        let uv_stride = if self.nv12 {
+            nv12_uv_stride(uv_w)
+        } else {
+            (uv_w.saturating_add(3)) & !3
+        };
         if y_stride == 0 || uv_stride == 0 {
             return Err(RenderError::InvalidDimensions(width, height));
         }
         let y_size = (y_stride as u64) * (height as u64);
         let uv_size = (uv_stride as u64) * (uv_h as u64);
-        let total_size = y_size + uv_size * 2;
+        let total_size = if self.nv12 {
+            y_size + uv_size
+        } else {
+            y_size + uv_size * 2
+        };
 
         if self.gpu_buf_size < total_size {
             self.gpu_buf = alloc_gpu_storage(&ctx.device, total_size);
@@ -290,7 +317,11 @@ impl YuvReadback {
             y_u32_stride: y_stride / 4,
             uv_u32_stride: uv_stride / 4,
             u_offset_u32: (y_size / 4) as u32,
-            v_offset_u32: ((y_size + uv_size) / 4) as u32,
+            v_offset_u32: if self.nv12 {
+                0
+            } else {
+                ((y_size + uv_size) / 4) as u32
+            },
             skip_srgb_encode: u32::from(skip_srgb_encode),
             _pad: 0,
         };
@@ -444,7 +475,11 @@ impl YuvReadback {
         let u_start = req.y_size as usize;
         let u_bytes = &mapped[u_start..u_start + req.uv_size as usize];
         let v_start = u_start + req.uv_size as usize;
-        let v_bytes = &mapped[v_start..v_start + req.uv_size as usize];
+        let v_bytes = if self.nv12 {
+            &[]
+        } else {
+            &mapped[v_start..v_start + req.uv_size as usize]
+        };
 
         let out = f(
             req.frame_idx,
@@ -465,6 +500,10 @@ impl YuvReadback {
         ctx: &GpuContext,
         dst: &mut Yuv420pPlanes,
     ) -> Result<Option<i64>, RenderError> {
+        debug_assert!(
+            !self.nv12,
+            "collect_oldest_into expects I420 YuvReadback, not NV12"
+        );
         self.with_oldest_mapped(
             ctx,
             |frame_idx, width, height, y_bytes, y_stride, u_bytes, v_bytes, uv_stride| {

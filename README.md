@@ -5,7 +5,7 @@ Cross-platform desktop non-linear video editor written in Rust (`egui`/`eframe` 
 > [!NOTE]
 > Currently at **v0.9.0** (Phase 0–1 MVP + low-spec performance, proxy, and hardware-decode milestones). See the [Roadmap](#roadmap) below for upcoming editing, audio, AI, keyframe, and release milestones.
 
-## Features (v0.3.0)
+## Features (v0.9.0)
 
 - **Multi-track timeline:** Unlimited video (`V1`, `V2`, …) and audio (`A1`, `A2`, …) tracks with Mute, Solo, Lock, zoom (`Ctrl+Wheel`), snapping, markers, thumbnail strips, stereo audio waveforms, and a live stereo VU meter.
 - **Linked A/V editing:** Importing video with audio links the clips with a shared `LinkId`; moving, trimming, splitting (`S` / `Ctrl+K`), and deleting operate on the pair together (hold `Alt` to edit independently, or unlink in the Inspector).

@@ -6,7 +6,7 @@ use crate::theme;
 use crate::workspace::WorkspacePreset;
 use egui::{Color32, CornerRadius, Margin, Pos2, RichText, Stroke, Vec2};
 use kadr_core::{
-    AspectPreset, MarkerColor, MemoryBudgetPreset, Project, RemoveCaption, ReplaceCaptions,
+    AspectPreset, MarkerColor, MemoryBudgetPreset, Project, RemoveCaption, ReplaceCaptions, Time,
     UpdateMarker, load_project, remove_autosave,
 };
 use kadr_media::ProxyStatus;
@@ -801,6 +801,16 @@ impl KadrApp {
         if self.viewport.preview_quality != prev_preview_quality {
             self.playback
                 .set_decode_scale_div(self.viewport.preview_quality.decode_scale_div());
+        } else if self.playback.is_fast_scrubbing() {
+            let fps = self.project.settings.fps.as_f64().max(1.0);
+            let target_ms = 1000.0 / fps;
+            let avg_ms = ctx.input(|i| i.unstable_dt as f64 * 1000.0);
+            let rec = self.playback.recommend_auto_decode_scale(avg_ms, target_ms);
+            self.playback
+                .set_decode_scale_div(rec.max(self.viewport.preview_quality.decode_scale_div()));
+        } else {
+            self.playback
+                .set_decode_scale_div(self.viewport.preview_quality.decode_scale_div());
         }
         if desired_preview_dims != self.viewport.preview_target_dims {
             self.viewport.preview_target_dims = desired_preview_dims;
@@ -883,8 +893,22 @@ impl KadrApp {
         }
 
         // Command Palette modal (Ctrl+K)
-        if !ui_locked && let Some(cmd) = self.dialogs.command_palette.show(ctx, self.lang) {
-            self.execute_palette_command(ctx, cmd);
+        if !ui_locked {
+            if let Some(cmd) = self.dialogs.command_palette.show(ctx, self.lang) {
+                self.execute_palette_command(ctx, cmd);
+            }
+            if let Some(target) = self.dialogs.command_palette.pending_quick_jump.take() {
+                let fps = self.project.settings.fps.as_f64().max(1.0);
+                let cur = self.playback.playhead().as_secs_f64();
+                let next_s = match target {
+                    crate::dialogs::command_palette::QuickJumpTarget::AbsoluteSecs(s) => s,
+                    crate::dialogs::command_palette::QuickJumpTarget::DeltaFrames(f) => {
+                        cur + (f as f64) / fps
+                    }
+                    crate::dialogs::command_palette::QuickJumpTarget::DeltaSecs(s) => cur + s,
+                };
+                self.playback.seek(Time::from_secs_f64(next_s.max(0.0)));
+            }
         }
 
         // AI Studio, Smart Audio & Subtitles modal
@@ -907,6 +931,9 @@ impl KadrApp {
                     }
                     AiDialogAction::CutSilences { clip_id, intervals } => {
                         self.cut_clip_silences(clip_id, intervals);
+                    }
+                    AiDialogAction::ImportAudioFile(path) => {
+                        self.import_paths(ctx, &[path]);
                     }
                     AiDialogAction::Status(msg) => self.set_status(msg),
                 }

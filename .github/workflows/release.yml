@@ -53,6 +53,7 @@ jobs:
           fi
 
   release-windows:
+    needs: release-source
     if: ${{ github.event_name != 'workflow_dispatch' || !inputs.source_only }}
     runs-on: windows-latest
     env:

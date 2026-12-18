@@ -251,7 +251,7 @@ impl WaveformPeaks {
             // Require local maximum against immediate neighbors to avoid double-triggering on slopes.
             let prev = flux[i - 1];
             let next = if i + 1 < n { flux[i + 1] } else { 0.0 };
-            if val >= adaptive_thresh && val >= prev && val >= next {
+            if val >= adaptive_thresh && val > prev && val >= next {
                 let t = i as f64 * peak_dt_secs;
                 if t - last_onset_sec >= min_gap {
                     onsets.push(t);

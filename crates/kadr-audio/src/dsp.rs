@@ -771,9 +771,35 @@ pub fn remove_center_vocal_stereo(interleaved: &mut [f32]) {
     for frame in interleaved.as_chunks_mut::<2>().0.iter_mut() {
         let l = if frame[0].is_finite() { frame[0] } else { 0.0 };
         let r = if frame[1].is_finite() { frame[1] } else { 0.0 };
-        let diff = (l - r).clamp(-1.0, 1.0);
+        let diff = ((l - r) * 0.5).clamp(-1.0, 1.0);
         frame[0] = flush_denormal(diff);
         frame[1] = flush_denormal(-diff);
+    }
+}
+
+/// Isolates center-panned speech/vocals in an interleaved stereo `f32` buffer using
+/// mid extraction (`mid = (L + R) * 0.5`). Zero-allocation fallback requiring no model.
+pub fn isolate_center_vocal_stereo(interleaved: &mut [f32]) {
+    for frame in interleaved.as_chunks_mut::<2>().0.iter_mut() {
+        let l = if frame[0].is_finite() { frame[0] } else { 0.0 };
+        let r = if frame[1].is_finite() { frame[1] } else { 0.0 };
+        let mid = flush_denormal(((l + r) * 0.5).clamp(-1.0, 1.0));
+        frame[0] = mid;
+        frame[1] = mid;
+    }
+}
+
+#[cfg(test)]
+mod vocal_isolate_dsp_tests {
+    use super::isolate_center_vocal_stereo;
+
+    #[test]
+    fn side_content_is_cancelled_while_center_survives() {
+        let mut buf = [0.6_f32, 0.6, 0.8, -0.8, 0.4, 0.2];
+        isolate_center_vocal_stereo(&mut buf);
+        assert!((buf[0] - 0.6).abs() < 1e-6 && (buf[1] - 0.6).abs() < 1e-6);
+        assert!(buf[2].abs() < 1e-6 && buf[3].abs() < 1e-6);
+        assert!((buf[4] - 0.3).abs() < 1e-6 && (buf[5] - 0.3).abs() < 1e-6);
     }
 }
 
@@ -786,7 +812,7 @@ mod vocal_dsp_tests {
         let mut buf = [0.6_f32, 0.6, 0.8, 0.2, -0.5, 0.5];
         remove_center_vocal_stereo(&mut buf);
         assert!(buf[0].abs() < 1e-6 && buf[1].abs() < 1e-6);
-        assert!((buf[2] - 0.6).abs() < 1e-6 && (buf[3] + 0.6).abs() < 1e-6);
-        assert!((buf[4] + 1.0).abs() < 1e-6 && (buf[5] - 1.0).abs() < 1e-6);
+        assert!((buf[2] - 0.3).abs() < 1e-6 && (buf[3] + 0.3).abs() < 1e-6);
+        assert!((buf[4] + 0.5).abs() < 1e-6 && (buf[5] - 0.5).abs() < 1e-6);
     }
 }

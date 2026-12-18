@@ -5,7 +5,7 @@ use kadr_audio::{LoudnessStats, SilenceConfig, detect_silences, measure_loudness
 use kadr_core::{
     CaptionCue, CaptionId, ClipId, Project, Time, format_srt, format_vtt, parse_srt, parse_vtt,
 };
-use kadr_media::decode_audio_streaming;
+use kadr_media::decode_audio_streaming_cancellable;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, Stdio};
@@ -158,6 +158,7 @@ pub enum AiDialogAction {
         clip_id: ClipId,
         intervals: Vec<(Time, Time)>,
     },
+    ImportAudioFile(PathBuf),
     Status(String),
 }
 
@@ -166,6 +167,27 @@ pub enum VocalRemovalMode {
     #[default]
     FfmpegCenterCut,
     MdxNetOnnx,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VocalStemTarget {
+    #[default]
+    Instrumental,
+    VocalsOnly,
+}
+
+impl VocalStemTarget {
+    pub const ALL: [Self; 2] = [Self::Instrumental, Self::VocalsOnly];
+
+    pub const fn label(self, lang: Language) -> &'static str {
+        match self {
+            Self::Instrumental => lang.t(
+                "Remove vocals (keep music)",
+                "Удалить голос (оставить музыку)",
+            ),
+            Self::VocalsOnly => lang.t("Keep vocals only (speech)", "Оставить только голос (речь)"),
+        }
+    }
 }
 
 impl VocalRemovalMode {
@@ -195,6 +217,10 @@ enum AudioJobResult {
     VocalsRemoved {
         output_path: PathBuf,
         mode: VocalRemovalMode,
+        target: VocalStemTarget,
+    },
+    Denoised {
+        output_path: PathBuf,
     },
 }
 
@@ -209,12 +235,16 @@ struct ClipAudioTarget {
 
 pub struct AiDialogState {
     pub open: bool,
+    pub help_open: bool,
+    help_status_cache: Option<[bool; 6]>,
     pub whisper_model: WhisperModel,
     pub whisper_lang: WhisperLanguage,
     pub device: AiDevice,
     pub whisper_bin_path: String,
     pub whisper_model_path: String,
     pub vocal_mode: VocalRemovalMode,
+    pub vocal_stem_target: VocalStemTarget,
+    pub draft_chapters_text: String,
     pub vocal_cli_path: String,
     pub vocal_model_path: String,
     pub last_vocal_output: Option<PathBuf>,
@@ -277,12 +307,16 @@ impl AiDialogState {
             .unwrap_or_default();
         Self {
             open: false,
+            help_open: false,
+            help_status_cache: None,
             whisper_model: default_model,
             whisper_lang: WhisperLanguage::default(),
             device: AiDevice::default(),
             whisper_bin_path: detect_whisper_binary(),
             whisper_model_path: initial_model_path,
             vocal_mode: VocalRemovalMode::default(),
+            vocal_stem_target: VocalStemTarget::default(),
+            draft_chapters_text: String::new(),
             vocal_cli_path: detect_audio_separator_binary(),
             vocal_model_path: initial_vocal_model_path,
             last_vocal_output: None,
@@ -406,6 +440,8 @@ impl AiDialogState {
         self.open = false;
         self.last_loudness = None;
         self.detected_silences = None;
+        self.last_vocal_output = None;
+        self.draft_chapters_text.clear();
         self.auto_cut_on_detect = false;
         self.last_status = None;
         self.last_error = None;
@@ -545,16 +581,34 @@ impl AiDialogState {
                         actions.push(AiDialogAction::Status(msg));
                     }
                 }
-                Ok(AudioJobResult::VocalsRemoved { output_path, mode }) => {
+                Ok(AudioJobResult::VocalsRemoved {
+                    output_path,
+                    mode,
+                    target,
+                }) => {
                     self.last_error = None;
                     self.last_vocal_output = Some(output_path.clone());
+                    let action_lbl = match target {
+                        VocalStemTarget::Instrumental => lang.t("Vocals removed", "Голос удалён"),
+                        VocalStemTarget::VocalsOnly => lang.t("Vocals isolated", "Голос выделен"),
+                    };
                     let msg = format!(
-                        "{} ({}): {}",
-                        lang.t("Vocals removed", "Голос удалён"),
+                        "{action_lbl} ({}): {}",
                         match mode {
                             VocalRemovalMode::FfmpegCenterCut => "FFmpeg",
                             VocalRemovalMode::MdxNetOnnx => "MDX-Net ONNX",
                         },
+                        output_path.display()
+                    );
+                    self.last_status = Some(msg.clone());
+                    actions.push(AiDialogAction::Status(msg));
+                }
+                Ok(AudioJobResult::Denoised { output_path }) => {
+                    self.last_error = None;
+                    self.last_vocal_output = Some(output_path.clone());
+                    let msg = format!(
+                        "{}: {}",
+                        lang.t("Noise reduced (FFmpeg)", "Шум подавлен (FFmpeg)"),
                         output_path.display()
                     );
                     self.last_status = Some(msg.clone());
@@ -772,6 +826,7 @@ impl AiDialogState {
         self.cancel_audio_and_join();
 
         let mode = self.vocal_mode;
+        let target = self.vocal_stem_target;
         let cli_path = self.vocal_cli_path.trim().to_string();
         let model_path = self.vocal_model_path.trim().to_string();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -797,9 +852,20 @@ impl AiDialogState {
         let spawn_res = std::thread::Builder::new()
             .name("kadr-ai-vocal-remove".to_string())
             .spawn(move || {
-                let res =
-                    run_vocal_removal(&media_path, mode, &cli_path, &model_path, &cancel, lang)
-                        .map(|output_path| AudioJobResult::VocalsRemoved { output_path, mode });
+                let res = run_vocal_removal(
+                    &media_path,
+                    mode,
+                    target,
+                    &cli_path,
+                    &model_path,
+                    &cancel,
+                    lang,
+                )
+                .map(|output_path| AudioJobResult::VocalsRemoved {
+                    output_path,
+                    mode,
+                    target,
+                });
                 let _ = tx.send(res);
                 ctx.request_repaint();
             });
@@ -815,6 +881,52 @@ impl AiDialogState {
                     lang.t(
                         "Failed to start vocal removal thread",
                         "Не удалось запустить поток удаления голоса"
+                    )
+                ));
+            }
+        }
+    }
+
+    fn start_audio_denoise(&mut self, ctx: egui::Context, media_path: PathBuf, lang: Language) {
+        if self.is_audio_running() {
+            return;
+        }
+        self.cancel_audio_and_join();
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.audio_cancel_flag = Arc::clone(&cancel);
+
+        let (tx, rx) = bounded(1);
+        self.audio_rx = Some(rx);
+        self.last_error = None;
+        self.last_status = Some(
+            lang.t(
+                "Reducing noise via FFmpeg (afftdn)...",
+                "Шумоподавление через FFmpeg (afftdn)...",
+            )
+            .to_string(),
+        );
+
+        let spawn_res = std::thread::Builder::new()
+            .name("kadr-ai-denoise".to_string())
+            .spawn(move || {
+                let res = run_ffmpeg_denoise(&media_path, &cancel, lang)
+                    .map(|output_path| AudioJobResult::Denoised { output_path });
+                let _ = tx.send(res);
+                ctx.request_repaint();
+            });
+        match spawn_res {
+            Ok(handle) => {
+                self.audio_handle = Some(handle);
+            }
+            Err(e) => {
+                self.audio_rx = None;
+                self.last_status = None;
+                self.last_error = Some(format!(
+                    "{}: {e}",
+                    lang.t(
+                        "Failed to start noise reduction thread",
+                        "Не удалось запустить поток шумоподавления"
                     )
                 ));
             }
@@ -1114,7 +1226,13 @@ impl AiDialogState {
         let audio_running = self.is_audio_running();
         let is_downloading = self.is_downloading();
         let is_installing_bin = self.is_installing_bin();
-        if is_running || audio_running || is_downloading || is_installing_bin {
+        let is_downloading_vocal = self.is_downloading_vocal_model();
+        if is_running
+            || audio_running
+            || is_downloading
+            || is_installing_bin
+            || is_downloading_vocal
+        {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
 
@@ -1125,11 +1243,13 @@ impl AiDialogState {
         if !self.was_open {
             self.was_open = true;
             self.cached_model_ready = find_cached_whisper_model(self.whisper_model).is_some();
+            self.cached_vocal_model_ready = find_cached_vocal_model().is_some();
         }
 
         let mut window_open = self.open;
         let mut trigger_whisper = false;
         let mut trigger_vocal_remove = false;
+        let mut trigger_denoise = false;
         let mut trigger_vocal_download = false;
         let mut trigger_cancel_vocal_download = false;
         let mut trigger_cancel = false;
@@ -1151,10 +1271,30 @@ impl AiDialogState {
                 egui::ScrollArea::vertical()
                     .max_height(600.0)
                     .show(ui, |ui| {
-                        ui.weak(lang.t(
-                            "Local AI & Smart Audio tools tuned for low-spec PCs (no cloud upload).",
-                            "Локальные AI и Smart Audio инструменты для слабых ПК (без облака).",
-                        ));
+                        ui.horizontal(|ui| {
+                            ui.weak(lang.t(
+                                "Local AI & Smart Audio tools tuned for low-spec PCs (no cloud upload).",
+                                "Локальные AI и Smart Audio инструменты для слабых ПК (без облака).",
+                            ));
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .selectable_label(
+                                            self.help_open,
+                                            lang.t("Help", "Справка"),
+                                        )
+                                        .on_hover_text(lang.t(
+                                            "Show all AI Studio dependencies and download links",
+                                            "Показать все зависимости AI Studio и ссылки на скачивание",
+                                        ))
+                                        .clicked()
+                                    {
+                                        self.help_open = !self.help_open;
+                                    }
+                                },
+                            );
+                        });
                         ui.add_space(6.0);
 
                         // --- Smart Audio Tools Section (v0.6.0) ---
@@ -1236,7 +1376,10 @@ impl AiDialogState {
                             ui.horizontal_wrapped(|ui| {
                                 if audio_running {
                                     ui.spinner();
-                                    ui.label(lang.t("Analyzing audio...", "Анализ аудио..."));
+                                    ui.label(lang.t("Processing audio...", "Обработка аудио..."));
+                                    if ui.button(lang.t("Cancel", "Отмена")).clicked() {
+                                        self.audio_cancel_flag.store(true, Ordering::Release);
+                                    }
                                 } else {
                                     if ui
                                         .button(lang.t(
@@ -1571,6 +1714,21 @@ impl AiDialogState {
                                     });
                                 ui.end_row();
 
+                                ui.label(lang.t("Output:", "Результат:"));
+                                egui::ComboBox::from_id_salt("ai_vocal_target")
+                                    .selected_text(self.vocal_stem_target.label(lang))
+                                    .width(280.0)
+                                    .show_ui(ui, |ui| {
+                                        for t in VocalStemTarget::ALL {
+                                            ui.selectable_value(
+                                                &mut self.vocal_stem_target,
+                                                t,
+                                                t.label(lang),
+                                            );
+                                        }
+                                    });
+                                ui.end_row();
+
                                 if self.vocal_mode == VocalRemovalMode::MdxNetOnnx {
                                     ui.label("audio-separator:");
                                     ui.horizontal(|ui| {
@@ -1647,6 +1805,21 @@ impl AiDialogState {
                             {
                                 trigger_vocal_remove = true;
                             }
+                            if ui
+                                .add_enabled(
+                                    !audio_busy_now,
+                                    egui::Button::new(lang.t(
+                                        "Denoise (FFmpeg)",
+                                        "Шумоподавление (FFmpeg)",
+                                    )),
+                                )
+                                .on_hover_text(
+                                    "highpass=f=80,afftdn=nf=-25 -> *_denoised.wav",
+                                )
+                                .clicked()
+                            {
+                                trigger_denoise = true;
+                            }
                             if self.vocal_mode == VocalRemovalMode::FfmpegCenterCut {
                                 ui.weak(lang.t(
                                     "Instant stereo L-R fallback (no model needed).",
@@ -1659,12 +1832,24 @@ impl AiDialogState {
                                 ));
                             }
                         });
-                        if let Some(out_path) = &self.last_vocal_output {
-                            ui.small(format!(
-                                "{}: {}",
-                                lang.t("Saved", "Сохранено"),
-                                out_path.display()
-                            ));
+                        if let Some(out_path) = self.last_vocal_output.clone() {
+                            ui.horizontal(|ui| {
+                                ui.small(format!(
+                                    "{}: {}",
+                                    lang.t("Saved", "Сохранено"),
+                                    out_path.display()
+                                ));
+                                if ui
+                                    .small_button(lang.t("Import", "Импортировать"))
+                                    .on_hover_text(lang.t(
+                                        "Import processed audio file into project",
+                                        "Импортировать обработанный аудиофайл в проект",
+                                    ))
+                                    .clicked()
+                                {
+                                    actions.push(AiDialogAction::ImportAudioFile(out_path));
+                                }
+                            });
                         }
 
                         ui.separator();
@@ -1722,6 +1907,24 @@ impl AiDialogState {
 
                         ui.separator();
 
+                        if !self.draft_chapters_text.is_empty() {
+                            ui.horizontal(|ui| {
+                                ui.strong(lang.t("Draft Chapters", "Черновик глав"));
+                                if ui.small_button(lang.t("Copy", "Копировать")).clicked() {
+                                    ctx.copy_text(self.draft_chapters_text.clone());
+                                }
+                                if ui.small_button("x").clicked() {
+                                    self.draft_chapters_text.clear();
+                                }
+                            });
+                            ui.add(
+                                egui::TextEdit::multiline(&mut self.draft_chapters_text)
+                                    .desired_rows(4)
+                                    .desired_width(f32::INFINITY),
+                            );
+                            ui.add_space(4.0);
+                        }
+
                         // --- Subtitles Import / Export & List ---
                         ui.horizontal(|ui| {
                             ui.strong(format!(
@@ -1732,6 +1935,30 @@ impl AiDialogState {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
+                                    if ui
+                                        .add_enabled(
+                                            !project.timeline.captions.is_empty(),
+                                            egui::Button::new(lang.t("Chapters", "Главы")),
+                                        )
+                                        .on_hover_text(lang.t(
+                                            "Draft timestamped chapters from subtitles",
+                                            "Сформировать черновик глав из субтитров",
+                                        ))
+                                        .clicked()
+                                    {
+                                        let ch = draft_chapters_from_captions(
+                                            &project.timeline.captions,
+                                            2.0,
+                                            10.0,
+                                        );
+                                        self.draft_chapters_text = ch
+                                            .into_iter()
+                                            .map(|(t, title)| {
+                                                format!("{} {title}", format_chapter_timestamp(t))
+                                            })
+                                            .collect::<Vec<_>>()
+                                            .join("\n");
+                                    }
                                     if ui
                                         .add_enabled(
                                             !project.timeline.captions.is_empty(),
@@ -1905,6 +2132,187 @@ impl AiDialogState {
 
         self.open = window_open;
 
+        if self.help_open {
+            let mut help_open = self.help_open;
+            egui::Window::new(lang.t(
+                "AI Studio — Dependencies & Downloads",
+                "AI Studio — зависимости и ссылки",
+            ))
+            .open(&mut help_open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(560.0)
+            .anchor(egui::Align2::CENTER_CENTER, [24.0, 24.0])
+            .show(ctx, |ui| {
+                ui.set_min_width(480.0);
+                egui::ScrollArea::vertical()
+                    .max_height(520.0)
+                    .show(ui, |ui| {
+                        let mut refresh_deps = false;
+                        ui.horizontal(|ui| {
+                            ui.strong(lang.t("Dependency Status", "Статус зависимостей"));
+                            if ui.small_button(lang.t("Refresh", "Обновить")).clicked() {
+                                refresh_deps = true;
+                            }
+                        });
+                        if refresh_deps || self.help_status_cache.is_none() {
+                            self.help_status_cache = Some([
+                                command_exists_on_path(self.whisper_bin_path.trim()),
+                                command_exists_on_path("ffmpeg"),
+                                command_exists_on_path(self.vocal_cli_path.trim()),
+                                command_exists_on_path("curl"),
+                                !self.whisper_model_path.trim().is_empty()
+                                    && Path::new(self.whisper_model_path.trim()).is_file(),
+                                !self.vocal_model_path.trim().is_empty()
+                                    && Path::new(self.vocal_model_path.trim()).is_file(),
+                            ]);
+                        }
+                        let st = self.help_status_cache.unwrap_or([false; 6]);
+                        let ok_color = egui::Color32::from_rgb(76, 175, 80);
+                        let miss_color = egui::Color32::from_rgb(229, 115, 115);
+                        let checks: [(&str, bool); 6] = [
+                            ("whisper-cli", st[0]),
+                            ("ffmpeg", st[1]),
+                            ("audio-separator", st[2]),
+                            ("curl", st[3]),
+                            ("Whisper model", st[4]),
+                            ("MDX-Net model", st[5]),
+                        ];
+                        egui::Grid::new("ai_help_status_grid")
+                            .num_columns(2)
+                            .spacing([12.0, 2.0])
+                            .show(ui, |ui| {
+                                for (name, ok) in checks {
+                                    ui.label(name);
+                                    ui.colored_label(
+                                        if ok { ok_color } else { miss_color },
+                                        if ok {
+                                            lang.t("Found", "Найден")
+                                        } else {
+                                            lang.t("Missing", "Не найден")
+                                        },
+                                    );
+                                    ui.end_row();
+                                }
+                            });
+                        ui.separator();
+
+                        ui.strong(lang.t(
+                            "1. whisper.cpp (Auto Subtitles)",
+                            "1. whisper.cpp (автосубтитры)",
+                        ));
+                        ui.hyperlink_to(
+                            lang.t(
+                                "GitHub Releases (all platforms)",
+                                "Релизы GitHub (все платформы)",
+                            ),
+                            "https://github.com/ggml-org/whisper.cpp/releases",
+                        );
+                        ui.hyperlink_to(
+                            lang.t(
+                                "Windows x64 archive (build b5907 — latest/v1.9.6 is source-only)",
+                                "Архив Windows x64 (сборка b5907 — в latest/v1.9.6 только исходники)",
+                            ),
+                            "https://github.com/ggml-org/whisper.cpp/releases/download/b5907/whisper-bin-x64.zip",
+                        );
+                        ui.small(lang.t(
+                            "macOS: brew install whisper-cpp | Linux: build from source or download from GitHub Releases",
+                            "macOS: brew install whisper-cpp | Linux: сборка из исходников или релизы GitHub",
+                        ));
+
+                        ui.separator();
+
+                        ui.strong(lang.t(
+                            "2. Whisper GGML Models (Auto Subtitles)",
+                            "2. Модели Whisper GGML (автосубтитры)",
+                        ));
+                        ui.hyperlink_to(
+                            lang.t(
+                                "Hugging Face repository (all models)",
+                                "Репозиторий Hugging Face (все модели)",
+                            ),
+                            "https://huggingface.co/ggerganov/whisper.cpp/tree/main",
+                        );
+                        for model in WhisperModel::ALL {
+                            ui.hyperlink_to(
+                                model.label(lang),
+                                whisper_model_download_url(model),
+                            );
+                        }
+
+                        ui.separator();
+
+                        ui.strong(lang.t(
+                            "3. FFmpeg (Audio Extraction & Center-Cut Vocal Removal)",
+                            "3. FFmpeg (извлечение аудио и удаление голоса Center-Cut)",
+                        ));
+                        ui.hyperlink_to(
+                            lang.t("Official FFmpeg downloads", "Официальный сайт FFmpeg"),
+                            "https://ffmpeg.org/download.html",
+                        );
+                        ui.hyperlink_to(
+                            lang.t(
+                                "Windows builds (Gyan.dev)",
+                                "Сборки для Windows (Gyan.dev)",
+                            ),
+                            "https://www.gyan.dev/ffmpeg/builds/",
+                        );
+
+                        ui.separator();
+
+                        ui.strong(lang.t(
+                            "4. audio-separator CLI (AI Vocal Removal)",
+                            "4. audio-separator CLI (AI-удаление голоса)",
+                        ));
+                        ui.hyperlink_to(
+                            "GitHub: nomadkaraoke/python-audio-separator",
+                            "https://github.com/nomadkaraoke/python-audio-separator",
+                        );
+                        ui.small(lang.t(
+                            "Install: pip install \"audio-separator[cpu]\" (or [dml] for DirectML on Windows)",
+                            "Установка: pip install \"audio-separator[cpu]\" (или [dml] для DirectML на Windows)",
+                        ));
+
+                        ui.separator();
+
+                        ui.strong(lang.t(
+                            "5. MDX-Net ONNX Model (~67 MB, AI Vocal Removal)",
+                            "5. Модель MDX-Net ONNX (~67 МБ, AI-удаление голоса)",
+                        ));
+                        ui.hyperlink_to(
+                            mdx_vocal_model_filename(),
+                            mdx_vocal_model_download_url(),
+                        );
+                        ui.hyperlink_to(
+                            lang.t(
+                                "Hugging Face repository (seanghay/uvr_models)",
+                                "Репозиторий Hugging Face (seanghay/uvr_models)",
+                            ),
+                            "https://huggingface.co/seanghay/uvr_models/tree/main",
+                        );
+
+                        ui.separator();
+
+                        ui.strong(lang.t(
+                            "6. System Utilities (Background Downloads)",
+                            "6. Системные утилиты (фоновые загрузки)",
+                        ));
+                        ui.hyperlink_to(
+                            lang.t(
+                                "curl (built into Windows 10/11, macOS, Linux)",
+                                "curl (встроен в Windows 10/11, macOS, Linux)",
+                            ),
+                            "https://curl.se/download.html",
+                        );
+                        ui.small(lang.t(
+                            "Windows archive extraction uses built-in PowerShell (Expand-Archive).",
+                            "Распаковка архивов на Windows использует встроенный PowerShell (Expand-Archive).",
+                        ));
+                    });
+            });
+            self.help_open = help_open;
+        }
+
         if trigger_cancel {
             self.cancel_flag.store(true, Ordering::Release);
             self.last_status = Some(
@@ -1966,6 +2374,20 @@ impl AiDialogState {
 
         if trigger_vocal_download {
             self.start_vocal_model_download(ctx.clone(), lang);
+        }
+
+        if trigger_denoise {
+            if let Some(media_path) = resolve_source_media_path(project, primary_selected) {
+                self.start_audio_denoise(ctx.clone(), media_path, lang);
+            } else {
+                self.last_error = Some(
+                    lang.t(
+                        "No media asset found in project. Import an audio/video clip first.",
+                        "В проекте нет медиафайлов. Сначала импортируйте аудио или видео.",
+                    )
+                    .to_string(),
+                );
+            }
         }
 
         if trigger_vocal_remove {
@@ -2048,13 +2470,13 @@ fn decode_clip_audio_range(
     })?;
     let mut cur_frame: u64 = 0;
 
-    decode_audio_streaming(&target.path, target.stream_index, sample_rate, |chunk| {
+    decode_audio_streaming_cancellable(&target.path, target.stream_index, sample_rate, |chunk| {
         if cancel.load(Ordering::Acquire) || cur_frame >= end_frame {
-            return;
+            return false;
         }
         let chunk_frames = (chunk.len() / 2) as u64;
         if chunk_frames == 0 {
-            return;
+            return true;
         }
         let chunk_end = cur_frame.saturating_add(chunk_frames);
         if chunk_end > start_frame {
@@ -2069,6 +2491,7 @@ fn decode_clip_audio_range(
             }
         }
         cur_frame = chunk_end;
+        cur_frame < end_frame && !cancel.load(Ordering::Acquire)
     })
     .map_err(|e| {
         format!(
@@ -2086,7 +2509,6 @@ fn decode_clip_audio_range(
 /// Zero-LLM YouTube auto-chaptering helper.
 /// Groups non-empty caption cues by pause gaps `>= min_gap_secs` (while enforcing a minimum
 /// chapter duration of `min_chapter_secs`) and returns `(start_secs, draft_title)` pairs.
-#[allow(dead_code)]
 pub fn draft_chapters_from_captions(
     cues: &[kadr_core::CaptionCue],
     min_gap_secs: f64,
@@ -2133,7 +2555,6 @@ pub fn draft_chapters_from_captions(
     chapters
 }
 
-#[allow(dead_code)]
 fn draft_chapter_title(text: &str) -> String {
     const MAX_WORDS: usize = 6;
     const MAX_CHARS: usize = 60;
@@ -2329,7 +2750,7 @@ pub fn default_whisper_bin_dir() -> PathBuf {
 }
 
 pub fn whisper_cli_windows_archive_url() -> &'static str {
-    "https://github.com/ggml-org/whisper.cpp/releases/latest/download/whisper-bin-x64.zip"
+    "https://github.com/ggml-org/whisper.cpp/releases/download/b5907/whisper-bin-x64.zip"
 }
 
 pub fn whisper_model_download_url(model: WhisperModel) -> String {
@@ -2531,6 +2952,12 @@ fn run_whisper_cli(
         .unwrap_or_else(|_| Stdio::null());
 
     let mut cmd = ProcessCommand::new(bin_path);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
     cmd.arg("-m")
         .arg(model_path)
         .arg("-l")
@@ -2861,9 +3288,13 @@ fn run_whisper_bin_install(
     let part_path = staging_dir.join("whisper-bin-x64.zip.part");
     let zip_path = staging_dir.join("whisper-bin-x64.zip");
     let extract_dir = staging_dir.join("extracted");
+    let curl_stderr_path = staging_dir.join("curl.stderr.log");
     let mut part_guard = PartFileGuard::new(part_path.clone());
     let url = whisper_cli_windows_archive_url();
 
+    let curl_stderr = std::fs::File::create(&curl_stderr_path)
+        .map(Stdio::from)
+        .unwrap_or_else(|_| Stdio::null());
     let mut curl_cmd = ProcessCommand::new("curl");
     curl_cmd
         .arg("-fL")
@@ -2883,7 +3314,7 @@ fn run_whisper_bin_install(
         .arg(&part_path)
         .arg(url)
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(curl_stderr);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -2926,8 +3357,14 @@ fn run_whisper_bin_install(
         match curl_child.try_wait() {
             Ok(Some(status)) => {
                 if !status.success() {
+                    let tail = read_stderr_tail(&curl_stderr_path);
+                    let detail = if tail.is_empty() {
+                        format!("{status}")
+                    } else {
+                        format!("{status}: {tail}")
+                    };
                     return Err(format!(
-                        "{} ({status})",
+                        "{} ({detail})",
                         ui_lang.t(
                             "whisper-cli archive download failed (curl exited with error)",
                             "Ошибка загрузки архива whisper-cli (curl завершился с ошибкой)"
@@ -2993,6 +3430,10 @@ fn run_whisper_bin_install(
     let ps_script =
         format!("Expand-Archive -LiteralPath '{zip_ps}' -DestinationPath '{extract_ps}' -Force");
 
+    let ps_stderr_path = staging_dir.join("ps.stderr.log");
+    let ps_stderr = std::fs::File::create(&ps_stderr_path)
+        .map(Stdio::from)
+        .unwrap_or_else(|_| Stdio::null());
     let mut ps_cmd = ProcessCommand::new("powershell");
     ps_cmd
         .arg("-NoProfile")
@@ -3000,7 +3441,7 @@ fn run_whisper_bin_install(
         .arg("-Command")
         .arg(&ps_script)
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(ps_stderr);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -3032,8 +3473,14 @@ fn run_whisper_bin_install(
         match ps_child.try_wait() {
             Ok(Some(status)) => {
                 if !status.success() {
+                    let tail = read_stderr_tail(&ps_stderr_path);
+                    let detail = if tail.is_empty() {
+                        format!("{status}")
+                    } else {
+                        format!("{status}: {tail}")
+                    };
                     return Err(format!(
-                        "{} ({status})",
+                        "{} ({detail})",
                         ui_lang.t(
                             "Failed to extract whisper-cli archive",
                             "Не удалось распаковать архив whisper-cli"
@@ -3160,14 +3607,75 @@ fn detect_audio_separator_binary() -> String {
     "audio-separator".to_string()
 }
 
+pub fn command_exists_on_path(bin: &str) -> bool {
+    let p = Path::new(bin);
+    if p.components().count() > 1 {
+        return p.is_file();
+    }
+    let exts: &[&str] = if cfg!(windows) {
+        &["", ".exe", ".cmd", ".bat"]
+    } else {
+        &[""]
+    };
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            for ext in exts {
+                let candidate = if ext.is_empty()
+                    || (bin.len() >= ext.len()
+                        && bin[bin.len() - ext.len()..].eq_ignore_ascii_case(ext))
+                {
+                    dir.join(bin)
+                } else {
+                    dir.join(format!("{bin}{ext}"))
+                };
+                if candidate.is_file() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+#[allow(dead_code)]
 pub fn vocal_output_path_for(media_path: &Path) -> PathBuf {
+    vocal_output_path_for_target(media_path, VocalStemTarget::Instrumental)
+}
+
+pub fn vocal_output_path_for_target(media_path: &Path, target: VocalStemTarget) -> PathBuf {
     let parent = media_path.parent().unwrap_or_else(|| Path::new("."));
     let stem = media_path
         .file_stem()
         .and_then(|s| s.to_str())
         .filter(|s| !s.is_empty())
         .unwrap_or("audio");
-    parent.join(format!("{stem}_no_vocals.wav"))
+    let suffix = match target {
+        VocalStemTarget::Instrumental => "_no_vocals.wav",
+        VocalStemTarget::VocalsOnly => "_vocals.wav",
+    };
+    parent.join(format!("{stem}{suffix}"))
+}
+
+pub fn denoised_output_path_for(media_path: &Path) -> PathBuf {
+    let parent = media_path.parent().unwrap_or_else(|| Path::new("."));
+    let stem = media_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("audio");
+    parent.join(format!("{stem}_denoised.wav"))
+}
+
+fn format_chapter_timestamp(secs: f64) -> String {
+    let total = secs.max(0.0).floor() as u64;
+    let h = total / 3600;
+    let m = (total % 3600) / 60;
+    let s = total % 60;
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
+    }
 }
 
 fn run_vocal_model_download(
@@ -3194,6 +3702,7 @@ fn run_vocal_model_download(
     let final_path = models_dir.join(mdx_vocal_model_filename());
     let part_path = models_dir.join(format!("{}.part", mdx_vocal_model_filename()));
     let stderr_path = models_dir.join("vocal_download.stderr.tmp");
+    let _ = std::fs::remove_file(&part_path);
     let mut part_guard = PartFileGuard::new(part_path.clone());
     let _stderr_guard = PartFileGuard::new(stderr_path.clone());
 
@@ -3294,6 +3803,9 @@ fn run_vocal_model_download(
             .to_string());
     }
     progress_bytes.store(size, Ordering::Relaxed);
+    if final_path.exists() {
+        let _ = std::fs::remove_file(&final_path);
+    }
     std::fs::rename(&part_path, &final_path).map_err(|e| {
         format!(
             "{}: {e}",
@@ -3318,7 +3830,7 @@ fn wait_child_with_cancel(
         if cancel.load(Ordering::Acquire) {
             child.kill_and_wait();
             return Err(ui_lang
-                .t("Vocal removal cancelled", "Удаление голоса отменено")
+                .t("Audio processing cancelled", "Обработка аудио отменена")
                 .to_string());
         }
         match child.try_wait() {
@@ -3343,8 +3855,12 @@ fn wait_child_with_cancel(
     }
 }
 
-fn find_instrumental_wav(dir: &Path) -> Option<PathBuf> {
+fn find_stem_wav(dir: &Path, target: VocalStemTarget) -> Option<PathBuf> {
     let entries = std::fs::read_dir(dir).ok()?;
+    let needle = match target {
+        VocalStemTarget::Instrumental => "instrumental",
+        VocalStemTarget::VocalsOnly => "vocal",
+    };
     let mut first_wav: Option<PathBuf> = None;
     for entry in entries.flatten() {
         let p = entry.path();
@@ -3363,19 +3879,100 @@ fn find_instrumental_wav(dir: &Path) -> Option<PathBuf> {
             .and_then(|n| n.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        if name.contains("instrumental") {
+        if name.contains(needle) {
             return Some(p);
         }
-        if first_wav.is_none() {
-            first_wav = Some(p);
-        }
+        first_wav = if first_wav.is_none() {
+            Some(p)
+        } else {
+            // Multiple unmatched WAVs: refuse to guess the wrong stem.
+            return None;
+        };
     }
     first_wav
+}
+
+fn run_ffmpeg_denoise(
+    media_path: &Path,
+    cancel: &AtomicBool,
+    ui_lang: Language,
+) -> Result<PathBuf, String> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(ui_lang
+            .t("Noise reduction cancelled", "Шумоподавление отменено")
+            .to_string());
+    }
+    static DENOISE_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = DENOISE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let staging_dir =
+        std::env::temp_dir().join(format!("kadr_denoise_{}_{seq}", std::process::id()));
+    std::fs::create_dir_all(&staging_dir).map_err(|e| {
+        format!(
+            "{}: {e}",
+            ui_lang.t(
+                "Failed to create temp directory",
+                "Не удалось создать временную папку"
+            )
+        )
+    })?;
+    let _staging_guard = TempDirGuard(staging_dir.clone());
+    let stderr_path = staging_dir.join("stderr.log");
+    let stderr_file = std::fs::File::create(&stderr_path)
+        .map(Stdio::from)
+        .unwrap_or_else(|_| Stdio::null());
+    let staged_out = staging_dir.join("denoised.wav");
+    let out_path = denoised_output_path_for(media_path);
+
+    let mut cmd = ProcessCommand::new("ffmpeg");
+    cmd.arg("-y")
+        .arg("-i")
+        .arg(media_path)
+        .arg("-vn")
+        .arg("-af")
+        .arg("highpass=f=80,afftdn=nf=-25")
+        .arg("-c:a")
+        .arg("pcm_s16le")
+        .arg(&staged_out)
+        .stdout(Stdio::null())
+        .stderr(stderr_file);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let raw = cmd.spawn().map_err(|e| {
+        format!(
+            "{}: {e}",
+            ui_lang.t("Failed to launch ffmpeg", "Не удалось запустить ffmpeg")
+        )
+    })?;
+    let mut child = ChildGuard::new(raw);
+    wait_child_with_cancel(&mut child, cancel, &stderr_path, "ffmpeg", ui_lang)?;
+    if !staged_out.is_file() {
+        return Err(ui_lang
+            .t(
+                "ffmpeg finished without producing denoised WAV",
+                "ffmpeg завершился, но очищенный WAV не создан",
+            )
+            .to_string());
+    }
+    std::fs::copy(&staged_out, &out_path).map_err(|e| {
+        format!(
+            "{}: {e}",
+            ui_lang.t(
+                "Failed to save denoised audio",
+                "Не удалось сохранить очищенное аудио"
+            )
+        )
+    })?;
+    Ok(out_path)
 }
 
 fn run_vocal_removal(
     media_path: &Path,
     mode: VocalRemovalMode,
+    target: VocalStemTarget,
     cli_path: &str,
     model_path: &str,
     cancel: &AtomicBool,
@@ -3404,7 +4001,7 @@ fn run_vocal_removal(
         .map(Stdio::from)
         .unwrap_or_else(|_| Stdio::null());
 
-    let out_path = vocal_output_path_for(media_path);
+    let out_path = vocal_output_path_for_target(media_path, target);
 
     match mode {
         VocalRemovalMode::FfmpegCenterCut => {
@@ -3415,7 +4012,10 @@ fn run_vocal_removal(
                 .arg(media_path)
                 .arg("-vn")
                 .arg("-af")
-                .arg("pan=stereo|c0=c0-c1|c1=c1-c0")
+                .arg(match target {
+                    VocalStemTarget::Instrumental => "pan=stereo|c0=c0-c1|c1=c1-c0",
+                    VocalStemTarget::VocalsOnly => "pan=stereo|c0=0.5*c0+0.5*c1|c1=0.5*c0+0.5*c1",
+                })
                 .arg("-c:a")
                 .arg("pcm_s16le")
                 .arg(&staged_out)
@@ -3488,7 +4088,10 @@ fn run_vocal_removal(
                 .arg("--output_format")
                 .arg("WAV")
                 .arg("--output_single_stem")
-                .arg("Instrumental")
+                .arg(match target {
+                    VocalStemTarget::Instrumental => "Instrumental",
+                    VocalStemTarget::VocalsOnly => "Vocals",
+                })
                 .stdout(Stdio::null())
                 .stderr(stderr_file);
             #[cfg(windows)]
@@ -3517,13 +4120,18 @@ fn run_vocal_removal(
             })?;
             let mut child = ChildGuard::new(raw);
             wait_child_with_cancel(&mut child, cancel, &stderr_path, "audio-separator", ui_lang)?;
-            let produced = find_instrumental_wav(&staging_dir).ok_or_else(|| {
-                ui_lang
-                    .t(
+            let produced = find_stem_wav(&staging_dir, target).ok_or_else(|| {
+                match target {
+                    VocalStemTarget::Instrumental => ui_lang.t(
                         "audio-separator finished but Instrumental WAV was not found",
                         "audio-separator завершился, но файл Instrumental WAV не найден",
-                    )
-                    .to_string()
+                    ),
+                    VocalStemTarget::VocalsOnly => ui_lang.t(
+                        "audio-separator finished but Vocals WAV was not found",
+                        "audio-separator завершился, но файл Vocals WAV не найден",
+                    ),
+                }
+                .to_string()
             })?;
             std::fs::copy(&produced, &out_path).map_err(|e| {
                 format!(
@@ -3585,7 +4193,8 @@ mod tests {
     #[test]
     fn whisper_cli_windows_archive_url_uses_github_releases() {
         let url = whisper_cli_windows_archive_url();
-        assert!(url.starts_with("https://github.com/ggml-org/whisper.cpp/releases/"));
+        assert!(url.starts_with("https://github.com/ggml-org/whisper.cpp/releases/download/"));
+        assert!(!url.contains("/releases/latest/"));
         assert!(url.ends_with(".zip"));
     }
 
@@ -3630,6 +4239,18 @@ mod tests {
     fn vocal_output_path_appends_suffix_without_overwrite() {
         let p = vocal_output_path_for(Path::new("/media/interview.mp4"));
         assert_eq!(p, Path::new("/media/interview_no_vocals.wav"));
+    }
+
+    #[test]
+    fn vocal_and_denoise_output_paths_use_expected_suffixes() {
+        assert_eq!(
+            vocal_output_path_for_target(Path::new("/m/a.mp4"), VocalStemTarget::VocalsOnly),
+            Path::new("/m/a_vocals.wav")
+        );
+        assert_eq!(
+            denoised_output_path_for(Path::new("/m/a.mp4")),
+            Path::new("/m/a_denoised.wav")
+        );
     }
 
     #[test]

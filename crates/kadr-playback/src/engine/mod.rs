@@ -886,7 +886,7 @@ impl PlaybackEngine {
     }
 
     pub fn shuttle(&mut self, rate: f32) {
-        if rate == 0.0 {
+        if !rate.is_finite() || rate == 0.0 {
             self.pause();
             return;
         }
@@ -1018,6 +1018,13 @@ impl PlaybackEngine {
     /// `snapshot_layers()` pass, reusing a cached snapshot in `O(1)` when playhead, project,
     /// and frame/image caches are unchanged.
     pub fn tick_and_snapshot(&mut self) -> (bool, ResolvedFrameSet) {
+        if self
+            .last_scrub_target
+            .is_some_and(|(_, t0)| t0.elapsed().as_secs_f64() > 0.5)
+        {
+            self.last_scrub_target = None;
+            self.scrub_velocity_ema = 0.0;
+        }
         self.sink.advance();
         self.evict_idle_workers();
         let mut changed = false;

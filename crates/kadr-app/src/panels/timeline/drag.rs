@@ -927,6 +927,9 @@ pub(super) fn snap_time(
     }
     // Snap to caption cue boundaries
     for cue in &project.timeline.captions {
+        if cue.start.0 < 0 || cue.end <= cue.start {
+            continue;
+        }
         check(cue.start.as_secs_f64());
         check(cue.end.as_secs_f64());
     }
@@ -987,11 +990,21 @@ pub(super) fn snap_clip_move(
             if dl <= dr {
                 (left_snapped, Some(ll))
             } else {
-                ((right_snapped - clip_dur_secs).max(0.0), Some(rl))
+                if right_snapped >= clip_dur_secs {
+                    (right_snapped - clip_dur_secs, Some(rl))
+                } else {
+                    (0.0, None)
+                }
             }
         }
         (Some(ll), None) => (left_snapped, Some(ll)),
-        (None, Some(rl)) => ((right_snapped - clip_dur_secs).max(0.0), Some(rl)),
+        (None, Some(rl)) => {
+            if right_snapped >= clip_dur_secs {
+                (right_snapped - clip_dur_secs, Some(rl))
+            } else {
+                (0.0, None)
+            }
+        }
         (None, None) => (raw_start_secs, None),
     }
 }

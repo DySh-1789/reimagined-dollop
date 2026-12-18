@@ -14,15 +14,23 @@ fn resolve_channel_layout(layout: ChannelLayout, channels: u16) -> ChannelLayout
 /// Streams resampled interleaved stereo `f32` chunks at `target_rate` to `on_chunk` without
 /// buffering the entire audio file in RAM. Prepends leading silence when the audio stream starts
 /// after the container origin so full-stream reads and waveforms align with `StreamingAudioDecoder`.
-pub fn decode_audio_streaming<F>(
+/// Like [`decode_audio_streaming`], but stops reading packets and draining frames early
+/// as soon as `on_chunk` returns `false`.
+pub fn decode_audio_streaming_cancellable<F>(
     path: &Path,
     stream_index: usize,
     target_rate: u32,
     mut on_chunk: F,
 ) -> Result<(), MediaError>
 where
-    F: FnMut(&[f32]),
+    F: FnMut(&[f32]) -> bool,
 {
+    let keep_going = std::cell::Cell::new(true);
+    let mut wrapped = |chunk: &[f32]| {
+        if keep_going.get() {
+            keep_going.set(on_chunk(chunk));
+        }
+    };
     crate::init();
     let mut ictx = format::input(path)?;
     let origin = crate::ts::resolve_container_origin(path, &ictx, stream_index);
@@ -81,8 +89,11 @@ where
                     &mut leading_synced,
                     &mut leading_skip_frames,
                     last_pkt_ts,
-                    &mut on_chunk,
+                    &mut wrapped,
                 );
+                if !keep_going.get() {
+                    return Ok(());
+                }
                 if decoder.send_packet(&pkt).is_err() {
                     continue;
                 }
@@ -106,8 +117,15 @@ where
             &mut leading_synced,
             &mut leading_skip_frames,
             last_pkt_ts,
-            &mut on_chunk,
+            &mut wrapped,
         );
+        if !keep_going.get() {
+            return Ok(());
+        }
+    }
+
+    if !keep_going.get() {
+        return Ok(());
     }
 
     let _ = decoder.send_eof();
@@ -128,20 +146,37 @@ where
         &mut leading_synced,
         &mut leading_skip_frames,
         last_pkt_ts,
-        &mut on_chunk,
+        &mut wrapped,
     );
 
-    flush_resampler_into(
-        &mut resampler,
-        &mut dst_frame,
-        ChannelLayout::STEREO,
-        2,
-        target_rate,
-        Some(&mut leading_skip_frames),
-        &mut on_chunk,
-    );
+    if keep_going.get() {
+        flush_resampler_into(
+            &mut resampler,
+            &mut dst_frame,
+            ChannelLayout::STEREO,
+            2,
+            target_rate,
+            Some(&mut leading_skip_frames),
+            &mut wrapped,
+        );
+    }
 
     Ok(())
+}
+
+pub fn decode_audio_streaming<F>(
+    path: &Path,
+    stream_index: usize,
+    target_rate: u32,
+    mut on_chunk: F,
+) -> Result<(), MediaError>
+where
+    F: FnMut(&[f32]),
+{
+    decode_audio_streaming_cancellable(path, stream_index, target_rate, |chunk| {
+        on_chunk(chunk);
+        true
+    })
 }
 
 /// Streams mono `f32` samples at the stream's native sample rate (no frequency resampling)
