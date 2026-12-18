@@ -95,7 +95,58 @@ struct StoredMediaAsset<'a> {
     audio: &'a Option<AudioStreamInfo>,
 }
 
-fn prepare_stored_project<'a>(project: &'a Project, path: &Path) -> StoredProject<'a> {
+#[inline]
+fn canonicalize_f32_zero(v: &mut f32) {
+    if *v == 0.0 {
+        *v = 0.0;
+    }
+}
+
+fn canonicalize_timeline_zeros(timeline: &mut Timeline) {
+    for track in timeline
+        .video_tracks
+        .iter_mut()
+        .chain(timeline.audio_tracks.iter_mut())
+    {
+        for clip in &mut track.clips {
+            canonicalize_f32_zero(&mut clip.transform.x);
+            canonicalize_f32_zero(&mut clip.transform.y);
+            canonicalize_f32_zero(&mut clip.transform.scale_x);
+            canonicalize_f32_zero(&mut clip.transform.scale_y);
+            canonicalize_f32_zero(&mut clip.transform.rotation_deg);
+            canonicalize_f32_zero(&mut clip.opacity);
+            canonicalize_f32_zero(&mut clip.audio.gain_db);
+            canonicalize_f32_zero(&mut clip.audio.pan);
+        }
+    }
+    for title in &mut timeline.titles {
+        canonicalize_f32_zero(&mut title.pos_x);
+        canonicalize_f32_zero(&mut title.pos_y);
+        canonicalize_f32_zero(&mut title.font_size);
+        canonicalize_f32_zero(&mut title.outline_px);
+    }
+}
+
+fn deterministic_pretty_config() -> ron::ser::PrettyConfig {
+    ron::ser::PrettyConfig::new()
+        .new_line("\n")
+        .indentor("    ")
+        .separator(" ")
+        .depth_limit(usize::MAX)
+        .struct_names(false)
+        .enumerate_arrays(false)
+        .compact_arrays(false)
+        .compact_structs(false)
+        .compact_maps(false)
+        .escape_strings(true)
+        .number_suffixes(false)
+}
+
+fn prepare_stored_project_with_timeline<'a>(
+    project: &'a Project,
+    timeline: &'a Timeline,
+    path: &Path,
+) -> StoredProject<'a> {
     let abs_base = canonicalize_best_effort(effective_base_dir(path));
     let assets = project
         .media
@@ -122,13 +173,57 @@ fn prepare_stored_project<'a>(project: &'a Project, path: &Path) -> StoredProjec
         name: &project.name,
         settings: &project.settings,
         media: StoredMediaPool { assets },
-        timeline: &project.timeline,
+        timeline,
     }
 }
 
+fn prepare_stored_project<'a>(project: &'a Project, path: &Path) -> StoredProject<'a> {
+    prepare_stored_project_with_timeline(project, &project.timeline, path)
+}
+
+#[inline]
+fn is_neg_zero(v: f32) -> bool {
+    v.to_bits() == (-0.0_f32).to_bits()
+}
+
+fn timeline_has_neg_zero(timeline: &Timeline) -> bool {
+    for track in timeline
+        .video_tracks
+        .iter()
+        .chain(timeline.audio_tracks.iter())
+    {
+        for clip in &track.clips {
+            if is_neg_zero(clip.transform.x)
+                || is_neg_zero(clip.transform.y)
+                || is_neg_zero(clip.transform.scale_x)
+                || is_neg_zero(clip.transform.scale_y)
+                || is_neg_zero(clip.transform.rotation_deg)
+                || is_neg_zero(clip.opacity)
+                || is_neg_zero(clip.audio.gain_db)
+                || is_neg_zero(clip.audio.pan)
+            {
+                return true;
+            }
+        }
+    }
+    timeline.titles.iter().any(|t| {
+        is_neg_zero(t.pos_x)
+            || is_neg_zero(t.pos_y)
+            || is_neg_zero(t.font_size)
+            || is_neg_zero(t.outline_px)
+    })
+}
+
 pub fn save_project(project: &Project, path: &Path) -> Result<(), IoError> {
-    let stored = prepare_stored_project(project, path);
-    let ron_str = ron::ser::to_string_pretty(&stored, ron::ser::PrettyConfig::default())?;
+    let ron_str = if timeline_has_neg_zero(&project.timeline) {
+        let mut timeline = project.timeline.clone();
+        canonicalize_timeline_zeros(&mut timeline);
+        let stored = prepare_stored_project_with_timeline(project, &timeline, path);
+        ron::ser::to_string_pretty(&stored, deterministic_pretty_config())?
+    } else {
+        let stored = prepare_stored_project_with_timeline(project, &project.timeline, path);
+        ron::ser::to_string_pretty(&stored, deterministic_pretty_config())?
+    };
     atomic_write(path, ron_str.as_bytes())?;
     Ok(())
 }

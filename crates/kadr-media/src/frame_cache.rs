@@ -67,6 +67,31 @@ impl FrameCache {
         self.compact_lru_if_needed();
     }
 
+    /// Returns current cache memory usage as `(used_bytes, max_bytes)`.
+    pub fn utilization(&self) -> (usize, usize) {
+        (self.total_bytes, self.max_bytes)
+    }
+
+    /// Evicts entries over budget, compacts stale LRU records, and releases excess
+    /// container capacity in `by_media` and `lru` when empty or over-allocated.
+    pub fn shrink_idle(&mut self) {
+        self.evict_to_budget();
+        self.lru.retain(|(id, pts, g)| {
+            self.by_media
+                .get(id)
+                .and_then(|m| m.get(pts))
+                .is_some_and(|(_, cur_g)| *cur_g == *g)
+        });
+        if self.by_media.is_empty()
+            || self.by_media.capacity() > self.by_media.len().saturating_mul(2).max(8)
+        {
+            self.by_media.shrink_to_fit();
+        }
+        if self.lru.is_empty() || self.lru.capacity() > self.lru.len().saturating_mul(2).max(64) {
+            self.lru.shrink_to_fit();
+        }
+    }
+
     fn evict_to_budget(&mut self) {
         while self.total_bytes > self.max_bytes && self.entry_count > 0 {
             let Some((ev_id, ev_pts, ev_gen)) = self.lru.pop_front() else {

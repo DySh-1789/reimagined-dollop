@@ -1,6 +1,54 @@
 use crate::i18n::Language;
 use kadr_core::{AspectPreset, ColorPreset, TitlePreset};
 
+/// Parsed quick-jump navigation target from Command Palette queries.
+#[derive(Copy, Clone, Debug, PartialEq)]
+#[allow(dead_code)]
+pub enum QuickJumpTarget {
+    AbsoluteSecs(f64),
+    DeltaFrames(i64),
+    DeltaSecs(f64),
+}
+
+/// Parses quick-jump queries such as `:12.5` (absolute seconds),
+/// `+15f` / `-5f` (frame delta), and `+2s` / `-1.5s` (seconds delta).
+#[allow(dead_code)]
+pub fn parse_quick_jump(query: &str) -> Option<QuickJumpTarget> {
+    let q = query.trim();
+    if let Some(rest) = q.strip_prefix(':') {
+        let secs: f64 = rest.trim().parse().ok()?;
+        if secs.is_finite() && secs >= 0.0 {
+            return Some(QuickJumpTarget::AbsoluteSecs(if secs == 0.0 {
+                0.0
+            } else {
+                secs
+            }));
+        }
+        return None;
+    }
+
+    if q.starts_with('+') || q.starts_with('-') {
+        if let Some(num) = q.strip_suffix('f').or_else(|| q.strip_suffix('F')) {
+            let frames: i64 = num.trim().parse().ok()?;
+            if frames != i64::MIN {
+                return Some(QuickJumpTarget::DeltaFrames(frames));
+            }
+        }
+        if let Some(num) = q.strip_suffix('s').or_else(|| q.strip_suffix('S')) {
+            let secs: f64 = num.trim().parse().ok()?;
+            if secs.is_finite() {
+                return Some(QuickJumpTarget::DeltaSecs(if secs == 0.0 {
+                    0.0
+                } else {
+                    secs
+                }));
+            }
+        }
+    }
+
+    None
+}
+
 /// Actions triggerable via the Command Palette (`Ctrl+K` / `Ctrl+Shift+P`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum PaletteCommand {
@@ -579,5 +627,45 @@ mod tests {
                 .iter()
                 .any(|e| e.cmd == PaletteCommand::AutoReframeVertical)
         );
+    }
+
+    #[test]
+    fn parses_quick_jump_targets() {
+        assert_eq!(
+            parse_quick_jump(":12.5"),
+            Some(QuickJumpTarget::AbsoluteSecs(12.5))
+        );
+        assert_eq!(
+            parse_quick_jump(" : 0 "),
+            Some(QuickJumpTarget::AbsoluteSecs(0.0))
+        );
+        assert_eq!(parse_quick_jump(":-1"), None);
+        assert_eq!(parse_quick_jump(":NaN"), None);
+
+        assert_eq!(
+            parse_quick_jump("+15f"),
+            Some(QuickJumpTarget::DeltaFrames(15))
+        );
+        assert_eq!(
+            parse_quick_jump("-5f"),
+            Some(QuickJumpTarget::DeltaFrames(-5))
+        );
+        assert_eq!(
+            parse_quick_jump("+15F"),
+            Some(QuickJumpTarget::DeltaFrames(15))
+        );
+        assert_eq!(parse_quick_jump("15f"), None);
+
+        assert_eq!(
+            parse_quick_jump("+2s"),
+            Some(QuickJumpTarget::DeltaSecs(2.0))
+        );
+        assert_eq!(
+            parse_quick_jump("-1.5s"),
+            Some(QuickJumpTarget::DeltaSecs(-1.5))
+        );
+        assert_eq!(parse_quick_jump("+infs"), None);
+        assert_eq!(parse_quick_jump("2s"), None);
+        assert_eq!(parse_quick_jump("split"), None);
     }
 }

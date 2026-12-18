@@ -925,6 +925,11 @@ pub(super) fn snap_time(
         }
         check(mt.as_secs_f64());
     }
+    // Snap to caption cue boundaries
+    for cue in &project.timeline.captions {
+        check(cue.start.as_secs_f64());
+        check(cue.end.as_secs_f64());
+    }
     let win_t0 = Time::from_secs_f64((candidate_secs - thresh).max(0.0));
     let win_t1 = Time::from_secs_f64(candidate_secs + thresh + 1e-6);
     for trk in project.timeline.all_tracks() {

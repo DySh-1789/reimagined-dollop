@@ -198,6 +198,10 @@ pub struct PlaybackEngine {
     last_resolved_hash: u64,
     /// Last `(project_gen, frame_idx, rate_bits)` tuple for which playback decode scheduling ran.
     last_decode_schedule: Option<(u64, i64, u32)>,
+    /// Last `(target_time, timestamp)` observed during scrubbing for EMA velocity tracking.
+    last_scrub_target: Option<(Time, Instant)>,
+    /// Smoothed scrub velocity as a playback-rate equivalent (1.0 = realtime, negative = reverse).
+    scrub_velocity_ema: f64,
     last_idle_check: Instant,
     caches_released: bool,
     cache_epoch: Arc<AtomicU64>,
@@ -333,6 +337,8 @@ impl PlaybackEngine {
             play_origin_instant: None,
             last_resolved_hash: 0,
             last_decode_schedule: None,
+            last_scrub_target: None,
+            scrub_velocity_ema: 0.0,
             last_idle_check: Instant::now(),
             caches_released: false,
             cache_epoch,
@@ -479,6 +485,51 @@ impl PlaybackEngine {
 
     pub fn playhead(&self) -> Time {
         self.playhead
+    }
+
+    /// Current smoothed scrub velocity as a playback-rate equivalent (`1.0` = realtime, `>4.0` = fast scrub).
+    pub fn scrub_velocity(&self) -> f64 {
+        self.scrub_velocity_ema
+    }
+
+    /// Returns `true` when the smoothed scrub speed exceeds `4.0x` realtime in either direction.
+    pub fn is_fast_scrubbing(&self) -> bool {
+        self.scrub_velocity_ema.abs() > 4.0
+    }
+
+    /// Recommends a decode downscale divisor (`1`, `2`, or `4`) from recent frame time vs. target.
+    ///
+    /// Returns `1` when paused; otherwise steps `1 -> 2 -> 4` when `avg_frame_ms > target_frame_ms * 1.15`
+    /// and steps `4 -> 2 -> 1` when `avg_frame_ms < target_frame_ms * 0.70`.
+    pub fn recommend_auto_decode_scale(&self, avg_frame_ms: f64, target_frame_ms: f64) -> u32 {
+        if matches!(self.state, PlaybackState::Paused) {
+            return 1;
+        }
+        let current = match self.decode_scale_div {
+            4 => 4,
+            2 => 2,
+            _ => 1,
+        };
+        if target_frame_ms <= 0.0
+            || avg_frame_ms < 0.0
+            || !avg_frame_ms.is_finite()
+            || !target_frame_ms.is_finite()
+        {
+            return current;
+        }
+        if avg_frame_ms > target_frame_ms * 1.15 {
+            match current {
+                1 => 2,
+                _ => 4,
+            }
+        } else if avg_frame_ms < target_frame_ms * 0.70 {
+            match current {
+                4 => 2,
+                _ => 1,
+            }
+        } else {
+            current
+        }
     }
 
     pub fn audio_meter(&self) -> Arc<AudioMeterState> {
@@ -809,12 +860,16 @@ impl PlaybackEngine {
     }
 
     pub fn play(&mut self) {
+        self.last_scrub_target = None;
+        self.scrub_velocity_ema = 0.0;
         self.shuttle(1.0);
     }
 
     pub fn pause(&mut self) {
         self.state = PlaybackState::Paused;
         self.last_decode_schedule = None;
+        self.last_scrub_target = None;
+        self.scrub_velocity_ema = 0.0;
         self.play_origin_instant = None;
         self.audio_shared
             .playing_unity
@@ -842,6 +897,8 @@ impl PlaybackEngine {
         }
         let unity = (rate - 1.0).abs() < 1e-4;
         self.state = PlaybackState::Playing { rate };
+        self.last_scrub_target = None;
+        self.scrub_velocity_ema = 0.0;
         let start_sample = (self.playhead.as_secs_f64() * self.sink.sample_rate() as f64)
             .round()
             .max(0.0) as u64;
@@ -872,6 +929,10 @@ impl PlaybackEngine {
     }
 
     pub fn seek(&mut self, t: Time) {
+        if !matches!(self.state, PlaybackState::Scrubbing) {
+            self.last_scrub_target = None;
+            self.scrub_velocity_ema = 0.0;
+        }
         self.ensure_active();
         let dur = self.project.read().timeline.duration();
         let clamped = Time(t.0.clamp(0, dur.0.max(0)));
@@ -912,12 +973,38 @@ impl PlaybackEngine {
     }
 
     pub fn scrub_to(&mut self, t: Time) {
+        let now = Instant::now();
         self.state = PlaybackState::Scrubbing;
         self.seek(t);
+        let target = self.playhead;
+        if let Some((prev_t, prev_instant)) = self.last_scrub_target {
+            let dt = now.duration_since(prev_instant).as_secs_f64();
+            if dt <= 0.0 || dt > 0.5 {
+                self.scrub_velocity_ema = 0.0;
+            } else {
+                let raw_rate = (target.as_secs_f64() - prev_t.as_secs_f64()) / dt;
+                if raw_rate.is_finite() {
+                    // Exponential moving average (alpha = 0.35) for smooth scrub speed tracking.
+                    const ALPHA: f64 = 0.35;
+                    self.scrub_velocity_ema = if self.scrub_velocity_ema == 0.0 {
+                        raw_rate
+                    } else {
+                        ALPHA * raw_rate + (1.0 - ALPHA) * self.scrub_velocity_ema
+                    };
+                } else {
+                    self.scrub_velocity_ema = 0.0;
+                }
+            }
+        } else {
+            self.scrub_velocity_ema = 0.0;
+        }
+        self.last_scrub_target = Some((target, now));
     }
 
     pub fn end_scrub(&mut self) {
         self.state = PlaybackState::Paused;
+        self.last_scrub_target = None;
+        self.scrub_velocity_ema = 0.0;
         let proj = Arc::clone(&self.project.read());
         self.prefetch_audio_around(&proj, self.playhead);
     }

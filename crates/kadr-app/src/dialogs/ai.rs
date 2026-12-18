@@ -5,7 +5,7 @@ use kadr_audio::{LoudnessStats, SilenceConfig, detect_silences, measure_loudness
 use kadr_core::{
     CaptionCue, CaptionId, ClipId, Project, Time, format_srt, format_vtt, parse_srt, parse_vtt,
 };
-use kadr_media::{decode_audio_full, slice_stereo_range};
+use kadr_media::decode_audio_streaming;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, Stdio};
@@ -785,30 +785,14 @@ impl AiDialogState {
                 if cancel.load(Ordering::Acquire) {
                     return;
                 }
-                let res = decode_audio_full(&target.path, target.stream_index, target.sample_rate)
-                    .map_err(|e| {
-                        format!(
-                            "{}: {e}",
-                            lang.t("Audio decode failed", "Ошибка декодирования аудио")
-                        )
-                    })
-                    .and_then(|stereo| {
-                        if cancel.load(Ordering::Acquire) {
-                            return Err(lang.t("Cancelled", "Отменено").to_string());
-                        }
-                        let clipped = slice_stereo_range(
-                            &stereo,
-                            target.sample_rate,
-                            target.source_in,
-                            target.source_end,
-                        );
-                        let stats = measure_loudness(&clipped, target.sample_rate, target_lufs);
-                        Ok(AudioJobResult::Loudness {
-                            clip_id: target.clip_id,
-                            target_lufs,
-                            stats,
-                        })
-                    });
+                let res = decode_clip_audio_range(&target, &cancel, lang).map(|clipped| {
+                    let stats = measure_loudness(&clipped, target.sample_rate, target_lufs);
+                    AudioJobResult::Loudness {
+                        clip_id: target.clip_id,
+                        target_lufs,
+                        stats,
+                    }
+                });
                 if !cancel.load(Ordering::Acquire) {
                     let _ = tx.send(res);
                     ctx.request_repaint();
@@ -855,29 +839,13 @@ impl AiDialogState {
                 if cancel.load(Ordering::Acquire) {
                     return;
                 }
-                let res = decode_audio_full(&target.path, target.stream_index, target.sample_rate)
-                    .map_err(|e| {
-                        format!(
-                            "{}: {e}",
-                            lang.t("Audio decode failed", "Ошибка декодирования аудио")
-                        )
-                    })
-                    .and_then(|stereo| {
-                        if cancel.load(Ordering::Acquire) {
-                            return Err(lang.t("Cancelled", "Отменено").to_string());
-                        }
-                        let clipped = slice_stereo_range(
-                            &stereo,
-                            target.sample_rate,
-                            target.source_in,
-                            target.source_end,
-                        );
-                        let intervals = detect_silences(&clipped, target.sample_rate, cfg);
-                        Ok(AudioJobResult::Silences {
-                            clip_id: target.clip_id,
-                            intervals,
-                        })
-                    });
+                let res = decode_clip_audio_range(&target, &cancel, lang).map(|clipped| {
+                    let intervals = detect_silences(&clipped, target.sample_rate, cfg);
+                    AudioJobResult::Silences {
+                        clip_id: target.clip_id,
+                        intervals,
+                    }
+                });
                 if !cancel.load(Ordering::Acquire) {
                     let _ = tx.send(res);
                     ctx.request_repaint();
@@ -1637,6 +1605,173 @@ impl AiDialogState {
         }
 
         actions
+    }
+}
+
+/// Maximum in-memory stereo `f32` buffer allowed for clip audio analysis (512 MiB).
+const MAX_AUDIO_ANALYSIS_BYTES: usize = 512 * 1024 * 1024;
+
+/// Streams only `[target.source_in, target.source_end)` from disk instead of buffering the whole
+/// source file in RAM, and rejects clip ranges whose PCM buffer would exceed
+/// `MAX_AUDIO_ANALYSIS_BYTES`.
+fn decode_clip_audio_range(
+    target: &ClipAudioTarget,
+    cancel: &AtomicBool,
+    lang: Language,
+) -> Result<Vec<f32>, String> {
+    let duration = target
+        .source_end
+        .saturating_sub(target.source_in)
+        .max(Time::ZERO);
+    let sample_rate = target.sample_rate.max(1);
+    let start_frame =
+        ((target.source_in.as_secs_f64() * sample_rate as f64).round() as i64).max(0) as u64;
+    let total_frames = ((duration.as_secs_f64() * sample_rate as f64).round() as i64).max(0) as u64;
+    if total_frames == 0 {
+        return Ok(Vec::new());
+    }
+
+    let total_samples = total_frames.saturating_mul(2);
+    let est_bytes = total_samples.saturating_mul(std::mem::size_of::<f32>() as u64);
+    if est_bytes > MAX_AUDIO_ANALYSIS_BYTES as u64 {
+        let est_mb = est_bytes / (1024 * 1024);
+        return Err(match lang {
+            Language::En => format!(
+                "Clip audio is too large for in-memory analysis (~{est_mb} MB, limit 512 MB). Trim the clip first."
+            ),
+            Language::Ru => format!(
+                "Аудио клипа слишком велико для анализа в памяти (~{est_mb} МБ, лимит 512 МБ). Сначала обрежьте клип."
+            ),
+        });
+    }
+
+    let end_frame = start_frame.saturating_add(total_frames);
+    let mut out = Vec::new();
+    out.try_reserve(total_samples as usize).map_err(|_| {
+        lang.t(
+            "Not enough memory for clip audio analysis.",
+            "Недостаточно памяти для анализа аудио клипа.",
+        )
+        .to_string()
+    })?;
+    let mut cur_frame: u64 = 0;
+
+    decode_audio_streaming(&target.path, target.stream_index, sample_rate, |chunk| {
+        if cancel.load(Ordering::Acquire) || cur_frame >= end_frame {
+            return;
+        }
+        let chunk_frames = (chunk.len() / 2) as u64;
+        if chunk_frames == 0 {
+            return;
+        }
+        let chunk_end = cur_frame.saturating_add(chunk_frames);
+        if chunk_end > start_frame {
+            let copy_start = start_frame.saturating_sub(cur_frame) as usize;
+            let copy_end = end_frame.min(chunk_end).saturating_sub(cur_frame) as usize;
+            if copy_start < copy_end {
+                let s0 = copy_start * 2;
+                let s1 = (copy_end * 2).min(chunk.len());
+                if s0 < s1 {
+                    out.extend_from_slice(&chunk[s0..s1]);
+                }
+            }
+        }
+        cur_frame = chunk_end;
+    })
+    .map_err(|e| {
+        format!(
+            "{}: {e}",
+            lang.t("Audio decode failed", "Ошибка декодирования аудио")
+        )
+    })?;
+
+    if cancel.load(Ordering::Acquire) {
+        return Err(lang.t("Cancelled", "Отменено").to_string());
+    }
+    Ok(out)
+}
+
+/// Zero-LLM YouTube auto-chaptering helper.
+/// Groups non-empty caption cues by pause gaps `>= min_gap_secs` (while enforcing a minimum
+/// chapter duration of `min_chapter_secs`) and returns `(start_secs, draft_title)` pairs.
+#[allow(dead_code)]
+pub fn draft_chapters_from_captions(
+    cues: &[kadr_core::CaptionCue],
+    min_gap_secs: f64,
+    min_chapter_secs: f64,
+) -> Vec<(f64, String)> {
+    let mut ordered: Vec<&kadr_core::CaptionCue> = cues
+        .iter()
+        .filter(|c| c.text.chars().any(|ch| ch.is_alphanumeric()))
+        .collect();
+    if ordered.is_empty() {
+        return Vec::new();
+    }
+    ordered.sort_by(|a, b| a.start.as_secs_f64().total_cmp(&b.start.as_secs_f64()));
+
+    let min_gap = if min_gap_secs.is_finite() {
+        min_gap_secs.max(0.0)
+    } else {
+        0.0
+    };
+    let min_chapter = if min_chapter_secs.is_finite() {
+        min_chapter_secs.max(0.0)
+    } else {
+        0.0
+    };
+
+    let first = ordered[0];
+    let first_start = first.start.as_secs_f64().max(0.0);
+    let mut chapter_start = first_start;
+    let mut prev_end = first.end.as_secs_f64().max(first_start);
+    let mut chapters = vec![(first_start, draft_chapter_title(&first.text))];
+
+    for cue in &ordered[1..] {
+        let start = cue.start.as_secs_f64().max(0.0);
+        let end = cue.end.as_secs_f64().max(start);
+        let gap = start - prev_end;
+        let chapter_len = start - chapter_start;
+        if gap >= min_gap && chapter_len >= min_chapter {
+            chapters.push((start, draft_chapter_title(&cue.text)));
+            chapter_start = start;
+        }
+        prev_end = prev_end.max(end);
+    }
+
+    chapters
+}
+
+#[allow(dead_code)]
+fn draft_chapter_title(text: &str) -> String {
+    const MAX_WORDS: usize = 6;
+    const MAX_CHARS: usize = 60;
+    let mut title = String::new();
+    for word in text.split_whitespace().take(MAX_WORDS) {
+        let cleaned = word.trim_matches(|c: char| {
+            matches!(
+                c,
+                '"' | '\'' | '(' | ')' | '[' | ']' | ',' | ';' | ':' | '!' | '?' | '.'
+            )
+        });
+        if cleaned.is_empty() {
+            continue;
+        }
+        let sep = usize::from(!title.is_empty());
+        if !title.is_empty() && title.chars().count() + sep + cleaned.chars().count() > MAX_CHARS {
+            break;
+        }
+        if !title.is_empty() {
+            title.push(' ');
+        }
+        title.push_str(cleaned);
+    }
+    if title.is_empty() {
+        text.split_whitespace()
+            .take(MAX_WORDS)
+            .collect::<Vec<_>>()
+            .join(" ")
+    } else {
+        title
     }
 }
 
@@ -2641,5 +2776,42 @@ mod tests {
         let url = whisper_cli_windows_archive_url();
         assert!(url.starts_with("https://github.com/ggml-org/whisper.cpp/releases/"));
         assert!(url.ends_with(".zip"));
+    }
+
+    #[test]
+    fn draft_chapters_from_captions_empty() {
+        assert!(draft_chapters_from_captions(&[], 2.0, 10.0).is_empty());
+    }
+
+    #[test]
+    fn draft_chapters_from_captions_groups_by_gap_and_min_duration() {
+        let cues = vec![
+            CaptionCue::new(
+                Time::from_secs_f64(0.0),
+                Time::from_secs_f64(3.0),
+                "Welcome to the video!",
+            ),
+            CaptionCue::new(
+                Time::from_secs_f64(3.5),
+                Time::from_secs_f64(6.0),
+                "Still in the intro.",
+            ),
+            CaptionCue::new(
+                Time::from_secs_f64(9.0),
+                Time::from_secs_f64(12.0),
+                "Too early for a split.",
+            ),
+            CaptionCue::new(
+                Time::from_secs_f64(16.0),
+                Time::from_secs_f64(20.0),
+                "Now let us talk about shaders and lighting details.",
+            ),
+        ];
+        let chapters = draft_chapters_from_captions(&cues, 2.5, 10.0);
+        assert_eq!(chapters.len(), 2);
+        assert!((chapters[0].0 - 0.0).abs() < 1e-6);
+        assert_eq!(chapters[0].1, "Welcome to the video");
+        assert!((chapters[1].0 - 16.0).abs() < 1e-6);
+        assert_eq!(chapters[1].1, "Now let us talk about shaders");
     }
 }

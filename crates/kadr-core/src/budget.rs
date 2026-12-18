@@ -102,6 +102,58 @@ impl MemoryBudget {
             },
         }
     }
+
+    pub const fn ai_model_budget_bytes(&self) -> usize {
+        match self.preset {
+            MemoryBudgetPreset::Low => 256 * 1024 * 1024,
+            MemoryBudgetPreset::Balanced => 512 * 1024 * 1024,
+            MemoryBudgetPreset::High => 1024 * 1024 * 1024,
+        }
+    }
+
+    pub fn recommend_scale_div(
+        &self,
+        current_div: u32,
+        avg_frame_ms: f64,
+        target_frame_ms: f64,
+        paused: bool,
+    ) -> u32 {
+        if paused {
+            return 1;
+        }
+        let cur = match current_div {
+            0..=1 => 1,
+            2..=3 => 2,
+            _ => 4,
+        };
+        if !avg_frame_ms.is_finite()
+            || !target_frame_ms.is_finite()
+            || avg_frame_ms < 0.0
+            || target_frame_ms <= 0.0
+        {
+            return cur;
+        }
+        let ratio = avg_frame_ms / target_frame_ms;
+        // Slightly tighter pressure threshold on compact/low-memory presets.
+        let (downscale_ratio, upscale_ratio) = if self.compact_vram {
+            (1.10, 0.70)
+        } else {
+            (1.20, 0.75)
+        };
+        if ratio > downscale_ratio {
+            match cur {
+                1 => 2,
+                _ => 4,
+            }
+        } else if ratio < upscale_ratio {
+            match cur {
+                4 => 2,
+                _ => 1,
+            }
+        } else {
+            cur
+        }
+    }
 }
 
 impl Default for MemoryBudget {

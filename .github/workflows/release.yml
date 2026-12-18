@@ -99,12 +99,12 @@ jobs:
       - name: Run full workspace tests
         run: cargo test --workspace
       - name: Build release kadr.exe
-        run: cargo build --release -p kadr-app
+        run: cargo build --profile dist -p kadr-app
       - name: Package Windows bundle
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist\kadr-windows-x64 | Out-Null
-          Copy-Item target\release\kadr.exe dist\kadr-windows-x64\
+          Copy-Item target\dist\kadr.exe dist\kadr-windows-x64\
           Copy-Item "$env:FFMPEG_DIR\bin\*.dll" dist\kadr-windows-x64\
           Copy-Item LICENSE dist\kadr-windows-x64\LICENSE.txt
           if (Test-Path "$env:FFMPEG_DIR\LICENSE.txt") {

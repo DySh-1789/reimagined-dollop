@@ -119,3 +119,76 @@ fn cs_yuv(@builtin(global_invocation_id) gid: vec3<u32>) {
         yuv_out[params.v_offset_u32 + uv_idx] = v_pack;
     }
 }
+
+// Same 8x2 tile layout, bindings, uniforms, and BT.709 color math as cs_yuv,
+// but writes semi-planar NV12 interleaved UV pairs packed as u32 (u | (v << 8))
+// starting at params.u_offset_u32 with row stride params.uv_u32_stride.
+@compute @workgroup_size(8, 8, 1)
+fn cs_nv12(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let base_x = gid.x * 8u;
+    let y0 = gid.y * 2u;
+    if base_x >= params.width || y0 >= params.height {
+        return;
+    }
+    let y1 = y0 + 1u;
+    let has_y1 = y1 < params.height;
+    let uv_w = (params.width + 1u) / 2u;
+    let uv_h = (params.height + 1u) / 2u;
+
+    var y_r0_lo: u32 = 0u;
+    var y_r0_hi: u32 = 0u;
+    var y_r1_lo: u32 = 0u;
+    var y_r1_hi: u32 = 0u;
+    var uv_lo: u32 = 0u;
+    var uv_hi: u32 = 0u;
+
+    for (var k: u32 = 0u; k < 4u; k = k + 1u) {
+        let px = base_x + k * 2u;
+        let c00 = load_srgb(px, y0);
+        let c10 = load_srgb(px + 1u, y0);
+        let c01 = load_srgb(px, y1);
+        let c11 = load_srgb(px + 1u, y1);
+
+        let ya0 = rgb_to_y_byte(c00);
+        let yb0 = rgb_to_y_byte(c10);
+        let ya1 = rgb_to_y_byte(c01);
+        let yb1 = rgb_to_y_byte(c11);
+        let uv = avg_rgb_to_uv_bytes((c00 + c10 + c01 + c11) * 0.25);
+        let uv_pair = uv.x | (uv.y << 8u);
+
+        if k < 2u {
+            let sh = k * 16u;
+            y_r0_lo = y_r0_lo | (ya0 << sh) | (yb0 << (sh + 8u));
+            y_r1_lo = y_r1_lo | (ya1 << sh) | (yb1 << (sh + 8u));
+            uv_lo = uv_lo | (uv_pair << sh);
+        } else {
+            let sh = (k - 2u) * 16u;
+            y_r0_hi = y_r0_hi | (ya0 << sh) | (yb0 << (sh + 8u));
+            y_r1_hi = y_r1_hi | (ya1 << sh) | (yb1 << (sh + 8u));
+            uv_hi = uv_hi | (uv_pair << sh);
+        }
+    }
+
+    let y_col0 = gid.x * 2u;
+    let row0_base = y0 * params.y_u32_stride + y_col0;
+    yuv_out[row0_base] = y_r0_lo;
+    if base_x + 4u < params.width {
+        yuv_out[row0_base + 1u] = y_r0_hi;
+    }
+
+    if has_y1 {
+        let row1_base = y1 * params.y_u32_stride + y_col0;
+        yuv_out[row1_base] = y_r1_lo;
+        if base_x + 4u < params.width {
+            yuv_out[row1_base + 1u] = y_r1_hi;
+        }
+    }
+
+    if gid.y < uv_h && gid.x * 4u < uv_w {
+        let uv_base = params.u_offset_u32 + gid.y * params.uv_u32_stride + y_col0;
+        yuv_out[uv_base] = uv_lo;
+        if gid.x * 4u + 2u < uv_w {
+            yuv_out[uv_base + 1u] = uv_hi;
+        }
+    }
+}

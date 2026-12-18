@@ -178,6 +178,90 @@ impl WaveformPeaks {
         self.query_range_into(start_sec, end_sec, sample_rate, bins, &mut out);
         out
     }
+
+    /// Detects audio onset timestamps (in seconds) over `self.peaks` using positive
+    /// half-wave rectified energy delta with an adaptive local-average threshold and
+    /// `min_gap_secs` debounce. Assumes the standard 48 kHz sample rate because
+    /// `WaveformPeaks` does not store a sample rate field.
+    pub fn detect_onsets(&self, sensitivity: f32, min_gap_secs: f32) -> Vec<f64> {
+        const DEFAULT_SAMPLE_RATE: f64 = 48_000.0;
+        const WINDOW_RADIUS: usize = 8;
+        const NOISE_FLOOR: f32 = 1e-4;
+
+        if self.peaks.len() < 2 || self.samples_per_peak == 0 {
+            return Vec::new();
+        }
+
+        let sens = if sensitivity.is_finite() {
+            sensitivity.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        let min_gap = if min_gap_secs.is_finite() {
+            min_gap_secs.max(0.0) as f64
+        } else {
+            0.0
+        };
+
+        // Higher sensitivity lowers the adaptive threshold multiplier.
+        let threshold_mult = 3.0 - 1.8 * sens;
+        let peak_dt_secs = self.samples_per_peak as f64 / DEFAULT_SAMPLE_RATE;
+
+        // Positive half-wave rectified energy delta (onset strength envelope).
+        let n = self.peaks.len();
+        let mut flux = Vec::with_capacity(n);
+        flux.push(0.0_f32);
+        let mut prev_energy = {
+            let (mn, mx) = self.peaks[0];
+            let mn = if mn.is_finite() { mn.abs() } else { 0.0 };
+            let mx = if mx.is_finite() { mx.abs() } else { 0.0 };
+            let amp = mn.max(mx).min(1e6);
+            amp * amp
+        };
+        for &(mn, mx) in &self.peaks[1..] {
+            let mn = if mn.is_finite() { mn.abs() } else { 0.0 };
+            let mx = if mx.is_finite() { mx.abs() } else { 0.0 };
+            let amp = mn.max(mx).min(1e6);
+            let energy = amp * amp;
+            flux.push((energy - prev_energy).max(0.0));
+            prev_energy = energy;
+        }
+
+        // Prefix sum for O(n) adaptive local average threshold.
+        let mut prefix = Vec::with_capacity(n + 1);
+        prefix.push(0.0_f64);
+        for &f in &flux {
+            prefix.push(prefix.last().copied().unwrap_or(0.0) + f as f64);
+        }
+
+        let mut onsets = Vec::new();
+        let mut last_onset_sec = f64::NEG_INFINITY;
+
+        for i in 1..n {
+            let val = flux[i];
+            if val <= NOISE_FLOOR {
+                continue;
+            }
+            let lo = i.saturating_sub(WINDOW_RADIUS);
+            let hi = (i + WINDOW_RADIUS + 1).min(n);
+            let count = (hi - lo) as f64;
+            let local_avg = ((prefix[hi] - prefix[lo]) / count) as f32;
+            let adaptive_thresh = (local_avg * threshold_mult).max(NOISE_FLOOR);
+
+            // Require local maximum against immediate neighbors to avoid double-triggering on slopes.
+            let prev = flux[i - 1];
+            let next = if i + 1 < n { flux[i + 1] } else { 0.0 };
+            if val >= adaptive_thresh && val >= prev && val >= next {
+                let t = i as f64 * peak_dt_secs;
+                if t - last_onset_sec >= min_gap {
+                    onsets.push(t);
+                    last_onset_sec = t;
+                }
+            }
+        }
+
+        onsets
+    }
 }
 
 #[derive(Debug, Default)]

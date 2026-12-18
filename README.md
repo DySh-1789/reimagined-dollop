@@ -3,7 +3,7 @@
 Cross-platform desktop non-linear video editor written in Rust (`egui`/`eframe` + `wgpu` + `ffmpeg-next` + `cpal`).
 
 > [!NOTE]
-> Currently at **v0.8.5** (Phase 0–1 MVP + low-spec performance, proxy, and hardware-decode milestones). See the [Roadmap](#roadmap) below for upcoming editing, audio, AI, keyframe, and release milestones.
+> Currently at **v0.9.0** (Phase 0–1 MVP + low-spec performance, proxy, and hardware-decode milestones). See the [Roadmap](#roadmap) below for upcoming editing, audio, AI, keyframe, and release milestones.
 
 ## Features (v0.3.0)
 

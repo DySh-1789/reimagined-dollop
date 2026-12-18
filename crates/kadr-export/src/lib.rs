@@ -696,6 +696,268 @@ pub fn is_passthrough_eligible(project: &Project, settings: &ExportSettings) -> 
         && keyframes_empty
 }
 
+/// Fast nearest-neighbor YUV420p (BT.709 limited range) to RGBA8 preview downsampler.
+///
+/// Reuses `out_rgba` to avoid per-frame allocations once capacity is reserved.
+/// Returns with `out_rgba` cleared if any dimension is zero, overflows, or any input
+/// plane slice is shorter than required for `src_w x src_h` 4:2:0 storage.
+#[allow(clippy::too_many_arguments)]
+pub fn downsample_yuv420_to_rgba_preview(
+    y: &[u8],
+    u: &[u8],
+    v: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    out_rgba: &mut Vec<u8>,
+) {
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        out_rgba.clear();
+        return;
+    }
+
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+    let uv_w = sw.div_ceil(2);
+    let uv_h = sh.div_ceil(2);
+
+    let (Some(y_needed), Some(uv_needed), Some(dst_pixels)) = (
+        sw.checked_mul(sh),
+        uv_w.checked_mul(uv_h),
+        dw.checked_mul(dh),
+    ) else {
+        out_rgba.clear();
+        return;
+    };
+    let Some(dst_bytes) = dst_pixels.checked_mul(4) else {
+        out_rgba.clear();
+        return;
+    };
+    if dst_bytes > isize::MAX as usize {
+        out_rgba.clear();
+        return;
+    }
+
+    if y.len() < y_needed || u.len() < uv_needed || v.len() < uv_needed {
+        out_rgba.clear();
+        return;
+    }
+
+    out_rgba.resize(dst_bytes, 0);
+
+    let src_w_u64 = src_w as u64;
+    let src_h_u64 = src_h as u64;
+    let dst_w_u64 = dst_w as u64;
+    let dst_h_u64 = dst_h as u64;
+
+    for dy in 0..dh {
+        let sy = (((dy as u64) * src_h_u64) / dst_h_u64) as usize;
+        let y_row = sy * sw;
+        let uv_row = (sy / 2) * uv_w;
+        let out_row = dy * dw * 4;
+
+        for dx in 0..dw {
+            let sx = (((dx as u64) * src_w_u64) / dst_w_u64) as usize;
+            let c = (y[y_row + sx] as i32) - 16;
+            let uv_idx = uv_row + (sx / 2);
+            let d = (u[uv_idx] as i32) - 128;
+            let e = (v[uv_idx] as i32) - 128;
+
+            // BT.709 limited-range YUV -> full-range RGB (8-bit fixed point).
+            let r = ((298 * c + 459 * e + 128) >> 8).clamp(0, 255) as u8;
+            let g = ((298 * c - 55 * d - 136 * e + 128) >> 8).clamp(0, 255) as u8;
+            let b = ((298 * c + 541 * d + 128) >> 8).clamp(0, 255) as u8;
+
+            let out_idx = out_row + dx * 4;
+            out_rgba[out_idx] = r;
+            out_rgba[out_idx + 1] = g;
+            out_rgba[out_idx + 2] = b;
+            out_rgba[out_idx + 3] = 255;
+        }
+    }
+}
+
+/// Crash-safe journal describing completed chunks for a resumable export.
+///
+/// Serialized in a simple line-based UTF-8 format to avoid adding a `serde`
+/// dependency to `kadr-export`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExportChunkManifest {
+    pub version: u32,
+    pub output_path: PathBuf,
+    pub width: u32,
+    pub height: u32,
+    pub total_frames: u64,
+    pub chunk_frames: u64,
+    pub completed_chunks: Vec<u64>,
+}
+
+impl ExportChunkManifest {
+    pub const CURRENT_VERSION: u32 = 1;
+
+    pub fn new(
+        output_path: PathBuf,
+        width: u32,
+        height: u32,
+        total_frames: u64,
+        chunk_frames: u64,
+    ) -> Self {
+        Self {
+            version: Self::CURRENT_VERSION,
+            output_path,
+            width,
+            height,
+            total_frames,
+            chunk_frames,
+            completed_chunks: Vec::new(),
+        }
+    }
+
+    pub fn mark_chunk_completed(&mut self, chunk_idx: u64) {
+        if let Err(pos) = self.completed_chunks.binary_search(&chunk_idx) {
+            self.completed_chunks.insert(pos, chunk_idx);
+        }
+    }
+
+    pub fn is_chunk_completed(&self, chunk_idx: u64) -> bool {
+        self.completed_chunks.binary_search(&chunk_idx).is_ok()
+    }
+
+    pub fn to_manifest_string(&self) -> std::io::Result<String> {
+        let out_str = self.output_path.to_str().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "manifest output_path must be valid UTF-8",
+            )
+        })?;
+        if out_str.contains('\n') || out_str.contains('\r') {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "manifest output_path cannot contain newlines",
+            ));
+        }
+        let mut s = format!(
+            "kadr_export_manifest={}\noutput_path={}\nwidth={}\nheight={}\ntotal_frames={}\nchunk_frames={}\n",
+            self.version, out_str, self.width, self.height, self.total_frames, self.chunk_frames
+        );
+        for &chunk in &self.completed_chunks {
+            s.push_str(&format!("completed_chunk={chunk}\n"));
+        }
+        Ok(s)
+    }
+
+    pub fn parse_manifest_str(text: &str) -> std::io::Result<Self> {
+        let invalid = |msg: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, msg);
+        let mut version: Option<u32> = None;
+        let mut output_path: Option<PathBuf> = None;
+        let mut width: Option<u32> = None;
+        let mut height: Option<u32> = None;
+        let mut total_frames: Option<u64> = None;
+        let mut chunk_frames: Option<u64> = None;
+        let mut completed_chunks: Vec<u64> = Vec::new();
+
+        for raw_line in text.lines() {
+            let line = raw_line.trim_end_matches('\r');
+            if line.is_empty() {
+                continue;
+            }
+            let Some((key, val)) = line.split_once('=') else {
+                return Err(invalid("malformed manifest line (missing '=')"));
+            };
+            match key {
+                "kadr_export_manifest" => {
+                    version = Some(
+                        val.parse::<u32>()
+                            .map_err(|_| invalid("invalid manifest version"))?,
+                    );
+                }
+                "output_path" => {
+                    output_path = Some(PathBuf::from(val));
+                }
+                "width" => {
+                    width = Some(
+                        val.parse::<u32>()
+                            .map_err(|_| invalid("invalid manifest width"))?,
+                    );
+                }
+                "height" => {
+                    height = Some(
+                        val.parse::<u32>()
+                            .map_err(|_| invalid("invalid manifest height"))?,
+                    );
+                }
+                "total_frames" => {
+                    total_frames = Some(
+                        val.parse::<u64>()
+                            .map_err(|_| invalid("invalid manifest total_frames"))?,
+                    );
+                }
+                "chunk_frames" => {
+                    chunk_frames = Some(
+                        val.parse::<u64>()
+                            .map_err(|_| invalid("invalid manifest chunk_frames"))?,
+                    );
+                }
+                "completed_chunk" => {
+                    let idx = val
+                        .parse::<u64>()
+                        .map_err(|_| invalid("invalid manifest completed_chunk"))?;
+                    completed_chunks.push(idx);
+                }
+                _ => {}
+            }
+        }
+
+        let version = version.ok_or_else(|| invalid("missing manifest header"))?;
+        if version != Self::CURRENT_VERSION {
+            return Err(invalid("unsupported manifest version"));
+        }
+        completed_chunks.sort_unstable();
+        completed_chunks.dedup();
+
+        let output_path = output_path.ok_or_else(|| invalid("missing manifest output_path"))?;
+        if output_path.as_os_str().is_empty() {
+            return Err(invalid("empty manifest output_path"));
+        }
+        let width = width.ok_or_else(|| invalid("missing manifest width"))?;
+        let height = height.ok_or_else(|| invalid("missing manifest height"))?;
+        let total_frames = total_frames.ok_or_else(|| invalid("missing manifest total_frames"))?;
+        let chunk_frames = chunk_frames.ok_or_else(|| invalid("missing manifest chunk_frames"))?;
+        if width == 0 || height == 0 || chunk_frames == 0 {
+            return Err(invalid("manifest dimensions and chunk_frames must be > 0"));
+        }
+        Ok(Self {
+            version,
+            output_path,
+            width,
+            height,
+            total_frames,
+            chunk_frames,
+            completed_chunks,
+        })
+    }
+
+    pub fn save_manifest_atomic(&self, path: &std::path::Path) -> std::io::Result<()> {
+        let encoded = self.to_manifest_string()?;
+        let (tmp, mut guard) = stage_temp_file_synced(path, encoded.as_bytes())?;
+        rename_with_retry(&tmp, path)?;
+        guard.disarm();
+        #[cfg(unix)]
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::File::open(parent)?.sync_all()?;
+        }
+        Ok(())
+    }
+
+    pub fn load_manifest(path: &std::path::Path) -> std::io::Result<Self> {
+        let text = std::fs::read_to_string(path)?;
+        Self::parse_manifest_str(&text)
+    }
+}
+
 fn has_audible_audio_in_window(
     timeline: &kadr_core::Timeline,
     block_t0: Time,
@@ -2072,6 +2334,49 @@ mod tests {
         );
         assert!(!wav_path.with_extension("srt").exists());
         assert!(!wav_path.with_extension("ass").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn downsample_yuv420_to_rgba_preview_guards_and_converts() {
+        let mut out = vec![42u8; 16];
+        downsample_yuv420_to_rgba_preview(&[], &[], &[], 0, 4, 2, 2, &mut out);
+        assert!(out.is_empty());
+
+        let y = vec![235u8; 4 * 4];
+        let u = vec![128u8; 2 * 2];
+        let v = vec![128u8; 2 * 2];
+        downsample_yuv420_to_rgba_preview(&y, &u, &v, 4, 4, 2, 2, &mut out);
+        assert_eq!(out.len(), 2 * 2 * 4);
+        assert_eq!(&out[0..4], &[255, 255, 255, 255]);
+
+        // Short plane slice must clear without panicking.
+        downsample_yuv420_to_rgba_preview(&y[..3], &u, &v, 4, 4, 2, 2, &mut out);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn export_chunk_manifest_roundtrip_atomic() {
+        let dir = std::env::temp_dir().join(format!(
+            "kadr_manifest_{}_{}",
+            std::process::id(),
+            EXPORT_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest_path = dir.join("export.manifest");
+
+        let mut manifest = ExportChunkManifest::new(dir.join("out.mp4"), 1920, 1080, 300, 60);
+        manifest.mark_chunk_completed(2);
+        manifest.mark_chunk_completed(0);
+        manifest.mark_chunk_completed(2);
+        manifest.save_manifest_atomic(&manifest_path).unwrap();
+
+        let loaded = ExportChunkManifest::load_manifest(&manifest_path).unwrap();
+        assert_eq!(loaded, manifest);
+        assert!(loaded.is_chunk_completed(0));
+        assert!(!loaded.is_chunk_completed(1));
+        assert!(loaded.is_chunk_completed(2));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

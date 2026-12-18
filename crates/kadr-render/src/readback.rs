@@ -114,7 +114,9 @@ struct PendingReadback {
     frame_idx: i64,
     width: u32,
     height: u32,
+    #[allow(dead_code)]
     uv_w: u32,
+    #[allow(dead_code)]
     uv_h: u32,
     y_stride: u32,
     uv_stride: u32,
@@ -398,11 +400,16 @@ impl YuvReadback {
         Ok(())
     }
 
-    pub fn collect_oldest_into(
+    /// Maps the oldest pending readback slot and invokes `f` with the raw plane slices,
+    /// dimensions, row strides, and frame index without copying into [`Yuv420pPlanes`].
+    pub fn with_oldest_mapped<F, R>(
         &mut self,
         ctx: &GpuContext,
-        dst: &mut Yuv420pPlanes,
-    ) -> Result<Option<i64>, RenderError> {
+        f: F,
+    ) -> Result<Option<R>, RenderError>
+    where
+        F: FnOnce(i64, u32, u32, &[u8], u32, &[u8], &[u8], u32) -> R,
+    {
         let Some(req) = self.pending.pop_front() else {
             return Ok(None);
         };
@@ -413,32 +420,64 @@ impl YuvReadback {
             return Err(e);
         }
 
-        let copy_res = (|| -> Result<(), RenderError> {
-            let slot = &self.staging.slots[req.slot_idx];
-            let slice = slot.buf.slice(0..req.total_size);
-            let mapped = slice
-                .get_mapped_range()
-                .map_err(|_| wgpu::BufferAsyncError)?;
-            let y_bytes = &mapped[0..req.y_size as usize];
-            let u_start = req.y_size as usize;
-            let u_bytes = &mapped[u_start..u_start + req.uv_size as usize];
-            let v_start = u_start + req.uv_size as usize;
-            let v_bytes = &mapped[v_start..v_start + req.uv_size as usize];
+        struct SlotGuard<'a> {
+            buf: &'a wgpu::Buffer,
+            in_use: &'a std::sync::atomic::AtomicBool,
+        }
+        impl Drop for SlotGuard<'_> {
+            fn drop(&mut self) {
+                self.buf.unmap();
+                self.in_use.store(false, Ordering::Release);
+            }
+        }
 
-            unpad_slice_into(y_bytes, req.width, req.height, req.y_stride, &mut dst.y);
-            unpad_slice_into(u_bytes, req.uv_w, req.uv_h, req.uv_stride, &mut dst.u);
-            unpad_slice_into(v_bytes, req.uv_w, req.uv_h, req.uv_stride, &mut dst.v);
-            Ok(())
-        })();
+        let slot = &self.staging.slots[req.slot_idx];
+        let _guard = SlotGuard {
+            buf: &slot.buf,
+            in_use: &slot.in_use,
+        };
+        let slice = slot.buf.slice(0..req.total_size);
+        let mapped = slice
+            .get_mapped_range()
+            .map_err(|_| wgpu::BufferAsyncError)?;
+        let y_bytes = &mapped[0..req.y_size as usize];
+        let u_start = req.y_size as usize;
+        let u_bytes = &mapped[u_start..u_start + req.uv_size as usize];
+        let v_start = u_start + req.uv_size as usize;
+        let v_bytes = &mapped[v_start..v_start + req.uv_size as usize];
 
-        let slot = &mut self.staging.slots[req.slot_idx];
-        slot.buf.unmap();
-        slot.in_use.store(false, Ordering::Release);
-        copy_res?;
+        let out = f(
+            req.frame_idx,
+            req.width,
+            req.height,
+            y_bytes,
+            req.y_stride,
+            u_bytes,
+            v_bytes,
+            req.uv_stride,
+        );
+        drop(mapped);
+        Ok(Some(out))
+    }
 
-        dst.width = req.width;
-        dst.height = req.height;
-        Ok(Some(req.frame_idx))
+    pub fn collect_oldest_into(
+        &mut self,
+        ctx: &GpuContext,
+        dst: &mut Yuv420pPlanes,
+    ) -> Result<Option<i64>, RenderError> {
+        self.with_oldest_mapped(
+            ctx,
+            |frame_idx, width, height, y_bytes, y_stride, u_bytes, v_bytes, uv_stride| {
+                let uv_w = width.div_ceil(2);
+                let uv_h = height.div_ceil(2);
+                unpad_slice_into(y_bytes, width, height, y_stride, &mut dst.y);
+                unpad_slice_into(u_bytes, uv_w, uv_h, uv_stride, &mut dst.u);
+                unpad_slice_into(v_bytes, uv_w, uv_h, uv_stride, &mut dst.v);
+                dst.width = width;
+                dst.height = height;
+                frame_idx
+            },
+        )
     }
 
     pub fn collect_oldest(

@@ -3,7 +3,7 @@ use crate::ts::ff_ts_to_time;
 use ffmpeg_next::format;
 use kadr_core::Time;
 use serde::{Deserialize, Serialize};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -354,14 +354,53 @@ fn fnv1a_update(hash: &mut u64, bytes: &[u8]) {
     }
 }
 
+fn hash_content_fingerprint(path: &Path) -> std::io::Result<u64> {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FINGERPRINT_CHUNK: usize = 64 * 1024;
+    let mut file = std::fs::File::open(path)?;
+    let file_len = file.metadata()?.len();
+    let mut h = FNV_OFFSET;
+    fnv1a_update(&mut h, b"kfp1");
+    fnv1a_update(&mut h, &file_len.to_le_bytes());
+
+    let head_len = file_len.min(FINGERPRINT_CHUNK as u64) as usize;
+    let mut buf = vec![0u8; head_len];
+    if head_len > 0 {
+        file.read_exact(&mut buf)?;
+        fnv1a_update(&mut h, &[0x01]);
+        fnv1a_update(&mut h, &buf);
+    }
+    if file_len > (FINGERPRINT_CHUNK as u64) * 2 {
+        let mid_offset = (file_len / 2).saturating_sub(FINGERPRINT_CHUNK as u64 / 2);
+        file.seek(SeekFrom::Start(mid_offset))?;
+        file.read_exact(&mut buf)?;
+        fnv1a_update(&mut h, &[0x03]);
+        fnv1a_update(&mut h, &buf);
+    }
+    if file_len > FINGERPRINT_CHUNK as u64 {
+        let tail_offset = file_len - FINGERPRINT_CHUNK as u64;
+        file.seek(SeekFrom::Start(tail_offset))?;
+        file.read_exact(&mut buf)?;
+        fnv1a_update(&mut h, &[0x02]);
+        fnv1a_update(&mut h, &buf);
+    }
+    Ok(h)
+}
+
 pub fn media_cache_key(path: &Path) -> Option<String> {
     const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
     let meta = std::fs::metadata(path).ok()?;
+    let file_len = meta.len();
+    if meta.is_file()
+        && let Ok(h) = hash_content_fingerprint(path)
+    {
+        return Some(format!("{h:016x}"));
+    }
     let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let mut h = FNV_OFFSET;
     fnv1a_update(&mut h, abs.to_string_lossy().as_bytes());
     fnv1a_update(&mut h, &[0xff]);
-    fnv1a_update(&mut h, &meta.len().to_le_bytes());
+    fnv1a_update(&mut h, &file_len.to_le_bytes());
     if let Ok(modified) = meta.modified()
         && let Ok(dur) = modified.duration_since(std::time::UNIX_EPOCH)
     {

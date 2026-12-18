@@ -56,23 +56,69 @@ fn soft_limit(x: f32) -> f32 {
     }
 }
 
+/// Computes a single-step smoothed sidechain ducking gain multiplier in `[min_gain, 1.0]`.
+/// Pure and zero-allocation with finite/range guards for real-time audio threads.
+#[inline]
+pub fn compute_sidechain_duck_gain(
+    key_rms: f32,
+    threshold: f32,
+    max_duck_linear: f32,
+    current_gain: f32,
+    attack_coeff: f32,
+    release_coeff: f32,
+) -> f32 {
+    let min_gain = if max_duck_linear.is_finite() {
+        max_duck_linear.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let cur = if current_gain.is_finite() {
+        current_gain.clamp(min_gain, 1.0)
+    } else {
+        1.0
+    };
+    let rms = if key_rms.is_finite() {
+        key_rms.max(0.0)
+    } else {
+        0.0
+    };
+    let thresh = if threshold.is_finite() {
+        threshold.max(0.0)
+    } else {
+        f32::INFINITY
+    };
+
+    let target = if rms > thresh { min_gain } else { 1.0 };
+    let coeff = if target < cur {
+        if attack_coeff.is_finite() {
+            attack_coeff.clamp(0.0, 1.0)
+        } else {
+            1.0
+        }
+    } else if release_coeff.is_finite() {
+        release_coeff.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+
+    let next = cur + (target - cur) * coeff;
+    if next.is_finite() {
+        next.clamp(min_gain, 1.0)
+    } else {
+        cur
+    }
+}
+
 #[inline]
 fn soft_limit_block(buf: &mut [f32]) {
     const THRESH: f32 = 0.95;
-    let mut peak = 0.0_f32;
-    let mut sum = 0.0_f32;
-    for &s in buf.iter() {
+    if let Some(first) = buf.iter().position(|&s| {
         let a = s.abs();
-        sum += a;
-        if a > peak {
-            peak = a;
+        !a.is_finite() || a > THRESH
+    }) {
+        for dst in &mut buf[first..] {
+            *dst = soft_limit(*dst);
         }
-    }
-    if peak <= THRESH && sum.is_finite() {
-        return;
-    }
-    for s in buf.iter_mut() {
-        *s = soft_limit(*s);
     }
 }
 

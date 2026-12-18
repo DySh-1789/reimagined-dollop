@@ -142,9 +142,21 @@ impl Track {
     }
 
     #[inline]
-    fn transition_start(&self, tr: &Transition) -> Option<Time> {
-        let left = self.find_clip(tr.left)?;
-        Some(tr.span_at_junction(left.timeline_end()).0)
+    fn clip_end_map(&self) -> std::collections::HashMap<ClipId, Time> {
+        let mut map = std::collections::HashMap::with_capacity(self.clips.len());
+        for c in &self.clips {
+            map.entry(c.id).or_insert_with(|| c.timeline_end());
+        }
+        map
+    }
+
+    #[inline]
+    fn transition_start_with(
+        tr: &Transition,
+        clip_ends: &std::collections::HashMap<ClipId, Time>,
+    ) -> Option<Time> {
+        let left_end = *clip_ends.get(&tr.left)?;
+        Some(tr.span_at_junction(left_end).0)
     }
 
     /// Matches a transition spanning `t` at either junction adjacent to `clip_idx`.
@@ -186,10 +198,11 @@ impl Track {
             };
 
         if self.transitions.len() > 8 {
+            let clip_ends = self.clip_end_map();
             let mut prev_start = Time::from_ticks(i64::MIN);
             let mut sorted = true;
             for tr in &self.transitions {
-                if let Some(s) = self.transition_start(tr) {
+                if let Some(s) = Self::transition_start_with(tr, &clip_ends) {
                     if s < prev_start {
                         sorted = false;
                         break;
@@ -201,9 +214,9 @@ impl Track {
                 }
             }
             if sorted {
-                let pos = self
-                    .transitions
-                    .partition_point(|tr| self.transition_start(tr).is_some_and(|s| s <= t));
+                let pos = self.transitions.partition_point(|tr| {
+                    Self::transition_start_with(tr, &clip_ends).is_some_and(|s| s <= t)
+                });
                 if pos > 0 {
                     if let Some(hit) = match_pair(&self.transitions[pos - 1]) {
                         return Some(hit);
@@ -454,6 +467,43 @@ impl Timeline {
         self.caption_at(t)
     }
 
+    /// Returns all caption cues active at timeline timestamp `t` (`start <= t < end`).
+    #[inline]
+    pub fn active_captions_at(&self, t: Time) -> Vec<&crate::captions::CaptionCue> {
+        if self.captions.is_empty() {
+            return Vec::new();
+        }
+        let slice: &[crate::captions::CaptionCue] =
+            if self.captions.windows(2).all(|w| w[0].start <= w[1].start) {
+                let pos = self.captions.partition_point(|c| c.start <= t);
+                &self.captions[..pos]
+            } else {
+                &self.captions
+            };
+        slice.iter().filter(|c| t >= c.start && t < c.end).collect()
+    }
+
+    /// Returns sorted, deduplicated caption start and end timestamps in seconds for semantic snapping.
+    pub fn caption_bounds_secs(&self) -> Vec<f64> {
+        if self.captions.is_empty() {
+            return Vec::new();
+        }
+        let mut ticks: Vec<i64> = Vec::with_capacity(self.captions.len() * 2);
+        for cue in &self.captions {
+            if cue.start.0 < 0 || cue.end <= cue.start {
+                continue;
+            }
+            ticks.push(cue.start.0);
+            ticks.push(cue.end.0);
+        }
+        ticks.sort_unstable();
+        ticks.dedup();
+        ticks
+            .into_iter()
+            .map(|t| Time::from_ticks(t).as_secs_f64())
+            .collect()
+    }
+
     pub fn find_marker(&self, id: crate::marker::MarkerId) -> Option<&crate::marker::Marker> {
         self.markers.iter().find(|m| m.id == id)
     }
@@ -551,6 +601,20 @@ impl Timeline {
             }
         }
         out
+    }
+
+    /// Builds a lookup map from each `LinkId` to all `ClipId`s sharing that link across all tracks.
+    pub fn build_link_index(&self) -> std::collections::HashMap<LinkId, Vec<ClipId>> {
+        let mut index: std::collections::HashMap<LinkId, Vec<ClipId>> =
+            std::collections::HashMap::new();
+        for trk in self.all_tracks() {
+            for clip in &trk.clips {
+                if let Some(link) = clip.link {
+                    index.entry(link).or_default().push(clip.id);
+                }
+            }
+        }
+        index
     }
 
     pub fn validate(&self, pool: &MediaPool) -> Result<(), ValidationError> {

@@ -1,6 +1,9 @@
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Instant;
+
+const USAGE: &str = "usage: cargo xtask <fixtures [--force] | bench-replay>";
 
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
@@ -9,10 +12,19 @@ fn main() -> Result<()> {
             let force = args.any(|a| a == "--force");
             generate_fixtures(force)
         }
-        Some(other) => {
-            bail!("unknown xtask subcommand: {other}\nusage: cargo xtask fixtures [--force]")
+        Some("bench-replay") => {
+            if let Some(extra) = args.next() {
+                bail!(
+                    "unexpected argument for bench-replay: {extra}
+{USAGE}"
+                );
+            }
+            bench_replay()
         }
-        None => bail!("missing subcommand\nusage: cargo xtask fixtures [--force]"),
+        Some(other) => {
+            bail!("unknown xtask subcommand: {other}\n{USAGE}")
+        }
+        None => bail!("missing subcommand\n{USAGE}"),
     }
 }
 
@@ -22,6 +34,10 @@ fn workspace_root() -> Result<PathBuf> {
         .parent()
         .map(Path::to_path_buf)
         .context("failed to locate workspace root")
+}
+
+fn fixtures_dir(root: &Path) -> PathBuf {
+    root.join("target").join("fixtures")
 }
 
 fn run_ffmpeg(args: &[&str]) -> Result<()> {
@@ -111,7 +127,7 @@ fn detect_video_encoder() -> Result<FixtureVideoEncoder> {
 
 fn generate_fixtures(force: bool) -> Result<()> {
     let root = workspace_root()?;
-    let dir = root.join("target").join("fixtures");
+    let dir = fixtures_dir(&root);
     std::fs::create_dir_all(&dir)?;
     let enc = detect_video_encoder()?;
 
@@ -330,5 +346,80 @@ fn generate_fixtures(force: bool) -> Result<()> {
     }
 
     println!("all fixtures ready in {}", dir.display());
+    Ok(())
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn bench_replay() -> Result<()> {
+    let root = workspace_root()?;
+    let dir = fixtures_dir(&root);
+    if !dir.is_dir() {
+        bail!(
+            "fixtures directory not found: {} (run `cargo xtask fixtures` first)",
+            dir.display()
+        );
+    }
+
+    let start = Instant::now();
+    let mut files: Vec<(String, u64)> = Vec::new();
+    for entry in std::fs::read_dir(&dir)
+        .with_context(|| format!("failed to read fixtures directory: {}", dir.display()))?
+    {
+        let entry = entry.with_context(|| {
+            format!(
+                "failed to read entry in fixtures directory: {}",
+                dir.display()
+            )
+        })?;
+        let path = entry.path();
+        let meta = std::fs::metadata(&path)
+            .with_context(|| format!("failed to stat fixture file: {}", path.display()))?;
+        if meta.is_file() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            files.push((name, meta.len()));
+        }
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let total_bytes: u64 = files.iter().map(|(_, size)| *size).sum();
+
+    let rel_dir = dir
+        .strip_prefix(&root)
+        .unwrap_or(&dir)
+        .to_string_lossy()
+        .replace('\\', "/");
+
+    println!("{{");
+    println!("  \"fixtures_dir\": \"{}\",", json_escape(&rel_dir));
+    println!("  \"file_count\": {},", files.len());
+    println!("  \"total_bytes\": {total_bytes},");
+    println!("  \"elapsed_ms\": {elapsed_ms:.3},");
+    println!("  \"files\": [");
+    for (idx, (name, size)) in files.iter().enumerate() {
+        let comma = if idx + 1 < files.len() { "," } else { "" };
+        println!(
+            "    {{ \"name\": \"{}\", \"size_bytes\": {size} }}{comma}",
+            json_escape(name)
+        );
+    }
+    println!("  ]");
+    println!("}}");
     Ok(())
 }
