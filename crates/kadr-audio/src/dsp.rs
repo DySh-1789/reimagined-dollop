@@ -763,3 +763,30 @@ impl LookaheadLimiter {
         }
     }
 }
+
+/// Suppresses center-panned vocals in an interleaved stereo `f32` buffer using
+/// mid/side subtraction (`L' = L - R`, `R' = R - L`). Zero-allocation fallback
+/// that requires no external models; also attenuates center-panned bass/kick.
+pub fn remove_center_vocal_stereo(interleaved: &mut [f32]) {
+    for frame in interleaved.as_chunks_mut::<2>().0.iter_mut() {
+        let l = if frame[0].is_finite() { frame[0] } else { 0.0 };
+        let r = if frame[1].is_finite() { frame[1] } else { 0.0 };
+        let diff = (l - r).clamp(-1.0, 1.0);
+        frame[0] = flush_denormal(diff);
+        frame[1] = flush_denormal(-diff);
+    }
+}
+
+#[cfg(test)]
+mod vocal_dsp_tests {
+    use super::remove_center_vocal_stereo;
+
+    #[test]
+    fn center_vocal_is_cancelled_while_side_survives() {
+        let mut buf = [0.6_f32, 0.6, 0.8, 0.2, -0.5, 0.5];
+        remove_center_vocal_stereo(&mut buf);
+        assert!(buf[0].abs() < 1e-6 && buf[1].abs() < 1e-6);
+        assert!((buf[2] - 0.6).abs() < 1e-6 && (buf[3] + 0.6).abs() < 1e-6);
+        assert!((buf[4] + 1.0).abs() < 1e-6 && (buf[5] - 1.0).abs() < 1e-6);
+    }
+}

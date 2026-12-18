@@ -161,6 +161,27 @@ pub enum AiDialogAction {
     Status(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VocalRemovalMode {
+    #[default]
+    FfmpegCenterCut,
+    MdxNetOnnx,
+}
+
+impl VocalRemovalMode {
+    pub const ALL: [Self; 2] = [Self::FfmpegCenterCut, Self::MdxNetOnnx];
+
+    pub const fn label(self, lang: Language) -> &'static str {
+        match self {
+            Self::FfmpegCenterCut => lang.t(
+                "FFmpeg Center-Cut (L-R, instant, 0 MB)",
+                "FFmpeg Center-Cut (L-R, мгновенно, 0 МБ)",
+            ),
+            Self::MdxNetOnnx => lang.t("MDX-Net ONNX (AI, ~67 MB)", "MDX-Net ONNX (AI, ~67 МБ)"),
+        }
+    }
+}
+
 enum AudioJobResult {
     Loudness {
         clip_id: ClipId,
@@ -170,6 +191,10 @@ enum AudioJobResult {
     Silences {
         clip_id: ClipId,
         intervals: Vec<(Time, Time)>,
+    },
+    VocalsRemoved {
+        output_path: PathBuf,
+        mode: VocalRemovalMode,
     },
 }
 
@@ -189,6 +214,10 @@ pub struct AiDialogState {
     pub device: AiDevice,
     pub whisper_bin_path: String,
     pub whisper_model_path: String,
+    pub vocal_mode: VocalRemovalMode,
+    pub vocal_cli_path: String,
+    pub vocal_model_path: String,
+    pub last_vocal_output: Option<PathBuf>,
     pub bg_model: BgRemovalModel,
     pub bg_model_path: String,
     pub loudness_target: LoudnessTarget,
@@ -212,8 +241,13 @@ pub struct AiDialogState {
     download_handle: Option<std::thread::JoinHandle<()>>,
     bin_install_rx: Option<Receiver<Result<PathBuf, String>>>,
     bin_install_handle: Option<std::thread::JoinHandle<()>>,
+    vocal_download_cancel_flag: Arc<AtomicBool>,
+    vocal_download_progress_bytes: Arc<AtomicU64>,
+    vocal_download_rx: Option<Receiver<Result<PathBuf, String>>>,
+    vocal_download_handle: Option<std::thread::JoinHandle<()>>,
     was_open: bool,
     cached_model_ready: bool,
+    cached_vocal_model_ready: bool,
 }
 
 impl Default for AiDialogState {
@@ -236,6 +270,11 @@ impl AiDialogState {
         let initial_model_path = initial_cached
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
+        let initial_vocal_cached = find_cached_vocal_model();
+        let cached_vocal_model_ready = initial_vocal_cached.is_some();
+        let initial_vocal_model_path = initial_vocal_cached
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
         Self {
             open: false,
             whisper_model: default_model,
@@ -243,6 +282,10 @@ impl AiDialogState {
             device: AiDevice::default(),
             whisper_bin_path: detect_whisper_binary(),
             whisper_model_path: initial_model_path,
+            vocal_mode: VocalRemovalMode::default(),
+            vocal_cli_path: detect_audio_separator_binary(),
+            vocal_model_path: initial_vocal_model_path,
+            last_vocal_output: None,
             bg_model: BgRemovalModel::default(),
             bg_model_path: String::new(),
             loudness_target: LoudnessTarget::default(),
@@ -266,8 +309,13 @@ impl AiDialogState {
             download_handle: None,
             bin_install_rx: None,
             bin_install_handle: None,
+            vocal_download_cancel_flag: Arc::new(AtomicBool::new(false)),
+            vocal_download_progress_bytes: Arc::new(AtomicU64::new(0)),
+            vocal_download_rx: None,
+            vocal_download_handle: None,
             was_open: false,
             cached_model_ready,
+            cached_vocal_model_ready,
         }
     }
 
@@ -289,6 +337,12 @@ impl AiDialogState {
 
     pub fn is_installing_bin(&self) -> bool {
         self.bin_install_handle
+            .as_ref()
+            .is_some_and(|h| !h.is_finished())
+    }
+
+    pub fn is_downloading_vocal_model(&self) -> bool {
+        self.vocal_download_handle
             .as_ref()
             .is_some_and(|h| !h.is_finished())
     }
@@ -328,11 +382,23 @@ impl AiDialogState {
         self.bin_install_progress_bytes.store(0, Ordering::Relaxed);
     }
 
+    pub fn cancel_vocal_download_and_join(&mut self) {
+        self.vocal_download_cancel_flag
+            .store(true, Ordering::Release);
+        self.vocal_download_rx = None;
+        if let Some(handle) = self.vocal_download_handle.take() {
+            let _ = handle.join();
+        }
+        self.vocal_download_progress_bytes
+            .store(0, Ordering::Relaxed);
+    }
+
     pub fn cancel_and_join(&mut self) {
         self.cancel_whisper_and_join();
         self.cancel_audio_and_join();
         self.cancel_download_and_join();
         self.cancel_bin_install_and_join();
+        self.cancel_vocal_download_and_join();
     }
 
     pub fn reset_for_project(&mut self) {
@@ -479,6 +545,21 @@ impl AiDialogState {
                         actions.push(AiDialogAction::Status(msg));
                     }
                 }
+                Ok(AudioJobResult::VocalsRemoved { output_path, mode }) => {
+                    self.last_error = None;
+                    self.last_vocal_output = Some(output_path.clone());
+                    let msg = format!(
+                        "{} ({}): {}",
+                        lang.t("Vocals removed", "Голос удалён"),
+                        match mode {
+                            VocalRemovalMode::FfmpegCenterCut => "FFmpeg",
+                            VocalRemovalMode::MdxNetOnnx => "MDX-Net ONNX",
+                        },
+                        output_path.display()
+                    );
+                    self.last_status = Some(msg.clone());
+                    actions.push(AiDialogAction::Status(msg));
+                }
                 Err(err) => {
                     self.auto_cut_on_detect = false;
                     self.last_status = None;
@@ -583,6 +664,159 @@ impl AiDialogState {
                     self.last_error = Some(err.clone());
                     actions.push(AiDialogAction::Status(err));
                 }
+            }
+        }
+
+        // Poll background MDX-Net vocal removal model downloader
+        let mut vocal_dl_res: Option<Result<PathBuf, String>> = None;
+        if let Some(rx) = &self.vocal_download_rx
+            && let Ok(res) = rx.try_recv()
+        {
+            vocal_dl_res = Some(res);
+        }
+        if vocal_dl_res.is_none()
+            && self
+                .vocal_download_handle
+                .as_ref()
+                .is_some_and(std::thread::JoinHandle::is_finished)
+        {
+            if let Some(handle) = self.vocal_download_handle.take() {
+                let _ = handle.join();
+            }
+            if let Some(rx) = self.vocal_download_rx.take()
+                && let Ok(res) = rx.try_recv()
+            {
+                vocal_dl_res = Some(res);
+            }
+        }
+        if let Some(res) = vocal_dl_res {
+            self.vocal_download_rx = None;
+            if let Some(handle) = self.vocal_download_handle.take() {
+                let _ = handle.join();
+            }
+            self.vocal_download_progress_bytes
+                .store(0, Ordering::Relaxed);
+            match res {
+                Ok(path) => {
+                    self.vocal_model_path = path.to_string_lossy().into_owned();
+                    self.cached_vocal_model_ready = find_cached_vocal_model().is_some();
+                    self.last_error = None;
+                    let msg = format!(
+                        "{}: {}",
+                        lang.t("MDX-Net model downloaded", "Модель MDX-Net скачана"),
+                        path.display()
+                    );
+                    self.last_status = Some(msg.clone());
+                    actions.push(AiDialogAction::Status(msg));
+                }
+                Err(err) => {
+                    self.last_status = None;
+                    self.last_error = Some(err.clone());
+                    actions.push(AiDialogAction::Status(err));
+                }
+            }
+        }
+    }
+
+    fn start_vocal_model_download(&mut self, ctx: egui::Context, lang: Language) {
+        if self.is_downloading_vocal_model() {
+            return;
+        }
+        self.cancel_vocal_download_and_join();
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let progress = Arc::new(AtomicU64::new(0));
+        self.vocal_download_cancel_flag = Arc::clone(&cancel);
+        self.vocal_download_progress_bytes = Arc::clone(&progress);
+
+        let (tx, rx) = bounded(1);
+        self.vocal_download_rx = Some(rx);
+        self.last_error = None;
+        self.last_status = Some(
+            lang.t(
+                "Downloading MDX-Net ONNX model...",
+                "Загрузка модели MDX-Net ONNX...",
+            )
+            .to_string(),
+        );
+
+        let spawn_res = std::thread::Builder::new()
+            .name("kadr-vocal-model-download".to_string())
+            .spawn(move || {
+                let res = run_vocal_model_download(&cancel, &progress, lang);
+                let _ = tx.send(res);
+                ctx.request_repaint();
+            });
+        match spawn_res {
+            Ok(handle) => {
+                self.vocal_download_handle = Some(handle);
+            }
+            Err(e) => {
+                self.vocal_download_rx = None;
+                self.last_status = None;
+                self.last_error = Some(format!(
+                    "{}: {e}",
+                    lang.t(
+                        "Failed to start MDX-Net download thread",
+                        "Не удалось запустить поток загрузки MDX-Net"
+                    )
+                ));
+            }
+        }
+    }
+
+    fn start_vocal_removal(&mut self, ctx: egui::Context, media_path: PathBuf, lang: Language) {
+        if self.is_audio_running() {
+            return;
+        }
+        self.cancel_audio_and_join();
+
+        let mode = self.vocal_mode;
+        let cli_path = self.vocal_cli_path.trim().to_string();
+        let model_path = self.vocal_model_path.trim().to_string();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.audio_cancel_flag = Arc::clone(&cancel);
+
+        let (tx, rx) = bounded(1);
+        self.audio_rx = Some(rx);
+        self.last_error = None;
+        self.last_status = Some(
+            match mode {
+                VocalRemovalMode::FfmpegCenterCut => lang.t(
+                    "Removing vocals via FFmpeg...",
+                    "Удаление голоса через FFmpeg...",
+                ),
+                VocalRemovalMode::MdxNetOnnx => lang.t(
+                    "Removing vocals via MDX-Net ONNX...",
+                    "Удаление голоса через MDX-Net ONNX...",
+                ),
+            }
+            .to_string(),
+        );
+
+        let spawn_res = std::thread::Builder::new()
+            .name("kadr-ai-vocal-remove".to_string())
+            .spawn(move || {
+                let res =
+                    run_vocal_removal(&media_path, mode, &cli_path, &model_path, &cancel, lang)
+                        .map(|output_path| AudioJobResult::VocalsRemoved { output_path, mode });
+                let _ = tx.send(res);
+                ctx.request_repaint();
+            });
+        match spawn_res {
+            Ok(handle) => {
+                self.audio_handle = Some(handle);
+            }
+            Err(e) => {
+                self.audio_rx = None;
+                self.last_status = None;
+                self.last_error = Some(format!(
+                    "{}: {e}",
+                    lang.t(
+                        "Failed to start vocal removal thread",
+                        "Не удалось запустить поток удаления голоса"
+                    )
+                ));
             }
         }
     }
@@ -895,6 +1129,9 @@ impl AiDialogState {
 
         let mut window_open = self.open;
         let mut trigger_whisper = false;
+        let mut trigger_vocal_remove = false;
+        let mut trigger_vocal_download = false;
+        let mut trigger_cancel_vocal_download = false;
         let mut trigger_cancel = false;
         let mut trigger_download = false;
         let mut trigger_cancel_download = false;
@@ -1307,6 +1544,131 @@ impl AiDialogState {
                         ui.separator();
 
                         // --- Background Removal Preset Section ---
+                        // --- Vocal Removal (FFmpeg Center-Cut + MDX-Net ONNX) ---
+                        ui.strong(lang.t(
+                            "Vocal Removal (Voice Remover)",
+                            "Удаление голоса из аудио",
+                        ));
+                        ui.add_space(4.0);
+                        let vocal_downloading = self.is_downloading_vocal_model();
+                        let audio_busy_now = self.is_audio_running();
+                        egui::Grid::new("ai_vocal_grid")
+                            .num_columns(2)
+                            .spacing([10.0, 6.0])
+                            .show(ui, |ui| {
+                                ui.label(lang.t("Method:", "Метод:"));
+                                egui::ComboBox::from_id_salt("ai_vocal_mode")
+                                    .selected_text(self.vocal_mode.label(lang))
+                                    .width(280.0)
+                                    .show_ui(ui, |ui| {
+                                        for m in VocalRemovalMode::ALL {
+                                            ui.selectable_value(
+                                                &mut self.vocal_mode,
+                                                m,
+                                                m.label(lang),
+                                            );
+                                        }
+                                    });
+                                ui.end_row();
+
+                                if self.vocal_mode == VocalRemovalMode::MdxNetOnnx {
+                                    ui.label("audio-separator:");
+                                    ui.horizontal(|ui| {
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut self.vocal_cli_path)
+                                                .desired_width(220.0)
+                                                .hint_text("audio-separator"),
+                                        );
+                                        if ui.button(lang.t("Auto", "Авто")).clicked() {
+                                            self.vocal_cli_path = detect_audio_separator_binary();
+                                        }
+                                        if ui.button(lang.t("Browse...", "Обзор...")).clicked()
+                                            && let Some(p) = rfd::FileDialog::new()
+                                                .add_filter("Executable", &["exe", "cmd", "bat", "bin"])
+                                                .pick_file()
+                                        {
+                                            self.vocal_cli_path =
+                                                p.to_string_lossy().into_owned();
+                                        }
+                                    });
+                                    ui.end_row();
+
+                                    ui.label(lang.t("ONNX Model:", "ONNX-модель:"));
+                                    ui.horizontal(|ui| {
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut self.vocal_model_path)
+                                                .desired_width(220.0)
+                                                .hint_text(mdx_vocal_model_filename()),
+                                        );
+                                        if ui.button(lang.t("Browse...", "Обзор...")).clicked()
+                                            && let Some(p) = rfd::FileDialog::new()
+                                                .add_filter("ONNX Model", &["onnx"])
+                                                .pick_file()
+                                        {
+                                            self.vocal_model_path =
+                                                p.to_string_lossy().into_owned();
+                                        }
+                                        if vocal_downloading {
+                                            let mb = self
+                                                .vocal_download_progress_bytes
+                                                .load(Ordering::Relaxed)
+                                                as f64
+                                                / (1024.0 * 1024.0);
+                                            ui.label(format!("{mb:.1} MB"));
+                                            if ui.button(lang.t("Cancel", "Отмена")).clicked() {
+                                                trigger_cancel_vocal_download = true;
+                                            }
+                                        } else if ui
+                                            .button(if self.cached_vocal_model_ready {
+                                                lang.t("Re-download", "Перескачать")
+                                            } else {
+                                                lang.t("Download", "Скачать")
+                                            })
+                                            .on_hover_text(mdx_vocal_model_download_url())
+                                            .clicked()
+                                        {
+                                            trigger_vocal_download = true;
+                                        }
+                                    });
+                                    ui.end_row();
+                                }
+                            });
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(
+                                    !audio_busy_now,
+                                    egui::Button::new(lang.t(
+                                        "Remove Vocals",
+                                        "Удалить голос",
+                                    )),
+                                )
+                                .clicked()
+                            {
+                                trigger_vocal_remove = true;
+                            }
+                            if self.vocal_mode == VocalRemovalMode::FfmpegCenterCut {
+                                ui.weak(lang.t(
+                                    "Instant stereo L-R fallback (no model needed).",
+                                    "Мгновенный стерео L-R fallback (без модели).",
+                                ));
+                            } else {
+                                ui.weak(lang.t(
+                                    "Requires audio-separator CLI + ONNX model.",
+                                    "Требуется audio-separator CLI и ONNX-модель.",
+                                ));
+                            }
+                        });
+                        if let Some(out_path) = &self.last_vocal_output {
+                            ui.small(format!(
+                                "{}: {}",
+                                lang.t("Saved", "Сохранено"),
+                                out_path.display()
+                            ));
+                        }
+
+                        ui.separator();
+
                         ui.strong(lang.t(
                             "Background Removal (Preview / Coming Soon)",
                             "Удаление фона (скоро)",
@@ -1588,6 +1950,36 @@ impl AiDialogState {
             && let Some(target) = resolve_selected_audio_target(project, primary_selected)
         {
             self.start_audio_silence(ctx.clone(), target, self.silence_cfg, lang);
+        }
+
+        if trigger_cancel_vocal_download {
+            self.vocal_download_cancel_flag
+                .store(true, Ordering::Release);
+            self.last_status = Some(
+                lang.t(
+                    "Cancelling MDX-Net model download...",
+                    "Отмена загрузки модели MDX-Net...",
+                )
+                .to_string(),
+            );
+        }
+
+        if trigger_vocal_download {
+            self.start_vocal_model_download(ctx.clone(), lang);
+        }
+
+        if trigger_vocal_remove {
+            if let Some(media_path) = resolve_source_media_path(project, primary_selected) {
+                self.start_vocal_removal(ctx.clone(), media_path, lang);
+            } else {
+                self.last_error = Some(
+                    lang.t(
+                        "No media asset found in project. Import an audio/video clip first.",
+                        "В проекте нет медиафайлов. Сначала импортируйте аудио или видео.",
+                    )
+                    .to_string(),
+                );
+            }
         }
 
         if trigger_whisper {
@@ -2728,6 +3120,425 @@ fn run_whisper_bin_install(
     Ok(exe_dst)
 }
 
+pub fn mdx_vocal_model_filename() -> &'static str {
+    "UVR-MDX-NET-Inst_HQ_3.onnx"
+}
+
+pub fn mdx_vocal_model_download_url() -> &'static str {
+    "https://huggingface.co/seanghay/uvr_models/resolve/main/UVR-MDX-NET-Inst_HQ_3.onnx"
+}
+
+pub fn default_vocal_models_dir() -> PathBuf {
+    default_whisper_models_dir()
+        .parent()
+        .map(|p| p.join("vocal_models"))
+        .unwrap_or_else(|| PathBuf::from("vocal_models"))
+}
+
+fn find_cached_vocal_model() -> Option<PathBuf> {
+    let path = default_vocal_models_dir().join(mdx_vocal_model_filename());
+    let meta = std::fs::metadata(&path).ok()?;
+    (meta.is_file() && meta.len() > 0).then_some(path)
+}
+
+fn detect_audio_separator_binary() -> String {
+    let names: &[&str] = if cfg!(windows) {
+        &["audio-separator.exe", "audio-separator.cmd"]
+    } else {
+        &["audio-separator"]
+    };
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            for name in names {
+                let candidate = dir.join(name);
+                if candidate.is_file() {
+                    return candidate.to_string_lossy().into_owned();
+                }
+            }
+        }
+    }
+    "audio-separator".to_string()
+}
+
+pub fn vocal_output_path_for(media_path: &Path) -> PathBuf {
+    let parent = media_path.parent().unwrap_or_else(|| Path::new("."));
+    let stem = media_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("audio");
+    parent.join(format!("{stem}_no_vocals.wav"))
+}
+
+fn run_vocal_model_download(
+    cancel: &AtomicBool,
+    progress_bytes: &AtomicU64,
+    ui_lang: Language,
+) -> Result<PathBuf, String> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(ui_lang
+            .t("MDX-Net download cancelled", "Загрузка MDX-Net отменена")
+            .to_string());
+    }
+    let models_dir = default_vocal_models_dir();
+    std::fs::create_dir_all(&models_dir).map_err(|e| {
+        format!(
+            "{}: {e}",
+            ui_lang.t(
+                "Failed to create vocal models directory",
+                "Не удалось создать папку моделей вокала"
+            )
+        )
+    })?;
+
+    let final_path = models_dir.join(mdx_vocal_model_filename());
+    let part_path = models_dir.join(format!("{}.part", mdx_vocal_model_filename()));
+    let stderr_path = models_dir.join("vocal_download.stderr.tmp");
+    let mut part_guard = PartFileGuard::new(part_path.clone());
+    let _stderr_guard = PartFileGuard::new(stderr_path.clone());
+
+    let stderr_file = std::fs::File::create(&stderr_path)
+        .map(Stdio::from)
+        .unwrap_or_else(|_| Stdio::null());
+    let mut curl_cmd = ProcessCommand::new("curl");
+    curl_cmd
+        .arg("-fL")
+        .arg("--proto")
+        .arg("=https")
+        .arg("--tlsv1.2")
+        .arg("--proto-redir")
+        .arg("=https")
+        .arg("--connect-timeout")
+        .arg("20")
+        .arg("--speed-limit")
+        .arg("10240")
+        .arg("--speed-time")
+        .arg("30")
+        .arg("-sS")
+        .arg("-o")
+        .arg(&part_path)
+        .arg(mdx_vocal_model_download_url())
+        .stdout(Stdio::null())
+        .stderr(stderr_file);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        curl_cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let raw = curl_cmd.spawn().map_err(|e| {
+        if e.kind() == io::ErrorKind::NotFound {
+            ui_lang
+                .t(
+                    "System 'curl' not found. Download UVR-MDX-NET-Inst_HQ_3.onnx manually.",
+                    "Системный 'curl' не найден. Скачайте UVR-MDX-NET-Inst_HQ_3.onnx вручную.",
+                )
+                .to_string()
+        } else {
+            format!(
+                "{}: {e}",
+                ui_lang.t("Failed to launch curl", "Не удалось запустить curl")
+            )
+        }
+    })?;
+    let mut child = ChildGuard::new(raw);
+
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            child.kill_and_wait();
+            return Err(ui_lang
+                .t("MDX-Net download cancelled", "Загрузка MDX-Net отменена")
+                .to_string());
+        }
+        if let Ok(meta) = std::fs::metadata(&part_path) {
+            progress_bytes.store(meta.len(), Ordering::Relaxed);
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    let tail = read_stderr_tail(&stderr_path);
+                    let detail = if tail.is_empty() {
+                        format!("{status}")
+                    } else {
+                        format!("{status}: {tail}")
+                    };
+                    return Err(format!(
+                        "{} ({detail})",
+                        ui_lang.t(
+                            "MDX-Net model download failed",
+                            "Ошибка загрузки модели MDX-Net"
+                        )
+                    ));
+                }
+                break;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(200)),
+            Err(e) => {
+                child.kill_and_wait();
+                return Err(format!(
+                    "{}: {e}",
+                    ui_lang.t("Error waiting for curl", "Ошибка ожидания curl")
+                ));
+            }
+        }
+    }
+
+    let size = std::fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
+    if size == 0 {
+        return Err(ui_lang
+            .t(
+                "Downloaded MDX-Net model file is empty",
+                "Скачанный файл модели MDX-Net пуст",
+            )
+            .to_string());
+    }
+    progress_bytes.store(size, Ordering::Relaxed);
+    std::fs::rename(&part_path, &final_path).map_err(|e| {
+        format!(
+            "{}: {e}",
+            ui_lang.t(
+                "Failed to save downloaded MDX-Net model",
+                "Не удалось сохранить скачанную модель MDX-Net"
+            )
+        )
+    })?;
+    part_guard.disarm();
+    Ok(final_path)
+}
+
+fn wait_child_with_cancel(
+    child: &mut ChildGuard,
+    cancel: &AtomicBool,
+    stderr_path: &Path,
+    tool_name: &str,
+    ui_lang: Language,
+) -> Result<(), String> {
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            child.kill_and_wait();
+            return Err(ui_lang
+                .t("Vocal removal cancelled", "Удаление голоса отменено")
+                .to_string());
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    let tail = read_stderr_tail(stderr_path);
+                    let detail = if tail.is_empty() {
+                        format!("{status}")
+                    } else {
+                        format!("{status}: {tail}")
+                    };
+                    return Err(format!("{tool_name} ({detail})"));
+                }
+                return Ok(());
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(150)),
+            Err(e) => {
+                child.kill_and_wait();
+                return Err(format!("{tool_name}: {e}"));
+            }
+        }
+    }
+}
+
+fn find_instrumental_wav(dir: &Path) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut first_wav: Option<PathBuf> = None;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let is_wav = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("wav"));
+        if !is_wav {
+            continue;
+        }
+        let name = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if name.contains("instrumental") {
+            return Some(p);
+        }
+        if first_wav.is_none() {
+            first_wav = Some(p);
+        }
+    }
+    first_wav
+}
+
+fn run_vocal_removal(
+    media_path: &Path,
+    mode: VocalRemovalMode,
+    cli_path: &str,
+    model_path: &str,
+    cancel: &AtomicBool,
+    ui_lang: Language,
+) -> Result<PathBuf, String> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(ui_lang
+            .t("Vocal removal cancelled", "Удаление голоса отменено")
+            .to_string());
+    }
+    static VOCAL_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = VOCAL_SEQ.fetch_add(1, Ordering::Relaxed);
+    let staging_dir = std::env::temp_dir().join(format!("kadr_vocal_{}_{seq}", std::process::id()));
+    std::fs::create_dir_all(&staging_dir).map_err(|e| {
+        format!(
+            "{}: {e}",
+            ui_lang.t(
+                "Failed to create temp directory",
+                "Не удалось создать временную папку"
+            )
+        )
+    })?;
+    let _staging_guard = TempDirGuard(staging_dir.clone());
+    let stderr_path = staging_dir.join("stderr.log");
+    let stderr_file = std::fs::File::create(&stderr_path)
+        .map(Stdio::from)
+        .unwrap_or_else(|_| Stdio::null());
+
+    let out_path = vocal_output_path_for(media_path);
+
+    match mode {
+        VocalRemovalMode::FfmpegCenterCut => {
+            let staged_out = staging_dir.join("no_vocals.wav");
+            let mut cmd = ProcessCommand::new("ffmpeg");
+            cmd.arg("-y")
+                .arg("-i")
+                .arg(media_path)
+                .arg("-vn")
+                .arg("-af")
+                .arg("pan=stereo|c0=c0-c1|c1=c1-c0")
+                .arg("-c:a")
+                .arg("pcm_s16le")
+                .arg(&staged_out)
+                .stdout(Stdio::null())
+                .stderr(stderr_file);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
+            let raw = cmd.spawn().map_err(|e| {
+                format!(
+                    "{}: {e}",
+                    ui_lang.t("Failed to launch ffmpeg", "Не удалось запустить ffmpeg")
+                )
+            })?;
+            let mut child = ChildGuard::new(raw);
+            wait_child_with_cancel(&mut child, cancel, &stderr_path, "ffmpeg", ui_lang)?;
+            if !staged_out.is_file() {
+                return Err(ui_lang
+                    .t(
+                        "ffmpeg finished without producing output WAV",
+                        "ffmpeg завершился, но выходной WAV не создан",
+                    )
+                    .to_string());
+            }
+            std::fs::copy(&staged_out, &out_path).map_err(|e| {
+                format!(
+                    "{}: {e}",
+                    ui_lang.t(
+                        "Failed to save vocal-removed audio",
+                        "Не удалось сохранить аудио без голоса"
+                    )
+                )
+            })?;
+            Ok(out_path)
+        }
+        VocalRemovalMode::MdxNetOnnx => {
+            let model_file = Path::new(model_path);
+            if model_path.is_empty() || !model_file.is_file() {
+                return Err(ui_lang
+                    .t(
+                        "Download UVR-MDX-NET-Inst_HQ_3.onnx first or select a valid .onnx model path.",
+                        "Сначала скачайте UVR-MDX-NET-Inst_HQ_3.onnx или укажите путь к .onnx модели.",
+                    )
+                    .to_string());
+            }
+            let model_dir = model_file
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let model_filename = model_file
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(mdx_vocal_model_filename());
+            let bin = if cli_path.is_empty() {
+                "audio-separator"
+            } else {
+                cli_path
+            };
+            let mut cmd = ProcessCommand::new(bin);
+            cmd.arg(media_path)
+                .arg("--model_filename")
+                .arg(model_filename)
+                .arg("--model_file_dir")
+                .arg(model_dir)
+                .arg("--output_dir")
+                .arg(&staging_dir)
+                .arg("--output_format")
+                .arg("WAV")
+                .arg("--output_single_stem")
+                .arg("Instrumental")
+                .stdout(Stdio::null())
+                .stderr(stderr_file);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
+            let raw = cmd.spawn().map_err(|e| {
+                if e.kind() == io::ErrorKind::NotFound {
+                    ui_lang
+                        .t(
+                            "audio-separator CLI not found. Install it or switch to FFmpeg Center-Cut fallback.",
+                            "audio-separator CLI не найден. Установите его или выберите FFmpeg Center-Cut fallback.",
+                        )
+                        .to_string()
+                } else {
+                    format!(
+                        "{}: {e}",
+                        ui_lang.t(
+                            "Failed to launch audio-separator",
+                            "Не удалось запустить audio-separator"
+                        )
+                    )
+                }
+            })?;
+            let mut child = ChildGuard::new(raw);
+            wait_child_with_cancel(&mut child, cancel, &stderr_path, "audio-separator", ui_lang)?;
+            let produced = find_instrumental_wav(&staging_dir).ok_or_else(|| {
+                ui_lang
+                    .t(
+                        "audio-separator finished but Instrumental WAV was not found",
+                        "audio-separator завершился, но файл Instrumental WAV не найден",
+                    )
+                    .to_string()
+            })?;
+            std::fs::copy(&produced, &out_path).map_err(|e| {
+                format!(
+                    "{}: {e}",
+                    ui_lang.t(
+                        "Failed to save vocal-removed audio",
+                        "Не удалось сохранить аудио без голоса"
+                    )
+                )
+            })?;
+            Ok(out_path)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2813,5 +3624,18 @@ mod tests {
         assert_eq!(chapters[0].1, "Welcome to the video");
         assert!((chapters[1].0 - 16.0).abs() < 1e-6);
         assert_eq!(chapters[1].1, "Now let us talk about shaders");
+    }
+
+    #[test]
+    fn vocal_output_path_appends_suffix_without_overwrite() {
+        let p = vocal_output_path_for(Path::new("/media/interview.mp4"));
+        assert_eq!(p, Path::new("/media/interview_no_vocals.wav"));
+    }
+
+    #[test]
+    fn mdx_vocal_model_url_uses_huggingface() {
+        let url = mdx_vocal_model_download_url();
+        assert!(url.starts_with("https://huggingface.co/"));
+        assert!(url.ends_with(mdx_vocal_model_filename()));
     }
 }
