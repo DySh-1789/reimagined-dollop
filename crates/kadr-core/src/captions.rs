@@ -351,7 +351,11 @@ fn sanitize_cue_text(text: &str, escape_arrow: bool) -> String {
         }
         first = false;
         if escape_arrow && line.contains("-->") {
-            out.push_str(&line.replace("-->", "->"));
+            let mut escaped = line.replace("-->", "->");
+            while escaped.contains("-->") {
+                escaped = escaped.replace("-->", "->");
+            }
+            out.push_str(&escaped);
         } else {
             out.push_str(line);
         }

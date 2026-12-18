@@ -608,7 +608,7 @@ impl Timeline {
             let clip = &trk.clips[idx];
 
             if let Some((left, right, tr, start)) = trk.active_transition_at(idx, t) {
-                let progress = ((t - start).0 as f32 / tr.duration.0 as f32).clamp(0.0, 1.0);
+                let progress = ((t - start).0 as f64 / tr.duration.0 as f64).clamp(0.0, 1.0) as f32;
                 layers.push(ActiveVideoLayer {
                     track_id: trk.id,
                     source: ActiveVideoSource::Transition {
@@ -651,7 +651,7 @@ impl Timeline {
             let clip = &trk.clips[idx];
 
             if let Some((left, right, tr, start)) = trk.active_transition_at(idx, t) {
-                let p = ((t - start).0 as f32 / tr.duration.0 as f32).clamp(0.0, 1.0);
+                let p = ((t - start).0 as f64 / tr.duration.0 as f64).clamp(0.0, 1.0) as f32;
                 out.push(ActiveAudioClip {
                     track_id: trk.id,
                     clip: left,

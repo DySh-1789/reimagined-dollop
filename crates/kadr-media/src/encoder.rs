@@ -419,12 +419,34 @@ fn encode_audio_slice(
     *a_samples_written += samples as i64;
 
     // Single-pass stereo deinterleaving into planar f32 L/R planes.
-    assert!(a_frame.samples() >= samples && interleaved.len() >= samples * 2);
+    if a_frame.samples() < samples || interleaved.len() < samples * 2 {
+        return Err(MediaError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "audio frame buffer too small",
+        )));
+    }
     unsafe {
         let ptr = a_frame.as_mut_ptr();
+        let byte_len = samples.saturating_mul(std::mem::size_of::<f32>());
+        let linesize0 = (*ptr).linesize[0].max(0) as usize;
         let data0 = (*ptr).data[0] as *mut f32;
         let data1 = (*ptr).data[1] as *mut f32;
-        assert!(!data0.is_null() && !data1.is_null() && data0 != data1);
+        let addr0 = data0 as usize;
+        let addr1 = data1 as usize;
+        let overlaps =
+            addr0 < addr1.saturating_add(byte_len) && addr1 < addr0.saturating_add(byte_len);
+        if data0.is_null()
+            || data1.is_null()
+            || overlaps
+            || !data0.is_aligned()
+            || !data1.is_aligned()
+            || (linesize0 > 0 && linesize0 < byte_len)
+        {
+            return Err(MediaError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid planar audio buffer layout",
+            )));
+        }
         let left = std::slice::from_raw_parts_mut(data0, samples);
         let right = std::slice::from_raw_parts_mut(data1, samples);
         for (i, lr) in interleaved
@@ -632,6 +654,8 @@ fn open_video_encoder(
                             "x264-params",
                             "rc-lookahead=10:me=hex:subme=4:trellis=0:slices=4",
                         );
+                    } else {
+                        opts.set("x264-params", "rc-lookahead=16");
                     }
                 }
                 "h264_nvenc" => {

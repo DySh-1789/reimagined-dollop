@@ -1940,9 +1940,20 @@ impl Drop for ChildGuard {
 }
 
 fn read_stderr_tail(path: &Path) -> String {
-    let Ok(raw) = std::fs::read_to_string(path) else {
+    use std::io::{Read, Seek, SeekFrom};
+    const MAX_TAIL_BYTES: u64 = 16 * 1024;
+    let Ok(mut file) = std::fs::File::open(path) else {
         return String::new();
     };
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    if len > MAX_TAIL_BYTES {
+        let _ = file.seek(SeekFrom::End(-(MAX_TAIL_BYTES as i64)));
+    }
+    let mut buf = Vec::with_capacity(len.min(MAX_TAIL_BYTES) as usize);
+    if file.read_to_end(&mut buf).is_err() {
+        return String::new();
+    }
+    let raw = String::from_utf8_lossy(&buf);
     let lines: Vec<&str> = raw
         .lines()
         .map(str::trim)
@@ -2140,8 +2151,17 @@ fn run_model_download(
 
     let mut cmd = ProcessCommand::new("curl");
     cmd.arg("-fL")
+        .arg("--proto")
+        .arg("=https")
+        .arg("--tlsv1.2")
+        .arg("--proto-redir")
+        .arg("=https")
         .arg("--connect-timeout")
         .arg("20")
+        .arg("--speed-limit")
+        .arg("10240")
+        .arg("--speed-time")
+        .arg("30")
         .arg("-sS")
         .arg("-o")
         .arg(&part_path)
@@ -2244,6 +2264,9 @@ fn find_whisper_exe_recursive(root: &Path) -> Option<PathBuf> {
         };
         for entry in entries.flatten() {
             let path = entry.path();
+            if path.is_symlink() {
+                continue;
+            }
             if path.is_dir() {
                 stack.push(path);
             } else if path.is_file()
@@ -2317,8 +2340,17 @@ fn run_whisper_bin_install(
     let mut curl_cmd = ProcessCommand::new("curl");
     curl_cmd
         .arg("-fL")
+        .arg("--proto")
+        .arg("=https")
+        .arg("--tlsv1.2")
+        .arg("--proto-redir")
+        .arg("=https")
         .arg("--connect-timeout")
         .arg("20")
+        .arg("--speed-limit")
+        .arg("10240")
+        .arg("--speed-time")
+        .arg("30")
         .arg("-sS")
         .arg("-o")
         .arg(&part_path)

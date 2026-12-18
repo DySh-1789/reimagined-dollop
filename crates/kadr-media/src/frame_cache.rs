@@ -68,7 +68,7 @@ impl FrameCache {
     }
 
     fn evict_to_budget(&mut self) {
-        while self.total_bytes > self.max_bytes && self.entry_count > 1 {
+        while self.total_bytes > self.max_bytes && self.entry_count > 0 {
             let Some((ev_id, ev_pts, ev_gen)) = self.lru.pop_front() else {
                 break;
             };
@@ -209,7 +209,9 @@ impl FrameCache {
 
     pub fn clear(&mut self) {
         self.by_media.clear();
+        self.by_media.shrink_to_fit();
         self.lru.clear();
+        self.lru.shrink_to_fit();
         self.entry_count = 0;
         self.total_bytes = 0;
         self.next_gen = 0;

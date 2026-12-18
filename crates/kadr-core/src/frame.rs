@@ -41,6 +41,8 @@ pub struct VideoFrame {
 
 impl VideoFrame {
     pub fn byte_len(&self) -> usize {
-        self.planes.iter().map(|p| p.data.len()).sum()
+        self.planes
+            .iter()
+            .fold(0usize, |acc, p| acc.saturating_add(p.data.len()))
     }
 }

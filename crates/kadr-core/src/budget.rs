@@ -69,12 +69,12 @@ impl MemoryBudget {
         match preset {
             MemoryBudgetPreset::Low => Self {
                 preset,
-                frame_cache_bytes: 96 * 1024 * 1024,
+                frame_cache_bytes: 64 * 1024 * 1024,
                 max_active_video_workers: 2,
-                max_gop_frames: 48,
-                max_gop_bytes: 24 * 1024 * 1024,
-                image_cache_bytes: 24 * 1024 * 1024,
-                audio_chunk_cache_bytes: 16 * 1024 * 1024,
+                max_gop_frames: 32,
+                max_gop_bytes: 16 * 1024 * 1024,
+                image_cache_bytes: 16 * 1024 * 1024,
+                audio_chunk_cache_bytes: 8 * 1024 * 1024,
                 max_audio_decoders: 2,
                 compact_vram: true,
             },

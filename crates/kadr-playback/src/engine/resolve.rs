@@ -279,8 +279,9 @@ impl PlaybackEngine {
             }
             loading.insert(media_id, epoch);
         }
-        let max_w = proj.settings.width.max(64);
-        let max_h = proj.settings.height.max(64);
+        let div = self.decode_scale_div.max(1);
+        let max_w = (proj.settings.width / div).max(64);
+        let max_h = (proj.settings.height / div).max(64);
         if let Some(tx) = &self.img_loader_tx {
             if tx
                 .send(ImageLoadReq {

@@ -27,7 +27,7 @@ use thiserror::Error;
 const PROGRESS_THROTTLE_MS: u64 = 180;
 const MAX_EXPORT_HW_DECODERS: usize = 4;
 const WAV_STREAM_BLOCK_FRAMES: usize = 16384;
-const EVICT_INTERVAL_FRAMES: u64 = 30;
+const EVICT_INTERVAL_FRAMES: u64 = 10;
 static SILENCE_PCM_BYTES: [u8; WAV_STREAM_BLOCK_FRAMES * 4] = [0; WAV_STREAM_BLOCK_FRAMES * 4];
 
 static EXPORT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -452,6 +452,12 @@ impl ExportHandle {
 
     pub fn join(mut self) -> Result<(), ExportError> {
         self.join_ref()
+    }
+}
+
+impl Drop for ExportHandle {
+    fn drop(&mut self) {
+        self.request_cancel();
     }
 }
 
@@ -1406,6 +1412,10 @@ impl<'a> FrameEmitter<'a> {
                 self.audio_buf[..needed].fill(0.0);
             }
             encoder.write_audio_interleaved(&self.audio_buf[..needed])?;
+            if self.audio_clip_scratch.capacity() > 65_536 {
+                self.audio_clip_scratch.clear();
+                self.audio_clip_scratch.shrink_to(16_384);
+            }
             self.audio_samples_emitted = target_samples;
             if (done_idx as u64).is_multiple_of(EVICT_INTERVAL_FRAMES) {
                 media_pool.evict_finished_audio(self.lifetimes, block_t1);
@@ -1578,7 +1588,7 @@ fn export_audio_only_wav(
 
     {
         let file = std::fs::File::create(&temp_path)?;
-        let mut writer = BufWriter::with_capacity(1024 * 1024, file);
+        let mut writer = BufWriter::with_capacity(256 * 1024, file);
         writer.write_all(&header)?;
 
         let mut audio_buf = vec![0.0_f32; WAV_STREAM_BLOCK_FRAMES * 2];
@@ -1610,6 +1620,10 @@ fn export_audio_only_wav(
                     &mut clip_scratch,
                     &mut audio_buf[..needed],
                 )?;
+                if clip_scratch.capacity() > 65_536 {
+                    clip_scratch.clear();
+                    clip_scratch.shrink_to(16_384);
+                }
                 pcm_bytes.resize(needed * 2, 0);
                 for (&sample, chunk) in audio_buf[..needed]
                     .iter()
@@ -1664,11 +1678,11 @@ fn export_audio_only_wav(
         return Err(ExportError::Cancelled);
     }
 
-    rename_with_retry(&temp_path, &settings.output_path)?;
-    temp_guard.disarm();
     if cancel.load(Ordering::Acquire) {
         return Err(ExportError::Cancelled);
     }
+    rename_with_retry(&temp_path, &settings.output_path)?;
+    temp_guard.disarm();
     write_caption_sidecars(project, settings)?;
     send_progress(total_samples, 1.0, 0.0, true);
     Ok(())
@@ -1902,11 +1916,11 @@ fn export_project_sync_inner(
     }
 
     encoder.finish()?;
-    rename_with_retry(&temp_path, &settings.output_path)?;
-    temp_guard.disarm();
     if cancel.load(Ordering::Acquire) {
         return Err(ExportError::Cancelled);
     }
+    rename_with_retry(&temp_path, &settings.output_path)?;
+    temp_guard.disarm();
     write_caption_sidecars(project, settings)?;
     emitter.send_progress(total_frames, 1.0, 0.0, true);
     Ok(())

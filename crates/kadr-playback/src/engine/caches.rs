@@ -38,7 +38,7 @@ impl ImageCache {
     }
 
     fn evict_to_budget(&mut self) {
-        while self.total_bytes > self.max_bytes && self.entries.len() > 1 {
+        while self.total_bytes > self.max_bytes && !self.entries.is_empty() {
             let oldest = self
                 .entries
                 .iter()
@@ -134,7 +134,7 @@ impl AudioChunkCache {
     }
 
     fn evict_to_budget(&mut self) {
-        while self.total_bytes > self.max_bytes && self.entries.len() > 1 {
+        while self.total_bytes > self.max_bytes && !self.entries.is_empty() {
             let oldest = self
                 .entries
                 .iter()
@@ -207,7 +207,7 @@ pub(crate) struct AudioChunkReq {
     pub(crate) epoch: u64,
 }
 
-const MAX_AUDIO_DEC_PENDING: usize = 128;
+const MAX_AUDIO_DEC_PENDING: usize = 32;
 
 #[derive(Default)]
 pub(crate) struct AudioDecQueueState {

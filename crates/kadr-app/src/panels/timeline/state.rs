@@ -140,7 +140,7 @@ impl TimelineViewState {
     }
 
     pub(super) fn x_to_secs(&self, x: f32, canvas_left: f32) -> f64 {
-        ((x - canvas_left) / self.px_per_sec + self.scroll_secs).max(0.0) as f64
+        ((x - canvas_left) / self.px_per_sec.max(1.0) + self.scroll_secs).max(0.0) as f64
     }
 
     pub(super) fn active_snap_secs(&self) -> Option<f64> {

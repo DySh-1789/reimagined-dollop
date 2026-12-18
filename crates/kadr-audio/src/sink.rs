@@ -7,6 +7,7 @@ use std::time::Instant;
 use thiserror::Error;
 
 /// Default ring buffer capacity in interleaved f32 samples (~0.5 s at 48 kHz stereo).
+#[allow(dead_code)]
 const RING_SAMPLES: usize = 48_000;
 
 #[derive(Debug, Error)]
@@ -426,7 +427,7 @@ pub struct NullSink {
 
 impl NullSink {
     pub fn new(sample_rate: u32) -> Self {
-        let (producer, consumer) = RingBuffer::new(RING_SAMPLES);
+        let (producer, consumer) = RingBuffer::new(8_192);
         Self {
             sample_rate,
             base_samples: 0,

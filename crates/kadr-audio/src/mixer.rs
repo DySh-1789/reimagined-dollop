@@ -102,7 +102,12 @@ impl Drop for ThreadLocalScratchGuard {
         if self.0.capacity() == 0 {
             return;
         }
-        let buf = std::mem::take(&mut self.0);
+        const MAX_TLS_SCRATCH_CAP: usize = 8_192;
+        let mut buf = std::mem::take(&mut self.0);
+        if buf.capacity() > MAX_TLS_SCRATCH_CAP {
+            buf.clear();
+            buf.shrink_to(MAX_TLS_SCRATCH_CAP);
+        }
         let _ = STREAMING_DSP_SCRATCH.try_with(|cell| {
             if let Ok(mut slot) = cell.try_borrow_mut()
                 && buf.capacity() > slot.capacity()
@@ -189,7 +194,7 @@ fn sample_resampled_stereo<S: PcmSample>(
     src_f: f64,
     src_step: f64,
 ) -> (f32, f32) {
-    if pcm_frames == 0 || src_f < 0.0 {
+    if pcm_frames == 0 || !src_f.is_finite() || src_f < 0.0 {
         return (0.0, 0.0);
     }
     if src_step <= 1.05 {

@@ -1222,7 +1222,16 @@ pub fn show(
                             .add_filter("3D LUT", &["cube"])
                             .pick_file()
                     {
-                        match std::fs::read_to_string(&path) {
+                        const MAX_LUT_BYTES: u64 = 16 * 1024 * 1024;
+                        let size_ok = std::fs::metadata(&path)
+                            .map(|m| m.len() <= MAX_LUT_BYTES)
+                            .unwrap_or(false);
+                        let lut_read = if size_ok {
+                            std::fs::read_to_string(&path)
+                        } else {
+                            Err(std::io::Error::other("LUT file exceeds 16 MiB limit"))
+                        };
+                        match lut_read {
                             Ok(content) => match parse_cube_lut(&content) {
                                 Ok(lut) => {
                                     let grade = lut.fit_grade(1.0);

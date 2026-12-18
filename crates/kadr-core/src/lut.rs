@@ -57,17 +57,49 @@ impl Default for LutGradeParams {
     }
 }
 
+fn sanitize_finite_clamp(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(lo, hi)
+    } else {
+        fallback
+    }
+}
+
 impl LutGradeParams {
     fn clamped(self) -> Self {
         Self {
-            brightness: self.brightness.clamp(-0.5, 0.5),
-            contrast: self.contrast.clamp(0.5, 1.8),
-            saturation: self.saturation.clamp(0.0, 2.0),
-            temperature: self.temperature.clamp(-1.0, 1.0),
-            tint: self.tint.clamp(-1.0, 1.0),
-            lift: clamp_rgb(self.lift, -0.35, 0.35),
-            gamma: clamp_rgb(self.gamma, -0.35, 0.35),
-            gain: clamp_rgb(self.gain, -0.35, 0.35),
+            brightness: sanitize_finite_clamp(self.brightness, -0.5, 0.5, 0.0),
+            contrast: sanitize_finite_clamp(self.contrast, 0.5, 1.8, 1.0),
+            saturation: sanitize_finite_clamp(self.saturation, 0.0, 2.0, 1.0),
+            temperature: sanitize_finite_clamp(self.temperature, -1.0, 1.0, 0.0),
+            tint: sanitize_finite_clamp(self.tint, -1.0, 1.0, 0.0),
+            lift: clamp_rgb(
+                [
+                    sanitize_finite_clamp(self.lift[0], -0.35, 0.35, 0.0),
+                    sanitize_finite_clamp(self.lift[1], -0.35, 0.35, 0.0),
+                    sanitize_finite_clamp(self.lift[2], -0.35, 0.35, 0.0),
+                ],
+                -0.35,
+                0.35,
+            ),
+            gamma: clamp_rgb(
+                [
+                    sanitize_finite_clamp(self.gamma[0], -0.35, 0.35, 0.0),
+                    sanitize_finite_clamp(self.gamma[1], -0.35, 0.35, 0.0),
+                    sanitize_finite_clamp(self.gamma[2], -0.35, 0.35, 0.0),
+                ],
+                -0.35,
+                0.35,
+            ),
+            gain: clamp_rgb(
+                [
+                    sanitize_finite_clamp(self.gain[0], -0.35, 0.35, 0.0),
+                    sanitize_finite_clamp(self.gain[1], -0.35, 0.35, 0.0),
+                    sanitize_finite_clamp(self.gain[2], -0.35, 0.35, 0.0),
+                ],
+                -0.35,
+                0.35,
+            ),
         }
     }
 
@@ -227,7 +259,8 @@ pub fn parse_cube_lut(input: &str) -> Result<CubeLut, String> {
                 ));
             }
             size = Some(n);
-            table.reserve(n * n * n);
+            let est = (input.len() / 6).min(n * n * n);
+            table.reserve(est);
             continue;
         }
 
@@ -268,7 +301,8 @@ pub fn parse_cube_lut(input: &str) -> Result<CubeLut, String> {
     let size = size.ok_or_else(|| "missing required LUT_3D_SIZE header".to_string())?;
 
     for c in 0..3 {
-        if domain_max[c] <= domain_min[c] {
+        let span = domain_max[c] - domain_min[c];
+        if !span.is_finite() || span <= f32::EPSILON {
             return Err(format!(
                 "invalid domain on channel {c}: DOMAIN_MAX ({}) must be greater than DOMAIN_MIN ({})",
                 domain_max[c], domain_min[c]
@@ -572,10 +606,16 @@ fn tetra_blend(
     w2: f32,
     w3: f32,
 ) -> [f32; 3] {
+    let blend_ch = |a: f32, b: f32, c: f32, d: f32| -> f32 {
+        let (a, b, c, d) = (f64::from(a), f64::from(b), f64::from(c), f64::from(d));
+        let (x1, x2, x3) = (f64::from(w1), f64::from(w2), f64::from(w3));
+        let out = a * (1.0 - x1) + b * (x1 - x2) + c * (x2 - x3) + d * x3;
+        if out.is_finite() { out as f32 } else { 0.0 }
+    };
     [
-        c0[0] + w1 * (c1[0] - c0[0]) + w2 * (c2[0] - c1[0]) + w3 * (c3[0] - c2[0]),
-        c0[1] + w1 * (c1[1] - c0[1]) + w2 * (c2[1] - c1[1]) + w3 * (c3[1] - c2[1]),
-        c0[2] + w1 * (c1[2] - c0[2]) + w2 * (c2[2] - c1[2]) + w3 * (c3[2] - c2[2]),
+        blend_ch(c0[0], c1[0], c2[0], c3[0]),
+        blend_ch(c0[1], c1[1], c2[1], c3[1]),
+        blend_ch(c0[2], c1[2], c2[2], c3[2]),
     ]
 }
 

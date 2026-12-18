@@ -1430,9 +1430,7 @@ impl KadrApp {
                     }
                     self.primary_selected = cid;
                     self.selected_transition = None;
-                    if cid.is_some() {
-                        self.selected_title = None;
-                    }
+                    self.selected_title = None;
                 }
                 AppAction::SelectClips(ids) => {
                     self.primary_selected = ids.first().copied();

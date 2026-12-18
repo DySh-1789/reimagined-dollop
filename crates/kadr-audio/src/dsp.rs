@@ -412,6 +412,11 @@ impl ClipDspState {
 
     fn sync_coeffs(&mut self, sample_rate: u32, dsp: &ClipAudioDsp) {
         let sr_changed = self.last_sr != sample_rate;
+        if sr_changed {
+            self.seeded = false;
+            self.env = 0.0;
+            self.gain = 1.0;
+        }
         if sr_changed || self.last_low_db.to_bits() != dsp.low_db.to_bits() {
             let coeffs = if dsp.low_db.is_finite() && dsp.low_db.abs() > 1e-3 {
                 BiquadCoeffs::low_shelf(120.0, sample_rate, dsp.low_db)

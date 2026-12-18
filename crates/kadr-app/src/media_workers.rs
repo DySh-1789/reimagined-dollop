@@ -108,9 +108,9 @@ pub struct MediaWorkerPool {
 
 impl MediaWorkerPool {
     pub fn new() -> Self {
-        let (thumb_tx, thumb_rx) = bounded(256);
-        let (scrub_tx, scrub_rx) = bounded(128);
-        let (wave_tx, wave_rx) = bounded(256);
+        let (thumb_tx, thumb_rx) = bounded(64);
+        let (scrub_tx, scrub_rx) = bounded(24);
+        let (wave_tx, wave_rx) = bounded(64);
         let (import_tx, import_rx) = bounded(256);
         let (relocate_tx, relocate_rx) = bounded(64);
         let (proxy_tx, proxy_rx) = bounded(256);
@@ -617,7 +617,6 @@ impl MediaWorkerPool {
             let (lock, _) = &*self.proxy_state;
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             guard.jobs.clear();
-            guard.pending_deletes.clear();
             guard.media_gens.clear();
             if let Some((_, c)) = &guard.active_job {
                 c.store(true, Ordering::Release);

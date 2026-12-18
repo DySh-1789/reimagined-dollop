@@ -10,7 +10,7 @@ pub const DEFAULT_SAMPLES_PER_PEAK: u32 = 480; // 10 ms at 48 kHz
 const WAVE_CACHE_MAGIC: &[u8; 4] = b"KWAV";
 const WAVE_CACHE_VERSION: u32 = 2;
 const WAVE_HEADER_LEN: usize = 16;
-const MAX_PREALLOC_PEAKS: usize = 2_000_000;
+const MAX_PREALLOC_PEAKS: usize = 250_000;
 
 fn estimate_peak_capacity(duration: Time, target_sample_rate: u32, target_spp: u32) -> usize {
     if duration.0 <= 0 {
@@ -176,6 +176,7 @@ pub fn load_or_generate_waveform_cancellable(
     let Some(audio) = &asset.audio else {
         return Err(MediaError::NoAudioStream);
     };
+    let target_sample_rate = target_sample_rate.max(1);
     let cache_name = format!(
         "wave_v3_{}_{}.bin",
         audio.stream_index.0, target_sample_rate

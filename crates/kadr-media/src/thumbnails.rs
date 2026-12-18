@@ -19,7 +19,7 @@ pub fn load_or_generate_thumbnail(asset: &MediaAsset) -> Result<Thumbnail, Media
         && cache_path.exists()
         && let Ok(img) = image::open(&cache_path)
     {
-        let rgba = img.to_rgba8();
+        let rgba = img.into_rgba8();
         let (w, h) = rgba.dimensions();
         return Ok(Thumbnail {
             width: w,
@@ -235,7 +235,7 @@ pub fn load_or_generate_scrub_strip_cancellable(
         && cache_path.exists()
         && let Ok(img) = image::open(&cache_path)
     {
-        let rgba = img.to_rgba8();
+        let rgba = img.into_rgba8();
         let (tw, th) = rgba.dimensions();
         if tw >= SCRUB_STRIP_FRAMES && tw.is_multiple_of(SCRUB_STRIP_FRAMES) && th > 0 {
             return Ok(ScrubStrip {

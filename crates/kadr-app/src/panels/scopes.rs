@@ -319,10 +319,19 @@ fn draw_ire_grid(painter: &egui::Painter, outer: Rect, plot: Rect) {
             [Pos2::new(plot.left(), y), Pos2::new(plot.right(), y)],
             grid_stroke,
         );
+        let label = match ire {
+            0 => "0",
+            20 => "20",
+            40 => "40",
+            60 => "60",
+            80 => "80",
+            100 => "100",
+            _ => "",
+        };
         painter.text(
             Pos2::new(outer.left() + 26.0, y),
             egui::Align2::RIGHT_CENTER,
-            format!("{ire}"),
+            label,
             FontId::monospace(9.0),
             Color32::from_rgb(130, 142, 162),
         );

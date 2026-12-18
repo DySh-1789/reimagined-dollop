@@ -351,7 +351,9 @@ fn flush_resampler_into<F>(
                 };
                 if n > skip {
                     let plane = flush_frame.plane::<f32>(0);
-                    on_chunk(&plane[skip * out_channels..n * out_channels]);
+                    let end = (n * out_channels).min(plane.len());
+                    let start = (skip * out_channels).min(end);
+                    on_chunk(&plane[start..end]);
                 }
             }
             Ok(None) => {
@@ -367,7 +369,9 @@ fn flush_resampler_into<F>(
                     };
                     if n > skip {
                         let plane = flush_frame.plane::<f32>(0);
-                        on_chunk(&plane[skip * out_channels..n * out_channels]);
+                        let end = (n * out_channels).min(plane.len());
+                        let start = (skip * out_channels).min(end);
+                        on_chunk(&plane[start..end]);
                     }
                 }
                 break;
@@ -644,7 +648,9 @@ fn drain_audio_frames<F>(
                     *leading_skip_frames -= skip;
                     if n > skip {
                         let plane = dst_frame.plane::<f32>(0);
-                        on_chunk(&plane[skip * out_channels..n * out_channels]);
+                        let end = (n * out_channels).min(plane.len());
+                        let start = (skip * out_channels).min(end);
+                        on_chunk(&plane[start..end]);
                     }
                 }
             }
@@ -966,7 +972,8 @@ impl StreamingAudioDecoder {
                     let n = self.dst_frame.samples();
                     if n > 0 {
                         let plane = self.dst_frame.plane::<f32>(0);
-                        self.buf.extend_from_slice(&plane[..n * 2]);
+                        let end = (n * 2).min(plane.len());
+                        self.buf.extend_from_slice(&plane[..end]);
                     }
                 }
                 Err(e) => {

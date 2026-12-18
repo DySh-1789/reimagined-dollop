@@ -204,11 +204,14 @@ impl Command for AddTransition {
                 // Guard against 1-tick rounding when clip speed != 1/1.
                 if !left_asset.is_image && need_left.0 > 0 {
                     let req_right_src = right_half.scale(left_speed);
+                    let mut guard = 0u32;
                     while left_dur - need_left > min_clip_dur
                         && left_source_in + (left_dur - need_left).scale(left_speed) + req_right_src
                             > left_asset.duration
+                        && guard < 64
                     {
                         need_left += Time(1);
+                        guard += 1;
                     }
                 }
                 let mut new_right_source_in = if need_right.0 > 0 {
@@ -218,13 +221,16 @@ impl Command for AddTransition {
                     right_source_in
                 };
                 if !right_asset.is_image && need_right.0 > 0 {
+                    let mut guard = 0u32;
                     while right_dur - need_right > min_clip_dur
                         && new_right_source_in + (right_dur - need_right).scale(right_speed)
                             > right_asset.duration
+                        && guard < 64
                     {
                         need_right += Time(1);
                         new_right_source_in = (right_source_in + need_right.scale(right_speed))
                             .max(left_half.scale(right_speed));
+                        guard += 1;
                     }
                 }
 

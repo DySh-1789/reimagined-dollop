@@ -155,7 +155,13 @@ impl KadrApp {
         };
 
         if project.timeline.video_tracks.is_empty() {
-            project = Project::new(project.name);
+            project
+                .timeline
+                .video_tracks
+                .push(kadr_core::timeline::Track::new(
+                    "V1",
+                    kadr_core::timeline::TrackKind::Video,
+                ));
         }
 
         let gpu = GpuContext::from_shared_with_adapter(

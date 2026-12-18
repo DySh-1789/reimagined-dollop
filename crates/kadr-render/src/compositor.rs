@@ -462,7 +462,7 @@ impl Compositor {
             &comp_pl,
             &comp_fast_shader,
             target_format,
-            wgpu::BlendState::ALPHA_BLENDING,
+            wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
         );
         let comp_blend_pipes =
             create_blend_pipelines(device, &comp_pl, &comp_shader, target_format);
@@ -590,7 +590,7 @@ impl Compositor {
             &self.comp_pl,
             &self.comp_fast_shader,
             target_format,
-            wgpu::BlendState::ALPHA_BLENDING,
+            wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
         );
         self.comp_blend_pipes =
             create_blend_pipelines(device, &self.comp_pl, &self.comp_shader, target_format);
@@ -1215,6 +1215,12 @@ impl Compositor {
         let uploaded: UploadedFrame =
             self.uploader
                 .upload(&self.ctx.device, &self.ctx.queue, clip.frame);
+        self.prune_evicted_bind_groups();
+        if !uploaded.cache_hit && clip.frame.frame_id != 0 {
+            let stale_fid = clip.frame.frame_id;
+            self.comp_bg_cache
+                .retain(|&(k_fid, _), _| k_fid != stale_fid);
+        }
         let (brightness, contrast, saturation) = clip.color_adjust;
         let flip_flags =
             (u32::from(clip.effects.flip_h) | (u32::from(clip.effects.flip_v) << 1)) as f32;

@@ -144,6 +144,7 @@ impl MediaUiCaches {
         self.scrub_strips.clear();
         self.proxy_statuses.clear();
         self.waveforms.entries.clear();
+        self.missing_media.clear();
         self.pending_audio_replace = None;
     }
 }

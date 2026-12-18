@@ -264,8 +264,10 @@ impl YuvReadback {
         }
         let uv_w = width.div_ceil(2);
         let uv_h = height.div_ceil(2);
-        let y_stride = align_bytes_per_row(width);
-        let uv_stride = align_bytes_per_row(uv_w);
+        // Compute shader writes into a storage buffer copied via copy_buffer_to_buffer,
+        // which only requires 4-byte alignment (matches y_u32_stride / uv_u32_stride).
+        let y_stride = (width.saturating_add(3)) & !3;
+        let uv_stride = (uv_w.saturating_add(3)) & !3;
         if y_stride == 0 || uv_stride == 0 {
             return Err(RenderError::InvalidDimensions(width, height));
         }

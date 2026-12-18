@@ -109,6 +109,9 @@ fn acquire_shared_hw_device(backend: HwDecodeBackend) -> Option<*mut ffi::AVBuff
         ffi::av_hwdevice_ctx_create(&mut dev_ctx, hw_type, ptr::null(), ptr::null_mut(), 0)
     };
     if rc < 0 || dev_ctx.is_null() {
+        if !dev_ctx.is_null() {
+            unsafe { ffi::av_buffer_unref(&mut dev_ctx) };
+        }
         tracing::debug!(
             "hw decode device init unavailable for {} (rc={rc})",
             backend.label()
@@ -346,6 +349,13 @@ pub(crate) fn transfer_if_hw_frame(
         }
         if rc < 0 {
             return Err(rc);
+        }
+        while (*sw_ptr).nb_side_data > 0 && !(*sw_ptr).side_data.is_null() {
+            let sd_ptr = *(*sw_ptr).side_data;
+            if sd_ptr.is_null() {
+                break;
+            }
+            ffi::av_frame_remove_side_data(sw_ptr, (*sd_ptr).type_);
         }
         let copy_rc = ffi::av_frame_copy_props(sw_ptr, src_ptr);
         if copy_rc < 0 {

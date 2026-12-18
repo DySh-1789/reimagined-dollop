@@ -1566,11 +1566,10 @@ fn handle_and_draw_gizmo(
                 // Screen Y is down while wgpu NDC Y is up -> negate delta angle
                 let delta_deg = -(cur_angle - *start_angle).to_degrees();
                 let mut rot = *orig_rot_deg + delta_deg;
-                while rot > 180.0 {
-                    rot -= 360.0;
-                }
-                while rot < -180.0 {
-                    rot += 360.0;
+                if rot.is_finite() {
+                    rot = (rot + 180.0).rem_euclid(360.0) - 180.0;
+                } else {
+                    rot = 0.0;
                 }
                 if shift_down {
                     rot = (rot / 15.0).round() * 15.0;
