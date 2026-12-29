@@ -302,7 +302,10 @@ pub fn migrate_ron(input: &str) -> Result<Project, IoError> {
             }
         }
     };
-    let proj = apply_migrations(parsed)?;
+    let mut proj = apply_migrations(parsed)?;
+    proj.timeline
+        .captions
+        .sort_by_key(|c| (c.start, c.end, c.id));
     proj.validate().map_err(IoError::InvalidProject)?;
     Ok(proj)
 }

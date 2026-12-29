@@ -74,6 +74,17 @@ pub(super) fn show_top_toolbar_and_ruler(
                     actions.push(AppAction::SetEditTool(tool));
                 }
             }
+            ui.separator();
+            if ui
+                .selectable_label(state.follow_playhead, ">>")
+                .on_hover_text(lang.t(
+                    "Auto-scroll timeline with playhead",
+                    "Автоскролл таймлайна за воспроизведением",
+                ))
+                .clicked()
+            {
+                state.follow_playhead = !state.follow_playhead;
+            }
         },
     );
 
@@ -89,12 +100,18 @@ pub(super) fn show_top_toolbar_and_ruler(
 
     // Handle wheel zoom (Ctrl/Cmd+wheel) and horizontal wheel/Shift+wheel/ruler-wheel scroll
     // before drawing the ruler and before ScrollArea::vertical() consumes wheel deltas.
+    // Use `rect_contains_pointer(canvas_rect)` so floating windows/popups and the left track-header
+    // column are never hijacked by the timeline canvas.
+    let wheel_canvas_rect = Rect::from_min_max(
+        Pos2::new(canvas_left, full_rect.top()),
+        Pos2::new(ctx.canvas_right, full_rect.bottom()),
+    );
     if enabled
         && state.active_drag.is_none()
         && state.pan_drag.is_none()
         && state.hscroll_drag.is_none()
+        && ui.rect_contains_pointer(wheel_canvas_rect)
         && let Some(hover_pos) = ui.ctx().pointer_hover_pos()
-        && full_rect.contains(hover_pos)
     {
         let (scroll_delta, zoom_delta, modifiers) =
             ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta(), i.modifiers));
@@ -136,6 +153,13 @@ pub(super) fn show_top_toolbar_and_ruler(
             if d < best_d {
                 best_d = d;
                 best = ms;
+            }
+        }
+        for cs in project.timeline.caption_bounds_secs() {
+            let d = (raw_s - cs).abs();
+            if d < best_d {
+                best_d = d;
+                best = cs;
             }
         }
         Time::from_secs_f64(best)

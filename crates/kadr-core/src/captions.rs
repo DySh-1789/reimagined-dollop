@@ -18,6 +18,14 @@ impl Default for CaptionId {
     }
 }
 
+/// Optional word-level timing produced by ASR (e.g. Telegram TinyASR) for exact karaoke/pop sync.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaptionWord {
+    pub start: Time,
+    pub end: Time,
+    pub text: String,
+}
+
 /// Single subtitle / AI-generated caption cue on the timeline.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CaptionCue {
@@ -25,6 +33,10 @@ pub struct CaptionCue {
     pub start: Time,
     pub end: Time,
     pub text: String,
+    /// Optional word-level timestamps within `[start, end]`. Defaults to empty for imported SRT/VTT
+    /// and older `.kadr` projects (which fall back to syllable-weighted timing).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub words: Vec<CaptionWord>,
 }
 
 impl CaptionCue {
@@ -34,6 +46,40 @@ impl CaptionCue {
             start,
             end,
             text: text.into(),
+            words: Vec::new(),
+        }
+    }
+
+    pub fn with_words(
+        start: Time,
+        end: Time,
+        text: impl Into<String>,
+        words: Vec<CaptionWord>,
+    ) -> Self {
+        Self {
+            id: CaptionId::new(),
+            start,
+            end,
+            text: text.into(),
+            words,
+        }
+    }
+
+    /// Shifts this cue and all attached word timestamps by `delta`, clamping to `>= 0`.
+    pub fn shift_by(&mut self, delta: Time) {
+        self.start = Time(self.start.0.saturating_add(delta.0).max(0));
+        self.end = Time(self.end.0.saturating_add(delta.0).max(0));
+        for w in &mut self.words {
+            w.start = Time(w.start.0.saturating_add(delta.0).max(0));
+            w.end = Time(w.end.0.saturating_add(delta.0).max(0));
+        }
+    }
+
+    /// Clamps attached word timestamps into `[self.start, self.end]` after a trim.
+    pub fn clamp_words_to_bounds(&mut self) {
+        for w in &mut self.words {
+            w.start = w.start.clamp(self.start, self.end);
+            w.end = w.end.clamp(w.start, self.end);
         }
     }
 }
@@ -67,7 +113,7 @@ impl CaptionStyle {
     pub const fn label_ru(self) -> &'static str {
         match self {
             Self::Classic => "Классический",
-            Self::ShortsPop => "Shorts Pop",
+            Self::ShortsPop => "Шортс Поп",
             Self::KaraokeHighlight => "Караоке",
             Self::BoldBox => "Жирная плашка",
         }
@@ -105,11 +151,25 @@ fn is_cyrillic_vowel(ch: char) -> bool {
             | 'Э'
             | 'Ю'
             | 'Я'
+            | 'ә'
+            | 'ө'
+            | 'ү'
+            | 'ұ'
+            | 'і'
+            | 'ї'
+            | 'є'
+            | 'Ә'
+            | 'Ө'
+            | 'Ү'
+            | 'Ұ'
+            | 'І'
+            | 'Ї'
+            | 'Є'
     )
 }
 
 /// Zero-allocation speech timing weight for a whitespace-delimited word.
-/// Estimates syllable count (vowel clusters for Latin, individual vowels for Cyrillic)
+/// Estimates syllable count (vowel clusters for Latin, individual vowels for Cyrillic/Turkic)
 /// scaled by 10, plus a small trailing pause weight for clause/sentence punctuation.
 #[inline]
 fn word_timing_weight(word: &str) -> u128 {
@@ -134,10 +194,10 @@ fn word_timing_weight(word: &str) -> u128 {
         }
     }
 
-    let trimmed = word.trim_end_matches(['"', '\'', '»', '”', ')', ']', '}']);
+    let trimmed = word.trim_end_matches(['"', '\'', '’', '»', '”', ')', ']', '}']);
     let pause: u128 = match trimmed.chars().next_back() {
-        Some(',' | ';' | ':' | '—') => 4,
-        Some('.' | '!' | '?') => 8,
+        Some(',' | ';' | ':' | '—' | '–') => 4,
+        Some('.' | '!' | '?' | '…') => 8,
         _ => 0,
     };
 
@@ -149,34 +209,57 @@ fn word_timing_weight(word: &str) -> u128 {
 }
 
 /// Returns `(active_word_index, elapsed_in_word_slice)` for `playhead` within `[cue.start, cue.end)`.
-/// Zero-allocation 2-pass weighting by estimated syllable/vowel count plus punctuation pauses.
+/// Uses exact word-level timestamps (`cue.words`) when available and aligned with whitespace-split
+/// words, falling back to syllable/vowel weighting otherwise.
 fn caption_active_word_slice(cue: &CaptionCue, playhead: Time) -> Option<(usize, Time)> {
     if playhead < cue.start || playhead >= cue.end {
         return None;
     }
-    let total_ticks = (cue.end - cue.start).0;
-    if total_ticks <= 0 {
+    let total_ticks_i128 = (cue.end.0 as i128) - (cue.start.0 as i128);
+    if total_ticks_i128 <= 0 {
         return None;
     }
+
     let mut word_count: usize = 0;
     let mut total_weight: u128 = 0;
     for w in cue.text.split_whitespace() {
         word_count += 1;
         total_weight += word_timing_weight(w);
     }
-    if word_count == 0 || total_weight == 0 {
+    if word_count == 0 {
         return None;
     }
-    let elapsed_ticks = (playhead - cue.start).0 as u128;
-    let total_ticks_u128 = total_ticks as u128;
-    let elapsed_scaled = elapsed_ticks * total_weight;
+
+    // Prefer exact ASR word timestamps when present and aligned 1:1 with the rendered words.
+    if cue.words.len() == word_count {
+        let mut active_idx: usize = 0;
+        for (idx, w) in cue.words.iter().enumerate() {
+            if playhead < w.start {
+                break;
+            }
+            active_idx = idx;
+            if playhead < w.end {
+                break;
+            }
+        }
+        let w_start = cue.words[active_idx].start;
+        let elapsed_i128 = ((playhead.0 as i128) - (w_start.0 as i128)).max(0);
+        return Some((active_idx, Time(elapsed_i128.min(i64::MAX as i128) as i64)));
+    }
+
+    if total_weight == 0 {
+        return None;
+    }
+    let elapsed_ticks = ((playhead.0 as i128) - (cue.start.0 as i128)).max(0) as u128;
+    let total_ticks_u128 = total_ticks_i128 as u128;
+    let elapsed_scaled = elapsed_ticks.saturating_mul(total_weight);
 
     let mut acc_weight: u128 = 0;
     for (idx, w) in cue.text.split_whitespace().enumerate() {
         let start_weight = acc_weight;
         acc_weight += word_timing_weight(w);
-        if idx + 1 == word_count || elapsed_scaled < acc_weight * total_ticks_u128 {
-            let slice_start = (start_weight * total_ticks_u128) / total_weight;
+        if idx + 1 == word_count || elapsed_scaled < acc_weight.saturating_mul(total_ticks_u128) {
+            let slice_start = start_weight.saturating_mul(total_ticks_u128) / total_weight;
             let elapsed_in_word = elapsed_ticks.saturating_sub(slice_start);
             return Some((idx, Time(elapsed_in_word.min(i64::MAX as u128) as i64)));
         }
@@ -184,9 +267,9 @@ fn caption_active_word_slice(cue: &CaptionCue, playhead: Time) -> Option<(usize,
     None
 }
 
-/// Returns the 0-based index of the active word in `cue` at `playhead`, weighting each
-/// whitespace-delimited word by estimated syllable/vowel count (Latin and Cyrillic) plus
-/// trailing punctuation pauses across `[cue.start, cue.end)`.
+/// Returns the 0-based index of the active word in `cue` at `playhead`, using exact word-level
+/// timestamps when present or weighting each whitespace-delimited word by estimated syllable/vowel
+/// count plus trailing punctuation pauses across `[cue.start, cue.end)`.
 pub fn caption_active_word_index(cue: &CaptionCue, playhead: Time) -> Option<usize> {
     caption_active_word_slice(cue, playhead).map(|(idx, _)| idx)
 }
@@ -245,6 +328,10 @@ fn parse_timestamp(raw: &str) -> Option<Time> {
         (0, parse_non_neg_digits(first)?, parse_non_neg_digits(rest)?)
     };
 
+    if mins >= 60 || secs >= 60 {
+        return None;
+    }
+
     let total_ms = hours
         .checked_mul(3_600_000)?
         .checked_add(mins.checked_mul(60_000)?)?
@@ -285,8 +372,24 @@ fn is_vtt_non_cue_header(first_line: &str) -> bool {
     false
 }
 
+/// Returns `true` if `input` starts with a `WEBVTT` header (ignoring optional UTF-8 BOM and whitespace).
+pub fn is_webvtt_content(input: &str) -> bool {
+    let cleaned = input.strip_prefix('\u{feff}').unwrap_or(input).trim_start();
+    cleaned
+        .strip_prefix("WEBVTT")
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '\t', '\r', '\n']))
+}
+
 fn parse_blocks(input: &str, is_vtt: bool) -> Vec<CaptionCue> {
     let cleaned = input.strip_prefix('\u{feff}').unwrap_or(input);
+    let normalized;
+    let src = if cleaned.contains('\r') {
+        normalized = cleaned.replace("\r\n", "\n").replace('\r', "\n");
+        normalized.as_str()
+    } else {
+        cleaned
+    };
+
     let mut cues = Vec::new();
     let mut block: Vec<&str> = Vec::new();
 
@@ -312,6 +415,7 @@ fn parse_blocks(input: &str, is_vtt: bool) -> Vec<CaptionCue> {
                         start,
                         end,
                         text: trimmed.to_string(),
+                        words: Vec::new(),
                     });
                 }
             }
@@ -319,8 +423,7 @@ fn parse_blocks(input: &str, is_vtt: bool) -> Vec<CaptionCue> {
         lines.clear();
     };
 
-    for raw_line in cleaned.lines() {
-        let line = raw_line.trim_end_matches('\r');
+    for line in src.split('\n') {
         if line.trim().is_empty() {
             flush(&mut block, &mut cues);
         } else {
@@ -329,7 +432,7 @@ fn parse_blocks(input: &str, is_vtt: bool) -> Vec<CaptionCue> {
     }
     flush(&mut block, &mut cues);
 
-    cues.sort_by_key(|c| c.start);
+    cues.sort_by_key(|c| (c.start, c.end, c.id));
     cues
 }
 
@@ -341,43 +444,51 @@ pub fn parse_srt(input: &str) -> Vec<CaptionCue> {
 fn sanitize_cue_text(text: &str, escape_arrow: bool) -> String {
     let mut out = String::with_capacity(text.len());
     let mut first = true;
-    for raw_line in text.lines() {
-        let line = raw_line.trim_end_matches('\r');
-        if line.trim().is_empty() {
+    for raw_line in text.replace("\r\n", "\n").replace('\r', "\n").split('\n') {
+        if raw_line.trim().is_empty() {
             continue;
         }
         if !first {
             out.push('\n');
         }
         first = false;
-        if escape_arrow && line.contains("-->") {
-            let mut escaped = line.replace("-->", "->");
+        if escape_arrow && raw_line.contains("-->") {
+            let mut escaped = raw_line.replace("-->", "->");
             while escaped.contains("-->") {
                 escaped = escaped.replace("-->", "->");
             }
             out.push_str(&escaped);
         } else {
-            out.push_str(line);
+            out.push_str(raw_line);
         }
     }
     out
 }
 
-/// Formats `CaptionCue` entries as SubRip (`.srt`) subtitle text.
+/// Formats `CaptionCue` entries as SubRip (`.srt`) subtitle text, skipping invalid or empty cues.
 pub fn format_srt(cues: &[CaptionCue]) -> String {
     let mut out = String::new();
-    for (idx, cue) in cues.iter().enumerate() {
-        if idx > 0 {
+    let mut seq = 0usize;
+    for cue in cues {
+        if cue.start.0 < 0 || cue.end <= cue.start {
+            continue;
+        }
+        let body = sanitize_cue_text(&cue.text, true);
+        if body.is_empty() {
+            continue;
+        }
+        if seq > 0 {
             out.push('\n');
         }
-        let _ = writeln!(out, "{}", idx + 1);
+        seq += 1;
+        let _ = writeln!(out, "{seq}");
         let _ = writeln!(
             out,
             "{} --> {}",
             format_timestamp(cue.start, ','),
             format_timestamp(cue.end, ',')
         );
-        let _ = writeln!(out, "{}", sanitize_cue_text(&cue.text, false));
+        let _ = writeln!(out, "{body}");
     }
     out
 }
@@ -387,10 +498,17 @@ pub fn parse_vtt(input: &str) -> Vec<CaptionCue> {
     parse_blocks(input, true)
 }
 
-/// Formats `CaptionCue` entries as WebVTT (`.vtt`) subtitle text.
+/// Formats `CaptionCue` entries as WebVTT (`.vtt`) subtitle text, skipping invalid or empty cues.
 pub fn format_vtt(cues: &[CaptionCue]) -> String {
     let mut out = String::from("WEBVTT\n");
     for cue in cues {
+        if cue.start.0 < 0 || cue.end <= cue.start {
+            continue;
+        }
+        let body = sanitize_cue_text(&cue.text, true);
+        if body.is_empty() {
+            continue;
+        }
         out.push('\n');
         let _ = writeln!(
             out,
@@ -398,7 +516,7 @@ pub fn format_vtt(cues: &[CaptionCue]) -> String {
             format_timestamp(cue.start, '.'),
             format_timestamp(cue.end, '.')
         );
-        let _ = writeln!(out, "{}", sanitize_cue_text(&cue.text, true));
+        let _ = writeln!(out, "{body}");
     }
     out
 }
@@ -429,13 +547,135 @@ fn escape_ass_text(text: &str) -> String {
     out
 }
 
-/// Formats `CaptionCue` entries as SubStation Alpha v4+ (`.ass`) subtitle text.
+fn build_ass_karaoke_text(cue: &CaptionCue, tag: &str) -> String {
+    let total_cs = rescale_i128(
+        cue.end.0.saturating_sub(cue.start.0).max(0),
+        1,
+        TICKS_PER_SECOND,
+        1,
+        100,
+    )
+    .max(1);
+    let words: Vec<&str> = cue.text.split_whitespace().collect();
+    if words.is_empty() {
+        return escape_ass_text(&cue.text);
+    }
+
+    let durations_cs: Vec<i64> = if cue.words.len() == words.len() {
+        cue.words
+            .iter()
+            .enumerate()
+            .map(|(i, w)| {
+                let next_start = cue
+                    .words
+                    .get(i + 1)
+                    .map(|nw| nw.start)
+                    .unwrap_or(cue.end)
+                    .max(w.end);
+                let span = next_start.0.saturating_sub(w.start.0).max(0);
+                rescale_i128(span, 1, TICKS_PER_SECOND, 1, 100).max(1)
+            })
+            .collect()
+    } else {
+        let weights: Vec<u128> = words.iter().map(|w| word_timing_weight(w)).collect();
+        let sum_w: u128 = weights.iter().sum::<u128>().max(1);
+        weights
+            .into_iter()
+            .map(|w| {
+                let cs = (w as i128).saturating_mul(total_cs as i128) / (sum_w as i128);
+                cs.clamp(1, i64::MAX as i128) as i64
+            })
+            .collect()
+    };
+
+    let mut out = String::new();
+    let mut word_idx = 0usize;
+    let normalized = cue.text.replace("\r\n", "\n").replace('\r', "\n");
+    for (line_idx, line) in normalized.split('\n').enumerate() {
+        if line_idx > 0 {
+            out.push_str("\\N");
+        }
+        let mut first_in_line = true;
+        for w in line.split_whitespace() {
+            if !first_in_line {
+                out.push(' ');
+            }
+            first_in_line = false;
+            let cs = durations_cs.get(word_idx).copied().unwrap_or(10);
+            let _ = write!(out, "{{\\{tag}{cs}}}{}", escape_ass_text(w));
+            word_idx += 1;
+        }
+    }
+    out
+}
+
+/// Formats `CaptionCue` entries as SubStation Alpha v4+ (`.ass`) subtitle text using `Classic` styling.
 pub fn format_ass(cues: &[CaptionCue], width: u32, height: u32) -> String {
+    format_ass_styled(cues, width, height, CaptionStyle::Classic)
+}
+
+/// Formats `CaptionCue` entries as SubStation Alpha v4+ (`.ass`) subtitle text honoring `CaptionStyle`.
+pub fn format_ass_styled(
+    cues: &[CaptionCue],
+    width: u32,
+    height: u32,
+    style: CaptionStyle,
+) -> String {
     let play_res_x = width.max(2);
     let play_res_y = height.max(2);
-    let font_size = (play_res_y / 20).max(16);
-    let margin_v = (play_res_y / 18).max(12);
-    let margin_lr = (play_res_x / 32).max(10);
+    let ref_dim = play_res_y.min(play_res_x);
+    let base_font = ((play_res_y as f32 * 0.048).min(ref_dim as f32 * 0.085)).round() as u32;
+    let margin_v = (play_res_y / 14).max(16);
+    let margin_lr = (play_res_x / 20).max(16);
+
+    // ASS colors are &HAABBGGRR.
+    let (font_size, primary, secondary, outline_col, back_col, bold, border_style, outline, shadow) =
+        match style {
+            CaptionStyle::Classic => (
+                base_font.max(18),
+                "&H00FFFFFF",
+                "&H00FFFFFF",
+                "&H00000000",
+                "&H40100C0A",
+                0,
+                3,
+                4,
+                0,
+            ),
+            CaptionStyle::ShortsPop => (
+                ((base_font as f32 * 1.25).round() as u32).max(22),
+                "&H00FFFFFF",
+                "&H00FFFFFF",
+                "&H00000000",
+                "&H80000000",
+                -1,
+                1,
+                4,
+                1,
+            ),
+            CaptionStyle::KaraokeHighlight => (
+                ((base_font as f32 * 1.15).round() as u32).max(20),
+                "&H0015CCFA", // RGB(250, 204, 21) active yellow
+                "&H00FFFFFF", // RGB(255, 255, 255) unhighlighted white
+                "&H00000000",
+                "&H80000000",
+                -1,
+                1,
+                3,
+                1,
+            ),
+            CaptionStyle::BoldBox => (
+                ((base_font as f32 * 1.15).round() as u32).max(20),
+                "&H00F65C8B", // RGB(139, 92, 246) active purple highlight
+                "&H00FFFFFF",
+                "&H00000000",
+                "&H60100C0A",
+                -1,
+                1,
+                3,
+                1,
+            ),
+        };
 
     let mut out = String::new();
     let _ = writeln!(out, "[Script Info]");
@@ -453,7 +693,7 @@ pub fn format_ass(cues: &[CaptionCue], width: u32, height: u32) -> String {
     );
     let _ = writeln!(
         out,
-        "Style: Default,Arial,{font_size},&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,2,{margin_lr},{margin_lr},{margin_v},1"
+        "Style: Default,Arial,{font_size},{primary},{secondary},{outline_col},{back_col},{bold},0,0,0,100,100,0,0,{border_style},{outline},{shadow},2,{margin_lr},{margin_lr},{margin_v},1"
     );
     let _ = writeln!(out);
     let _ = writeln!(out, "[Events]");
@@ -463,10 +703,138 @@ pub fn format_ass(cues: &[CaptionCue], width: u32, height: u32) -> String {
     );
 
     for cue in cues {
+        if cue.start.0 < 0 || cue.end <= cue.start {
+            continue;
+        }
+        let body = sanitize_cue_text(&cue.text, false);
+        if body.is_empty() {
+            continue;
+        }
         let start = format_ass_timestamp(cue.start);
         let end = format_ass_timestamp(cue.end);
-        let escaped = escape_ass_text(&cue.text);
-        let _ = writeln!(out, "Dialogue: 0,{start},{end},Default,,0,0,0,,{escaped}");
+        let formatted = match style {
+            CaptionStyle::Classic => escape_ass_text(&body),
+            CaptionStyle::ShortsPop => {
+                format!(
+                    "{{\\fscx114\\fscy114\\t(0,120,\\fscx100\\fscy100)}}{}",
+                    escape_ass_text(&body.to_uppercase())
+                )
+            }
+            CaptionStyle::KaraokeHighlight => build_ass_karaoke_text(cue, "kf"),
+            CaptionStyle::BoldBox => build_ass_karaoke_text(cue, "k"),
+        };
+        let _ = writeln!(out, "Dialogue: 0,{start},{end},Default,,0,0,0,,{formatted}");
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_timestamp_rejects_minutes_or_seconds_60_or_more() {
+        assert!(parse_timestamp("00:59:59,999").is_some());
+        assert!(parse_timestamp("00:60:00,000").is_none());
+        assert!(parse_timestamp("00:00:60,000").is_none());
+        assert!(parse_timestamp("00:99:99,000").is_none());
+        assert!(parse_timestamp("60:00.000").is_none());
+    }
+
+    #[test]
+    fn srt_vtt_roundtrip_cyrillic_and_bare_cr() {
+        let raw_srt = "1\r00:00:01,000 --> 00:00:02,500\rПривет, мир!\rВторая строка\r\r2\r00:00:03,000 --> 00:00:04,000\rСәлем, әлем!";
+        let cues = parse_srt(raw_srt);
+        assert_eq!(cues.len(), 2);
+        assert_eq!(cues[0].text, "Привет, мир!\nВторая строка");
+        assert_eq!(cues[1].text, "Сәлем, әлем!");
+
+        let vtt = format_vtt(&cues);
+        assert!(is_webvtt_content(&vtt));
+        let parsed_vtt = parse_vtt(&vtt);
+        assert_eq!(parsed_vtt.len(), 2);
+        assert_eq!(parsed_vtt[0].text, cues[0].text);
+        assert_eq!(parsed_vtt[1].text, cues[1].text);
+    }
+
+    #[test]
+    fn formatters_skip_invalid_and_empty_cues_and_escape_arrows() {
+        let cues = vec![
+            CaptionCue::new(Time::from_secs_f64(-1.0), Time::from_secs_f64(1.0), "neg"),
+            CaptionCue::new(Time::from_secs_f64(2.0), Time::from_secs_f64(2.0), "zero"),
+            CaptionCue::new(Time::from_secs_f64(1.0), Time::from_secs_f64(2.0), "   \n "),
+            CaptionCue::new(
+                Time::from_secs_f64(1.0),
+                Time::from_secs_f64(3.0),
+                "A --> B",
+            ),
+        ];
+        let srt = format_srt(&cues);
+        assert!(srt.contains("A -> B"));
+        assert!(!srt.contains("neg"));
+        assert_eq!(parse_srt(&srt).len(), 1);
+    }
+
+    #[test]
+    fn caption_active_word_prefers_exact_word_timestamps() {
+        let cue = CaptionCue::with_words(
+            Time::from_secs_f64(1.0),
+            Time::from_secs_f64(4.0),
+            "Привет мир тест",
+            vec![
+                CaptionWord {
+                    start: Time::from_secs_f64(1.0),
+                    end: Time::from_secs_f64(1.4),
+                    text: "Привет".into(),
+                },
+                CaptionWord {
+                    start: Time::from_secs_f64(2.5),
+                    end: Time::from_secs_f64(3.0),
+                    text: "мир".into(),
+                },
+                CaptionWord {
+                    start: Time::from_secs_f64(3.2),
+                    end: Time::from_secs_f64(3.9),
+                    text: "тест".into(),
+                },
+            ],
+        );
+        assert_eq!(
+            caption_active_word_index(&cue, Time::from_secs_f64(1.2)),
+            Some(0)
+        );
+        // Pause between word 0 and word 1 keeps word 0 active until word 1 starts at 2.5s
+        assert_eq!(
+            caption_active_word_index(&cue, Time::from_secs_f64(2.0)),
+            Some(0)
+        );
+        assert_eq!(
+            caption_active_word_index(&cue, Time::from_secs_f64(2.6)),
+            Some(1)
+        );
+        assert_eq!(
+            caption_active_word_index(&cue, Time::from_secs_f64(3.5)),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn format_ass_styled_distinguishes_styles() {
+        let cues = vec![CaptionCue::new(
+            Time::from_secs_f64(0.0),
+            Time::from_secs_f64(2.0),
+            "Hello world",
+        )];
+        let classic = format_ass_styled(&cues, 1920, 1080, CaptionStyle::Classic);
+        let pop = format_ass_styled(&cues, 1920, 1080, CaptionStyle::ShortsPop);
+        let karaoke = format_ass_styled(&cues, 1920, 1080, CaptionStyle::KaraokeHighlight);
+        let bold_box = format_ass_styled(&cues, 1920, 1080, CaptionStyle::BoldBox);
+
+        assert!(classic.contains("Hello world"));
+        assert!(pop.contains("HELLO WORLD"));
+        assert!(pop.contains("\\fscx114"));
+        assert!(karaoke.contains("\\kf"));
+        assert!(bold_box.contains("\\k"));
+        assert_ne!(classic, karaoke);
+    }
 }

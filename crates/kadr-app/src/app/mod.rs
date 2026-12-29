@@ -27,8 +27,9 @@ use crate::workspace::WorkspacePreset;
 use eframe::egui_wgpu;
 use egui::ColorImage;
 use kadr_core::{
-    Clip, ClipAttributesClipboard, ClipId, Command, History, MemoryBudgetPreset, Project, Time,
-    TitleId, TrackId, TrackKind, TransitionId, has_newer_autosave, load_project, remove_autosave,
+    CaptionId, Clip, ClipAttributesClipboard, ClipId, Command, History, MemoryBudgetPreset,
+    Project, Time, TitleId, TrackId, TrackKind, TransitionId, has_newer_autosave, load_project,
+    remove_autosave,
 };
 use kadr_playback::{PlaybackEngine, ResolvedFrameSet, ResolvedLayer};
 use kadr_render::{Compositor, CompositorPrecision, GpuContext, wgpu};
@@ -61,6 +62,7 @@ pub struct KadrApp {
     primary_selected: Option<ClipId>,
     selected_transition: Option<(TrackId, TransitionId)>,
     selected_title: Option<TitleId>,
+    selected_caption: Option<CaptionId>,
     clipboard: Vec<(TrackKind, usize, Clip)>,
     attr_clipboard: Option<ClipAttributesClipboard>,
     timeline_state: TimelineViewState,
@@ -295,6 +297,7 @@ impl KadrApp {
             primary_selected: initial_primary,
             selected_transition: None,
             selected_title: None,
+            selected_caption: None,
             clipboard: Vec::new(),
             attr_clipboard: None,
             timeline_state: TimelineViewState::default(),
@@ -388,6 +391,11 @@ impl KadrApp {
         {
             self.selected_title = None;
         }
+        if let Some(cid) = self.selected_caption
+            && self.project.timeline.find_caption(cid).is_none()
+        {
+            self.selected_caption = None;
+        }
         if let Some((trk_id, tr_id)) = self.selected_transition
             && !self
                 .project
@@ -404,9 +412,17 @@ impl KadrApp {
     fn execute_command(&mut self, cmd: Box<dyn Command>) {
         let label = cmd.label().to_string();
         let props_only = cmd.is_clip_props_only();
+        let captions_only = cmd.is_captions_only();
         match self.history.execute(&mut self.project, cmd) {
             Ok(()) => {
-                if props_only {
+                if captions_only {
+                    if let Some(cid) = self.selected_caption
+                        && self.project.timeline.find_caption(cid).is_none()
+                    {
+                        self.selected_caption = None;
+                    }
+                    self.mark_dirty();
+                } else if props_only {
                     self.mark_dirty();
                     self.playback.sync_clip_props(&self.project);
                 } else {

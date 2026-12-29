@@ -785,7 +785,7 @@ pub(super) fn handle_external_drops(
     let project = ctx.project;
     let canvas_left = ctx.canvas_left;
     let lang = ctx.lang;
-    if !ui.is_enabled() {
+    if !ui.is_enabled() || !ui.rect_contains_pointer(ctx.visible_canvas_rect) {
         return;
     }
     let Some(ptr) = ui
@@ -798,7 +798,10 @@ pub(super) fn handle_external_drops(
     let released = ui.input(|i| i.pointer.any_released());
 
     if let Some(asset_payload) = egui::DragAndDrop::payload::<DragAssetPayload>(ui.ctx()) {
-        if let Some(slot) = track_slots.iter().find(|s| s.rect.contains(ptr)) {
+        if let Some(slot) = track_slots
+            .iter()
+            .find(|s| s.rect.intersect(ctx.visible_canvas_rect).contains(ptr))
+        {
             let t_s = state.x_to_secs(ptr.x, canvas_left);
             let x = state.time_to_x(Time::from_secs_f64(t_s), canvas_left);
             painter.line_segment(
@@ -824,7 +827,9 @@ pub(super) fn handle_external_drops(
 
     if let Some(tr_payload) = egui::DragAndDrop::payload::<DragTransitionPayload>(ui.ctx()) {
         // Find nearest adjacent junction on hovered track
-        if let Some(slot) = track_slots.iter().find(|s| s.rect.contains(ptr))
+        if let Some(slot) = track_slots
+            .iter()
+            .find(|s| s.rect.intersect(ctx.visible_canvas_rect).contains(ptr))
             && let Some(trk) = project.timeline.find_track(slot.id)
         {
             let mut best: Option<(f32, usize, f32)> = None;
@@ -894,12 +899,255 @@ pub(super) fn handle_external_drops(
     }
 }
 
+pub(super) fn handle_caption_body_drag(
+    ui: &egui::Ui,
+    resp: &egui::Response,
+    cue: &kadr_core::CaptionCue,
+    x0: f32,
+    ctx: &TimelineCtx<'_>,
+    state: &mut TimelineViewState,
+    actions: &mut Vec<AppAction>,
+) {
+    if ctx.project.timeline.captions_locked {
+        return;
+    }
+    if resp.drag_started_by(PointerButton::Primary)
+        && state.pan_drag.is_none()
+        && state.hscroll_drag.is_none()
+    {
+        let grab_x = resp.interact_pointer_pos().map(|p| p.x).unwrap_or(x0);
+        actions.push(AppAction::SelectCaption(Some(cue.id)));
+        state.active_drag = Some(ActiveTimelineDrag::CaptionMove {
+            caption_id: cue.id,
+            orig_start: cue.start,
+            orig_end: cue.end,
+            grab_offset_secs: (grab_x - x0) / state.px_per_sec.max(1.0),
+            preview_start: cue.start,
+            preview_end: cue.end,
+            snap_secs: None,
+        });
+    }
+
+    let px_per_sec = state.px_per_sec;
+    let scroll_secs = state.scroll_secs;
+    if resp.dragged_by(PointerButton::Primary)
+        && let Some(ActiveTimelineDrag::CaptionMove {
+            caption_id,
+            orig_start,
+            orig_end,
+            grab_offset_secs,
+            preview_start,
+            preview_end,
+            snap_secs,
+        }) = &mut state.active_drag
+        && *caption_id == cue.id
+        && let Some(ptr) = ui.ctx().pointer_interact_pos()
+    {
+        let dur = *orig_end - *orig_start;
+        let raw_x_secs =
+            ((ptr.x - ctx.canvas_left) / px_per_sec.max(1.0) + scroll_secs).max(0.0) as f64;
+        let raw_start = (raw_x_secs - *grab_offset_secs as f64).max(0.0);
+        let disable_snap = ui.input(|i| i.modifiers.alt);
+        let (snapped_start, snap_line) = if disable_snap {
+            (raw_start, None)
+        } else {
+            let (ls, ll) = snap_time_inner(
+                raw_start,
+                ctx.playhead.as_secs_f64(),
+                ctx.project,
+                &[],
+                None,
+                Some(cue.id),
+                px_per_sec,
+            );
+            let raw_end = raw_start + dur.as_secs_f64();
+            let (rs, rl) = snap_time_inner(
+                raw_end,
+                ctx.playhead.as_secs_f64(),
+                ctx.project,
+                &[],
+                None,
+                Some(cue.id),
+                px_per_sec,
+            );
+            match (ll, rl) {
+                (Some(l), Some(r)) => {
+                    if (raw_start - l).abs() <= (raw_end - r).abs() {
+                        (ls, Some(l))
+                    } else if rs >= dur.as_secs_f64() {
+                        (rs - dur.as_secs_f64(), Some(r))
+                    } else {
+                        (0.0, None)
+                    }
+                }
+                (Some(l), None) => (ls, Some(l)),
+                (None, Some(r)) if rs >= dur.as_secs_f64() => (rs - dur.as_secs_f64(), Some(r)),
+                _ => (raw_start, None),
+            }
+        };
+        let next_start = Time::from_secs_f64(snapped_start.max(0.0));
+        *preview_start = next_start;
+        *preview_end = next_start.saturating_add(dur);
+        *snap_secs = snap_line;
+    }
+
+    if resp.drag_stopped_by(PointerButton::Primary) {
+        match state.active_drag.take() {
+            Some(ActiveTimelineDrag::CaptionMove {
+                caption_id,
+                orig_start,
+                orig_end,
+                preview_start,
+                preview_end,
+                ..
+            }) if caption_id == cue.id => {
+                if preview_start != orig_start || preview_end != orig_end {
+                    actions.push(AppAction::ExecuteCommand(Box::new(
+                        kadr_core::UpdateCaption::new(
+                            cue.id,
+                            preview_start,
+                            preview_end,
+                            cue.text.clone(),
+                        ),
+                    )));
+                }
+            }
+            other => state.active_drag = other,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn handle_caption_trim_drag(
+    ui: &egui::Ui,
+    resp: &egui::Response,
+    cue: &kadr_core::CaptionCue,
+    edge: TrimEdge,
+    ctx: &TimelineCtx<'_>,
+    state: &mut TimelineViewState,
+    actions: &mut Vec<AppAction>,
+) {
+    if ctx.project.timeline.captions_locked {
+        return;
+    }
+    const MIN_CAPTION_DUR_MS: i64 = 100;
+    if resp.drag_started_by(PointerButton::Primary)
+        && state.pan_drag.is_none()
+        && state.hscroll_drag.is_none()
+    {
+        actions.push(AppAction::SelectCaption(Some(cue.id)));
+        state.active_drag = Some(ActiveTimelineDrag::CaptionTrim {
+            caption_id: cue.id,
+            edge,
+            orig_start: cue.start,
+            orig_end: cue.end,
+            preview_start: cue.start,
+            preview_end: cue.end,
+            snap_secs: None,
+        });
+    }
+
+    let px_per_sec = state.px_per_sec;
+    let scroll_secs = state.scroll_secs;
+    if resp.dragged_by(PointerButton::Primary)
+        && let Some(ActiveTimelineDrag::CaptionTrim {
+            caption_id,
+            edge: drag_edge,
+            orig_start,
+            orig_end,
+            preview_start,
+            preview_end,
+            snap_secs,
+        }) = &mut state.active_drag
+        && *caption_id == cue.id
+        && *drag_edge == edge
+        && let Some(ptr) = ui.ctx().pointer_interact_pos()
+    {
+        let raw_s = ((ptr.x - ctx.canvas_left) / px_per_sec.max(1.0) + scroll_secs).max(0.0) as f64;
+        let disable_snap = ui.input(|i| i.modifiers.alt);
+        let (snapped_s, snap_line) = if disable_snap {
+            (raw_s, None)
+        } else {
+            snap_time_inner(
+                raw_s,
+                ctx.playhead.as_secs_f64(),
+                ctx.project,
+                &[],
+                None,
+                Some(cue.id),
+                px_per_sec,
+            )
+        };
+        let min_dur = Time::from_millis(MIN_CAPTION_DUR_MS);
+        let t = Time::from_secs_f64(snapped_s.max(0.0));
+        match edge {
+            TrimEdge::Left => {
+                let max_start = orig_end.saturating_sub(min_dur).max(Time::ZERO);
+                *preview_start = t.min(max_start);
+                *preview_end = *orig_end;
+            }
+            TrimEdge::Right => {
+                let min_end = orig_start.saturating_add(min_dur);
+                *preview_start = *orig_start;
+                *preview_end = t.max(min_end);
+            }
+        }
+        *snap_secs = snap_line;
+    }
+
+    if resp.drag_stopped_by(PointerButton::Primary) {
+        match state.active_drag.take() {
+            Some(ActiveTimelineDrag::CaptionTrim {
+                caption_id,
+                edge: drag_edge,
+                orig_start,
+                orig_end,
+                preview_start,
+                preview_end,
+                ..
+            }) if caption_id == cue.id && drag_edge == edge => {
+                if preview_start != orig_start || preview_end != orig_end {
+                    actions.push(AppAction::ExecuteCommand(Box::new(
+                        kadr_core::UpdateCaption::new(
+                            cue.id,
+                            preview_start,
+                            preview_end,
+                            cue.text.clone(),
+                        ),
+                    )));
+                }
+            }
+            other => state.active_drag = other,
+        }
+    }
+}
+
 pub(super) fn snap_time(
     candidate_secs: f64,
     playhead_secs: f64,
     project: &Project,
     exclude_clips: &[ClipId],
     exclude_link: Option<kadr_core::LinkId>,
+    px_per_sec: f32,
+) -> (f64, Option<f64>) {
+    snap_time_inner(
+        candidate_secs,
+        playhead_secs,
+        project,
+        exclude_clips,
+        exclude_link,
+        None,
+        px_per_sec,
+    )
+}
+
+fn snap_time_inner(
+    candidate_secs: f64,
+    playhead_secs: f64,
+    project: &Project,
+    exclude_clips: &[ClipId],
+    exclude_link: Option<kadr_core::LinkId>,
+    exclude_caption: Option<kadr_core::CaptionId>,
     px_per_sec: f32,
 ) -> (f64, Option<f64>) {
     let thresh = (8.0 / px_per_sec.max(1.0)) as f64;
@@ -925,13 +1173,15 @@ pub(super) fn snap_time(
         }
         check(mt.as_secs_f64());
     }
-    // Snap to caption cue boundaries
-    for cue in &project.timeline.captions {
-        if cue.start.0 < 0 || cue.end <= cue.start {
-            continue;
+    // Snap to visible caption cue boundaries
+    if !project.timeline.captions_hidden {
+        for cue in &project.timeline.captions {
+            if Some(cue.id) == exclude_caption || cue.start.0 < 0 || cue.end <= cue.start {
+                continue;
+            }
+            check(cue.start.as_secs_f64());
+            check(cue.end.as_secs_f64());
         }
-        check(cue.start.as_secs_f64());
-        check(cue.end.as_secs_f64());
     }
     let win_t0 = Time::from_secs_f64((candidate_secs - thresh).max(0.0));
     let win_t1 = Time::from_secs_f64(candidate_secs + thresh + 1e-6);

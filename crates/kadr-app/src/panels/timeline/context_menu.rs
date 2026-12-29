@@ -328,6 +328,7 @@ pub(super) fn show_transition_context_menu(
 pub(super) fn show_empty_canvas_context_menu(
     bg_resp: &egui::Response,
     rmb_time: Time,
+    captions_locked: bool,
     lang: Language,
     actions: &mut Vec<AppAction>,
 ) {
@@ -354,6 +355,23 @@ pub(super) fn show_empty_canvas_context_menu(
             .clicked()
         {
             actions.push(AppAction::AddTitlePreset(TitlePreset::LowerThird));
+            ui.close();
+        }
+        if !captions_locked
+            && ui
+                .button(lang.t("Add Caption Here", "Добавить субтитр здесь"))
+                .clicked()
+        {
+            let cue = kadr_core::CaptionCue::new(
+                rmb_time,
+                rmb_time + Time::from_secs_f64(2.0),
+                lang.t("New caption", "Новый субтитр"),
+            );
+            let cid = cue.id;
+            actions.push(AppAction::ExecuteCommand(Box::new(
+                kadr_core::AddCaption::new(cue),
+            )));
+            actions.push(AppAction::SelectCaption(Some(cid)));
             ui.close();
         }
     });

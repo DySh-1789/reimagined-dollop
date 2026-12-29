@@ -1,9 +1,11 @@
+mod caption_burnin;
+
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use kadr_audio::render_timeline_audio_block_streaming;
 use kadr_core::{
-    ActiveVideoSource, BlendMode, ClipEffectsParams, ClipId, MediaId, Project, Rational,
-    SequenceSettings, TICKS_PER_SECOND, Time, TransitionKind, VideoFrame,
-    is_opaque_fullscreen_geometry,
+    ActiveVideoSource, BlendMode, CaptionCue, CaptionStyle, ClipEffectsParams, ClipId, MediaId,
+    Project, Rational, SequenceSettings, TICKS_PER_SECOND, Time, TransitionKind, VideoFrame,
+    caption_active_word_index, caption_pop_scale, is_opaque_fullscreen_geometry,
 };
 use kadr_media::{
     ExportCodecConfig, MediaError, Mp4Encoder, PtsIndex, StreamingAudioDecoder, VideoDecoder,
@@ -292,6 +294,9 @@ pub struct ExportSettings {
     pub export_srt_sidecar: bool,
     /// When `true` and the timeline has captions, write an adjacent `<output>.ass` sidecar file.
     pub export_ass_sidecar: bool,
+    /// When `true` and the timeline has visible captions, composite the active `CaptionStyle`
+    /// directly onto exported video frames before encoding.
+    pub burn_in_captions: bool,
     /// When `true`, export 16-bit stereo PCM WAV directly without video rendering/encoding.
     pub audio_only_wav: bool,
 }
@@ -315,6 +320,7 @@ impl Default for ExportSettings {
             force_cpu_yuv_readback: false,
             export_srt_sidecar: false,
             export_ass_sidecar: false,
+            burn_in_captions: false,
             audio_only_wav: false,
         }
     }
@@ -344,6 +350,7 @@ impl ExportSettings {
             force_cpu_yuv_readback: false,
             export_srt_sidecar: false,
             export_ass_sidecar: false,
+            burn_in_captions: false,
             audio_only_wav: false,
         }
     }
@@ -634,10 +641,14 @@ fn samples_to_time_ceil(samples: u64, sample_rate: u32) -> Time {
 /// with no transitions or title overlays whose source stream matches the target export dimensions
 /// and frame rate — establishing eligibility for future GOP smart-pass-through.
 pub fn is_passthrough_eligible(project: &Project, settings: &ExportSettings) -> bool {
+    let burn_in_active = settings.burn_in_captions
+        && !project.timeline.captions_hidden
+        && !project.timeline.captions.is_empty();
     if settings.audio_only_wav
         || settings.fps.num <= 0
         || settings.fps.den <= 0
         || !project.timeline.titles.is_empty()
+        || burn_in_active
     {
         return false;
     }
@@ -1445,7 +1456,10 @@ fn hash_effects<H: Hasher>(fx: &ClipEffectsParams, state: &mut H) {
     fx.blend_mode.hash(state);
 }
 
-fn compute_frame_fingerprint(owned_layers: &[DecodedLayerMeta]) -> (FrameFingerprint, u64) {
+fn compute_frame_fingerprint(
+    owned_layers: &[DecodedLayerMeta],
+    caption_overlay: Option<(&CaptionCue, CaptionStyle, Time)>,
+) -> (FrameFingerprint, u64) {
     let mut hasher = DefaultHasher::new();
     let mut clip_set_hasher = DefaultHasher::new();
     owned_layers.len().hash(&mut hasher);
@@ -1517,6 +1531,30 @@ fn compute_frame_fingerprint(owned_layers: &[DecodedLayerMeta]) -> (FrameFingerp
                 kind.hash(&mut hasher);
             }
         }
+    }
+
+    if let Some((cue, style, t)) = caption_overlay {
+        1u8.hash(&mut hasher);
+        cue.id.hash(&mut hasher);
+        cue.text.hash(&mut hasher);
+        std::mem::discriminant(&style).hash(&mut hasher);
+        match style {
+            CaptionStyle::Classic => {}
+            CaptionStyle::ShortsPop => {
+                let pop_q = (caption_pop_scale(cue, t) * 1000.0).round() as i32;
+                pop_q.hash(&mut hasher);
+            }
+            CaptionStyle::KaraokeHighlight => {
+                caption_active_word_index(cue, t).hash(&mut hasher);
+                let pop_q = (caption_pop_scale(cue, t) * 1000.0).round() as i32;
+                pop_q.hash(&mut hasher);
+            }
+            CaptionStyle::BoldBox => {
+                caption_active_word_index(cue, t).hash(&mut hasher);
+            }
+        }
+    } else {
+        0u8.hash(&mut hasher);
     }
 
     (FrameFingerprint(hasher.finish()), clip_set_hasher.finish())
@@ -1719,16 +1757,77 @@ impl<'a> FrameEmitter<'a> {
     }
 }
 
-fn write_caption_sidecars(project: &Project, settings: &ExportSettings) -> Result<(), ExportError> {
-    if project.timeline.captions.is_empty() {
-        return Ok(());
+struct StagedCaptionSidecars {
+    entries: Vec<(&'static str, PathBuf, PathBuf, TempFileGuard)>,
+}
+
+impl StagedCaptionSidecars {
+    fn commit(self) -> Result<(), ExportError> {
+        let mut committed: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
+        for (kind, dst, tmp, mut guard) in self.entries {
+            let backup = if dst.exists() {
+                let bak = temp_export_path(&dst);
+                if let Err(e) = rename_with_retry(&dst, &bak) {
+                    tracing::error!(
+                        "failed to stage backup of existing {kind} sidecar {}: {e}",
+                        dst.display()
+                    );
+                    rollback_sidecars(committed);
+                    return Err(ExportError::Io(e));
+                }
+                Some(bak)
+            } else {
+                None
+            };
+
+            if let Err(e) = rename_with_retry(&tmp, &dst) {
+                tracing::error!("failed to commit {kind} sidecar to {}: {e}", dst.display());
+                if let Some(bak) = backup {
+                    let _ = rename_with_retry(&bak, &dst);
+                }
+                rollback_sidecars(committed);
+                return Err(ExportError::Io(e));
+            }
+            guard.disarm();
+            committed.push((dst, backup));
+        }
+
+        for (_, backup) in committed {
+            if let Some(bak) = backup {
+                let _ = std::fs::remove_file(&bak);
+            }
+        }
+        Ok(())
     }
-    let mut staged: Vec<(&'static str, PathBuf, PathBuf, TempFileGuard)> = Vec::new();
+}
+
+fn rollback_sidecars(committed: Vec<(PathBuf, Option<PathBuf>)>) {
+    for (dst, backup) in committed.into_iter().rev() {
+        match backup {
+            Some(bak) => {
+                let _ = std::fs::remove_file(&dst);
+                let _ = rename_with_retry(&bak, &dst);
+            }
+            None => {
+                let _ = std::fs::remove_file(&dst);
+            }
+        }
+    }
+}
+
+fn stage_caption_sidecars(
+    project: &Project,
+    settings: &ExportSettings,
+) -> Result<StagedCaptionSidecars, ExportError> {
+    let mut entries = Vec::new();
+    if project.timeline.captions.is_empty() {
+        return Ok(StagedCaptionSidecars { entries });
+    }
     if settings.export_srt_sidecar {
         let srt_path = settings.output_path.with_extension("srt");
         let srt_text = kadr_core::format_srt(&project.timeline.captions);
         match stage_temp_file_synced(&srt_path, srt_text.as_bytes()) {
-            Ok((tmp, guard)) => staged.push(("SRT", srt_path, tmp, guard)),
+            Ok((tmp, guard)) => entries.push(("SRT", srt_path, tmp, guard)),
             Err(e) => {
                 tracing::error!(
                     "failed to stage SRT sidecar for {}: {e}",
@@ -1740,10 +1839,14 @@ fn write_caption_sidecars(project: &Project, settings: &ExportSettings) -> Resul
     }
     if settings.export_ass_sidecar {
         let ass_path = settings.output_path.with_extension("ass");
-        let ass_text =
-            kadr_core::format_ass(&project.timeline.captions, settings.width, settings.height);
+        let ass_text = kadr_core::format_ass_styled(
+            &project.timeline.captions,
+            settings.width,
+            settings.height,
+            project.timeline.caption_style,
+        );
         match stage_temp_file_synced(&ass_path, ass_text.as_bytes()) {
-            Ok((tmp, guard)) => staged.push(("ASS", ass_path, tmp, guard)),
+            Ok((tmp, guard)) => entries.push(("ASS", ass_path, tmp, guard)),
             Err(e) => {
                 tracing::error!(
                     "failed to stage ASS sidecar for {}: {e}",
@@ -1753,23 +1856,7 @@ fn write_caption_sidecars(project: &Project, settings: &ExportSettings) -> Resul
             }
         }
     }
-
-    let mut newly_created: Vec<PathBuf> = Vec::new();
-    for (kind, dst, tmp, mut guard) in staged {
-        let existed = dst.exists();
-        if let Err(e) = rename_with_retry(&tmp, &dst) {
-            tracing::error!("failed to commit {kind} sidecar to {}: {e}", dst.display());
-            for created in newly_created.drain(..) {
-                let _ = std::fs::remove_file(&created);
-            }
-            return Err(ExportError::Io(e));
-        }
-        guard.disarm();
-        if !existed {
-            newly_created.push(dst);
-        }
-    }
-    Ok(())
+    Ok(StagedCaptionSidecars { entries })
 }
 
 fn build_wav_header(sample_rate: u32, data_bytes: u32) -> Result<[u8; 44], ExportError> {
@@ -1948,13 +2035,10 @@ fn export_audio_only_wav(
     if cancel.load(Ordering::Acquire) {
         return Err(ExportError::Cancelled);
     }
-
-    if cancel.load(Ordering::Acquire) {
-        return Err(ExportError::Cancelled);
-    }
+    let staged_sidecars = stage_caption_sidecars(project, settings)?;
     rename_with_retry(&temp_path, &settings.output_path)?;
     temp_guard.disarm();
-    write_caption_sidecars(project, settings)?;
+    staged_sidecars.commit()?;
     send_progress(total_samples, 1.0, 0.0, true);
     Ok(())
 }
@@ -2008,9 +2092,13 @@ fn export_project_sync_inner(
     };
     let mut compositor =
         Compositor::new_with_precision(gpu.clone(), settings.width, settings.height, precision);
+    let burn_in_active = settings.burn_in_captions
+        && !project.timeline.captions_hidden
+        && !project.timeline.captions.is_empty();
+    let mut caption_rasterizer = burn_in_active.then(caption_burnin::CaptionRasterizer::new);
     let mut yuv_rb = YuvReadbackGuard::new(
         &gpu,
-        if settings.force_cpu_yuv_readback {
+        if settings.force_cpu_yuv_readback || burn_in_active {
             None
         } else {
             YuvReadback::try_new(&gpu.device)
@@ -2018,7 +2106,7 @@ fn export_project_sync_inner(
     );
     let mut rgba_rb = RgbaReadback::new();
     let mut rgba_buf: Vec<u8> = Vec::new();
-    if yuv_rb.is_none() && !settings.force_cpu_yuv_readback {
+    if yuv_rb.is_none() && !settings.force_cpu_yuv_readback && !burn_in_active {
         tracing::warn!(
             "GPU adapter lacks compute storage buffer limits for YuvReadback; falling back to RGBA8 readback + CPU YUV420P conversion"
         );
@@ -2045,12 +2133,13 @@ fn export_project_sync_inner(
     let mut encoder = Mp4Encoder::create(&temp_path, &codec_cfg)?;
     let opened_encoder = encoder.encoder_name().to_string();
     tracing::info!(
-        "starting export {}x{}@{} using {} (hw_decode={})",
+        "starting export {}x{}@{} using {} (hw_decode={}, burn_in_captions={})",
         settings.width,
         settings.height,
         settings.fps.as_f64(),
         opened_encoder,
         settings.hw_decode,
+        burn_in_active,
     );
 
     let lifetimes = ExportLifetimes::compute(project);
@@ -2103,7 +2192,13 @@ fn export_project_sync_inner(
             cancel,
             &mut owned_layers,
         )?;
-        let (fp, clip_set_sig) = compute_frame_fingerprint(&owned_layers);
+        let active_caption = if burn_in_active {
+            project.timeline.caption_at(t)
+        } else {
+            None
+        };
+        let caption_overlay = active_caption.map(|c| (c, project.timeline.caption_style, t));
+        let (fp, clip_set_sig) = compute_frame_fingerprint(&owned_layers, caption_overlay);
 
         let mut reused_cached = false;
         if last_submitted_fp == Some(fp) {
@@ -2145,6 +2240,17 @@ fn export_project_sync_inner(
                 let (tex, _) =
                     compositor.render_to_preview(settings.width, settings.height, &render_layers);
                 rgba_rb.readback_into(&gpu, tex, settings.width, settings.height, &mut rgba_buf)?;
+                if let (Some(rasterizer), Some(cue)) = (caption_rasterizer.as_mut(), active_caption)
+                {
+                    rasterizer.draw_caption_on_rgba(
+                        &mut rgba_buf,
+                        settings.width,
+                        settings.height,
+                        cue,
+                        project.timeline.caption_style,
+                        t,
+                    );
+                }
                 rgba8_to_yuv420p_bt709(&rgba_buf, settings.width, settings.height, &mut yuv_planes);
                 emitter.emit_frame(frame_idx as i64, &yuv_planes, &mut encoder, &mut media_pool)?;
                 last_submitted_fp = Some(fp);
@@ -2190,9 +2296,10 @@ fn export_project_sync_inner(
     if cancel.load(Ordering::Acquire) {
         return Err(ExportError::Cancelled);
     }
+    let staged_sidecars = stage_caption_sidecars(project, settings)?;
     rename_with_retry(&temp_path, &settings.output_path)?;
     temp_guard.disarm();
-    write_caption_sidecars(project, settings)?;
+    staged_sidecars.commit()?;
     emitter.send_progress(total_frames, 1.0, 0.0, true);
     Ok(())
 }
@@ -2386,6 +2493,107 @@ mod tests {
         assert!(loaded.is_chunk_completed(0));
         assert!(!loaded.is_chunk_completed(1));
         assert!(loaded.is_chunk_completed(2));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn caption_burnin_rasterizes_all_styles_and_advances_active_word() {
+        let mut rasterizer = caption_burnin::CaptionRasterizer::new();
+        let cue = CaptionCue::with_words(
+            Time::from_secs_f64(0.0),
+            Time::from_secs_f64(2.0),
+            "Привет мир!\nSecond line",
+            vec![
+                kadr_core::CaptionWord {
+                    text: "Привет".into(),
+                    start: Time::from_secs_f64(0.0),
+                    end: Time::from_secs_f64(0.8),
+                },
+                kadr_core::CaptionWord {
+                    text: "мир!".into(),
+                    start: Time::from_secs_f64(0.8),
+                    end: Time::from_secs_f64(1.4),
+                },
+                kadr_core::CaptionWord {
+                    text: "Second".into(),
+                    start: Time::from_secs_f64(1.4),
+                    end: Time::from_secs_f64(1.7),
+                },
+                kadr_core::CaptionWord {
+                    text: "line".into(),
+                    start: Time::from_secs_f64(1.7),
+                    end: Time::from_secs_f64(2.0),
+                },
+            ],
+        );
+
+        let (w, h) = (640u32, 360u32);
+        for &style in CaptionStyle::ALL {
+            let mut frame_t0 = vec![0u8; (w * h * 4) as usize];
+            rasterizer.draw_caption_on_rgba(
+                &mut frame_t0,
+                w,
+                h,
+                &cue,
+                style,
+                Time::from_secs_f64(0.1),
+            );
+            assert!(
+                frame_t0.iter().any(|&b| b != 0),
+                "style {style:?} must paint visible pixels"
+            );
+
+            if matches!(
+                style,
+                CaptionStyle::KaraokeHighlight | CaptionStyle::BoldBox
+            ) {
+                let mut frame_t1 = vec![0u8; (w * h * 4) as usize];
+                rasterizer.draw_caption_on_rgba(
+                    &mut frame_t1,
+                    w,
+                    h,
+                    &cue,
+                    style,
+                    Time::from_secs_f64(1.0),
+                );
+                assert_ne!(
+                    frame_t0, frame_t1,
+                    "style {style:?} should highlight different words at t=0.1s vs t=1.0s"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn styled_ass_sidecar_uses_project_caption_style() {
+        let dir = std::env::temp_dir().join(format!(
+            "kadr_styled_ass_{}_{}",
+            std::process::id(),
+            EXPORT_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out_wav = dir.join("out.wav");
+
+        let mut proj = Project::new("styled_ass");
+        proj.timeline.caption_style = CaptionStyle::KaraokeHighlight;
+        proj.timeline.captions.push(CaptionCue::new(
+            Time::ZERO,
+            Time::from_secs_f64(2.0),
+            "Hello karaoke",
+        ));
+
+        let mut settings = ExportSettings::from_project(&proj, out_wav.clone());
+        ExportPreset::AudioOnlyWav.apply(&mut settings);
+        settings.export_ass_sidecar = true;
+        settings.export_srt_sidecar = true;
+
+        let cancel = AtomicBool::new(false);
+        export_project_sync(&proj, &settings, &cancel, None).unwrap();
+
+        let ass = std::fs::read_to_string(out_wav.with_extension("ass")).unwrap();
+        assert!(ass.contains("\\kf"), "expected karaoke ASS tags in: {ass}");
+        assert!(out_wav.with_extension("srt").is_file());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -25,24 +25,57 @@ pub struct W {
 /// The model's end-of-utterance token (v5.6): not text.
 pub const EOU_TOKEN: u32 = 12;
 
+fn should_split_after_punct(prev: &str, next: &str) -> bool {
+    let next_clean = next.trim_start_matches('▁');
+    let Some(first_next) = next_clean.chars().next() else {
+        return false;
+    };
+    if !first_next.is_alphabetic() && !first_next.is_ascii_digit() {
+        return false;
+    }
+    let mut prev_chars = prev.chars().rev();
+    let Some(last_prev) = prev_chars.next() else {
+        return false;
+    };
+    let before_last = prev_chars.next();
+    match last_prev {
+        ',' | ';' | ':' | '!' | '?' | '…' => {
+            // Keep formatted numbers/times like "1,000" or "12:30" glued.
+            !(first_next.is_ascii_digit() && before_last.is_some_and(|c| c.is_ascii_digit()))
+        }
+        '.' => {
+            // Keep decimal numbers ("3.14", "0.9.5") glued, but split glued words ("папку.getHub").
+            first_next.is_alphabetic()
+        }
+        _ => false,
+    }
+}
+
 /// Pieces -> words; "▁" starts a word, punctuation sticks to the word before. `t0`: time of frame 0 (s).
 pub fn words(pieces: &[String], tk: &[Token], t0: f64) -> Vec<W> {
     let mut out: Vec<W> = Vec::new();
     for k in tk.iter().filter(|k| k.id != EOU_TOKEN) {
         let p = pieces.get(k.id as usize).map_or("", |s| s.as_str());
         let t = t0 + k.frame as f64 * 0.04;
+        let starts_new = p.starts_with('▁')
+            || out
+                .last()
+                .is_some_and(|last| should_split_after_punct(&last.w, p));
+        let clean = p.replace('▁', "");
         match out.last_mut() {
-            Some(last) if !p.starts_with('▁') => {
-                last.ts.push((last.w.len(), t));
-                last.w.push_str(p);
+            Some(last) if !starts_new => {
+                if !clean.is_empty() {
+                    last.ts.push((last.w.len(), t));
+                    last.w.push_str(&clean);
+                }
                 last.te = t;
-                if p.chars().any(char::is_alphanumeric) {
+                if clean.chars().any(char::is_alphanumeric) {
                     last.tw = t;
                 }
                 last.lp = k.logp;
             }
             _ => out.push(W {
-                w: p.replace('▁', ""),
+                w: clean,
                 t,
                 te: t,
                 tw: t,
@@ -277,7 +310,7 @@ const LAG: f64 = 0.32;
 /// Ends a sentence: . ? ! … (Khmer ។, Persian ؟) or one of the language's own ends from the model file
 /// ("lang.K.ends", Chinese 。？！), optionally followed by a closing quote.
 pub fn is_end(w: &str, lang: &LangInfo) -> bool {
-    let w = w.strip_suffix(['"', '»']).unwrap_or(w);
+    let w = w.trim_end_matches(['"', '»', '”', '’', '\'', ')', ']']);
     w.ends_with(['.', '?', '!', '…', '។', '؟'])
         || w.chars().next_back().is_some_and(|c| lang.ends.contains(c))
 }
@@ -357,8 +390,9 @@ pub fn balance_quotes(ws: Vec<W>) -> Vec<W> {
         .collect();
     let mut open = Vec::new();
     for (i, w) in out.iter_mut().enumerate() {
-        let mut t = String::new();
-        for c in w.w.chars() {
+        let mut t = String::with_capacity(w.w.len());
+        let mut removed_spans: Vec<(usize, usize)> = Vec::new();
+        for (byte_idx, c) in w.w.char_indices() {
             match c {
                 '«' => {
                     open.push(i);
@@ -367,16 +401,36 @@ pub fn balance_quotes(ws: Vec<W>) -> Vec<W> {
                 '»' => {
                     if open.pop().is_some() {
                         t.push(c);
+                    } else {
+                        removed_spans.push((byte_idx, c.len_utf8()));
                     }
                 }
                 c => t.push(c),
+            }
+        }
+        if !removed_spans.is_empty() {
+            for (off, _) in &mut w.ts {
+                let shift: usize = removed_spans
+                    .iter()
+                    .filter(|&&(pos, _)| pos < *off)
+                    .map(|&(_, len)| len)
+                    .sum();
+                *off = off.saturating_sub(shift).min(t.len());
             }
         }
         w.w = t;
     }
     for i in open {
         if let Some(k) = out[i].w.rfind('«') {
-            out[i].w.replace_range(k..k + '«'.len_utf8(), "");
+            let len = '«'.len_utf8();
+            out[i].w.replace_range(k..k + len, "");
+            let new_len = out[i].w.len();
+            for (off, _) in &mut out[i].ts {
+                if *off > k {
+                    *off = off.saturating_sub(len);
+                }
+                *off = (*off).min(new_len);
+            }
         }
     }
     out.retain(|w| !w.w.is_empty());
@@ -412,11 +466,46 @@ mod tests {
     }
 
     #[test]
+    fn words_split_after_punctuation_and_preserve_numbers() {
+        let pieces: Vec<String> = [
+            "▁что,",
+            "в",
+            "▁папку.",
+            "getHub",
+            "▁3.",
+            "14",
+            "▁да...",
+            "▁мир",
+        ]
+        .iter()
+        .map(|s| (*s).into())
+        .collect();
+        let tk: Vec<Token> = (0..pieces.len())
+            .map(|i| Token {
+                id: i as u32,
+                frame: i as u32 * 5,
+                logp: -0.1,
+            })
+            .collect();
+        let got: Vec<String> = words(&pieces, &tk, 0.0).into_iter().map(|w| w.w).collect();
+        assert_eq!(
+            got,
+            vec!["что,", "в", "папку.", "getHub", "3.14", "да...", "мир"]
+        );
+    }
+
+    #[test]
     fn caps() {
         assert_eq!(cap("20th"), "20th");
         assert_eq!(cap("«привет»"), "«Привет»");
         let ru = LangInfo::new("ru");
-        assert!(is_end("конец.»", &ru) && is_end("да?", &ru) && !is_end("так,", &ru));
+        assert!(
+            is_end("конец.»", &ru)
+                && is_end("конец.”", &ru)
+                && is_end("конец.)", &ru)
+                && is_end("да?", &ru)
+                && !is_end("так,", &ru)
+        );
         let mut zh = LangInfo::new("zh");
         zh.ends = "。？！".into();
         zh.trim = "，、；：".into();

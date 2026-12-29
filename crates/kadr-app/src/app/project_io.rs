@@ -65,6 +65,7 @@ impl KadrApp {
         self.primary_selected = None;
         self.selected_transition = None;
         self.selected_title = None;
+        self.selected_caption = None;
         self.clipboard.clear();
         self.attr_clipboard = None;
         self.dialogs.marker_edit = None;

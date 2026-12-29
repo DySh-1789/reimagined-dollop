@@ -246,7 +246,7 @@ pub fn show(
     show_rule_of_thirds: &mut bool,
     scopes_open: bool,
     gizmo_state: &mut PreviewGizmoState,
-    active_caption: Option<&str>,
+    active_caption: Option<&CaptionCue>,
     lang: Language,
     actions: &mut Vec<AppAction>,
 ) -> (u32, u32) {
@@ -536,16 +536,28 @@ pub fn show(
             }
         }
 
-        if let Some(caption_text) = active_caption {
-            let active_cue = project.timeline.caption_cue_at(playhead);
+        if let Some(active_cue) = active_caption {
             let style = project.timeline.caption_style;
             draw_caption_overlay(
                 &clipped_painter,
                 video_rect,
-                caption_text,
+                seq_w,
+                seq_h,
                 active_cue,
                 style,
                 playhead,
+            );
+        }
+
+        // Re-draw selected title outline above captions so title handles remain clearly visible
+        if let Some(sel_tid) = gizmo_state.selected_title_hint
+            && let Some((_, title_rect)) = drawn_titles.iter().find(|(t, _)| t.id == sel_tid)
+        {
+            clipped_painter.rect_stroke(
+                title_rect.expand(2.0),
+                CornerRadius::same(4),
+                Stroke::new(1.5, theme::ACCENT_PURPLE),
+                egui::StrokeKind::Outside,
             );
         }
 
@@ -577,10 +589,11 @@ pub fn show(
                 Color32::WHITE,
             );
         }
+        let is_playing = matches!(playback.state(), PlaybackState::Playing { .. });
         let allow_clip_gizmo_interact = !title_consumed_pointer
             && gizmo_state.dragging_title.is_none()
             && gizmo_state.editing_title_id.is_none();
-        if *show_gizmos {
+        if *show_gizmos && !is_playing {
             handle_and_draw_gizmo(
                 ui,
                 &overlay_painter,
@@ -1002,6 +1015,7 @@ fn draw_rule_of_thirds(painter: &egui::Painter, rect: Rect) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_outlined_caption_word(
     painter: &egui::Painter,
     pos: Pos2,
@@ -1010,8 +1024,10 @@ fn draw_outlined_caption_word(
     text_color: Color32,
     outline_px: f32,
     bold: bool,
+    precomputed_galley: Option<std::sync::Arc<egui::Galley>>,
 ) {
     let outline_col = Color32::from_rgba_unmultiplied(0, 0, 0, 240);
+    let bold_dx = (font.size * 0.045).clamp(0.6, 2.2);
     if outline_px >= 0.4 {
         let diag = outline_px * std::f32::consts::FRAC_1_SQRT_2;
         let outline_galley = painter.layout_no_wrap(text.to_string(), font.clone(), outline_col);
@@ -1028,81 +1044,115 @@ fn draw_outlined_caption_word(
             painter.galley(pos + Vec2::new(ox, oy), outline_galley.clone(), outline_col);
         }
     }
-    let galley = painter.layout_no_wrap(text.to_string(), font, text_color);
+    let galley = precomputed_galley
+        .unwrap_or_else(|| painter.layout_no_wrap(text.to_string(), font, text_color));
     if bold {
-        painter.galley(pos + Vec2::new(0.8, 0.0), galley.clone(), text_color);
+        painter.galley(pos + Vec2::new(bold_dx, 0.0), galley.clone(), text_color);
     }
     painter.galley(pos, galley, text_color);
 }
 
 struct MeasuredCaptionWord {
     text: String,
-    font: FontId,
-    size: Vec2,
-    box_w: f32,
+    base_size: Vec2,
+    galley: std::sync::Arc<egui::Galley>,
     is_active: bool,
 }
 
-fn wrap_caption_words(
-    words: Vec<MeasuredCaptionWord>,
+fn split_trailing_punct(word: &str) -> (&str, &str) {
+    let core = word.trim_end_matches([
+        '.', ',', '!', '?', ';', ':', '…', '»', '”', '’', '"', '\'', ')', ']', '}',
+    ]);
+    if core.is_empty() {
+        (word, "")
+    } else {
+        (core, &word[core.len()..])
+    }
+}
+
+fn wrap_caption_paragraphs(
+    paragraphs: Vec<Vec<MeasuredCaptionWord>>,
     space_w: f32,
     max_line_w: f32,
 ) -> Vec<(Vec<MeasuredCaptionWord>, f32, f32)> {
     let mut lines: Vec<(Vec<MeasuredCaptionWord>, f32, f32)> = Vec::new();
-    let mut cur_line: Vec<MeasuredCaptionWord> = Vec::new();
-    let mut cur_w = 0.0_f32;
-    let mut cur_h = 0.0_f32;
+    for words in paragraphs {
+        let mut cur_line: Vec<MeasuredCaptionWord> = Vec::new();
+        let mut cur_w = 0.0_f32;
+        let mut cur_h = 0.0_f32;
 
-    for word in words {
-        let add_w = if cur_line.is_empty() {
-            word.box_w
-        } else {
-            space_w + word.box_w
-        };
-        if !cur_line.is_empty() && cur_w + add_w > max_line_w {
-            lines.push((std::mem::take(&mut cur_line), cur_w, cur_h));
-            cur_w = word.box_w;
-            cur_h = word.size.y;
-            cur_line.push(word);
-        } else {
-            cur_w += add_w;
-            cur_h = cur_h.max(word.size.y);
-            cur_line.push(word);
+        for word in words {
+            let add_w = if cur_line.is_empty() {
+                word.base_size.x
+            } else {
+                space_w + word.base_size.x
+            };
+            if !cur_line.is_empty() && cur_w + add_w > max_line_w {
+                lines.push((std::mem::take(&mut cur_line), cur_w, cur_h));
+                cur_w = word.base_size.x;
+                cur_h = word.base_size.y;
+                cur_line.push(word);
+            } else {
+                cur_w += add_w;
+                cur_h = cur_h.max(word.base_size.y);
+                cur_line.push(word);
+            }
         }
-    }
-    if !cur_line.is_empty() {
-        lines.push((cur_line, cur_w, cur_h));
+        if !cur_line.is_empty() {
+            lines.push((cur_line, cur_w, cur_h));
+        }
     }
     lines
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_caption_overlay(
     painter: &egui::Painter,
     video_rect: Rect,
-    text: &str,
-    active_cue: Option<&CaptionCue>,
+    seq_w: f32,
+    seq_h: f32,
+    active_cue: &CaptionCue,
     style: CaptionStyle,
     playhead: Time,
 ) {
-    let trimmed = text.trim();
+    let trimmed = active_cue.text.trim();
     if trimmed.is_empty() || !video_rect.is_positive() {
         return;
     }
 
+    // Sequence-aware vertical reference: prevents oversized text on 9:16 portrait or ultra-narrow viewports.
+    let aspect = (seq_w / seq_h.max(1.0)).clamp(0.4, 3.0);
+    let eff_h = if aspect < 1.0 {
+        video_rect.height().min(video_rect.width() * 1.45)
+    } else {
+        video_rect.height()
+    };
+
     match style {
         CaptionStyle::Classic => {
             let pad = Vec2::new(12.0, 6.0);
-            let font_size = (video_rect.height() * 0.048).clamp(13.0, 26.0);
-            let max_inner_w = (video_rect.width() - pad.x * 2.0).max(1.0);
+            let mut font_size = (eff_h * 0.048).clamp(12.0, 26.0);
+            let max_inner_w = (video_rect.width() - pad.x * 2.0 - 8.0).max(1.0);
             let wrap_width = (video_rect.width() * 0.85).clamp(1.0, max_inner_w);
-            let galley = painter.layout(
+            let mut galley = painter.layout(
                 trimmed.to_string(),
                 FontId::proportional(font_size),
                 Color32::WHITE,
                 wrap_width,
             );
+            let max_box_h = (video_rect.height() - 12.0).max(20.0);
+            if galley.size().y + pad.y * 2.0 > max_box_h {
+                let scale = ((max_box_h - pad.y * 2.0) / galley.size().y.max(1.0)).clamp(0.5, 1.0);
+                font_size = (font_size * scale).max(10.0);
+                galley = painter.layout(
+                    trimmed.to_string(),
+                    FontId::proportional(font_size),
+                    Color32::WHITE,
+                    wrap_width,
+                );
+            }
             let box_size = galley.size() + pad * 2.0;
-            let bottom_margin = (video_rect.height() * 0.06).clamp(10.0, 32.0);
+            let bottom_margin = (video_rect.height() * 0.06).clamp(8.0, 32.0);
             let center_x = video_rect.center().x;
             let box_bottom = (video_rect.bottom() - bottom_margin).min(video_rect.bottom());
             let half_w = (box_size.x * 0.5).min(video_rect.width() * 0.5);
@@ -1120,29 +1170,38 @@ fn draw_caption_overlay(
             painter.galley(bg_rect.min + pad, galley, Color32::WHITE);
         }
         CaptionStyle::ShortsPop => {
-            let upper = trimmed.to_uppercase();
-            let pop_scale = active_cue.map_or(1.0, |c| caption_pop_scale(c, playhead));
-            let font_size = (video_rect.height() * 0.062).clamp(16.0, 40.0) * pop_scale;
+            let normalized = trimmed.replace("\r\n", "\n").replace('\r', "\n");
+            let upper = normalized.to_uppercase();
+            let pop_scale = caption_pop_scale(active_cue, playhead);
+            let base_font_size = (eff_h * 0.062).clamp(14.0, 40.0);
+            let font_size = base_font_size * pop_scale;
             let font = FontId::proportional(font_size);
-            let outline_px = (3.0 * (video_rect.height() / 540.0).clamp(0.65, 1.8)).clamp(1.8, 5.4);
+            let outline_px = (3.0 * (eff_h / 540.0).clamp(0.65, 1.8)).clamp(1.6, 5.4);
             let space_w = (font_size * 0.30).max(4.0);
-            let max_line_w = (video_rect.width() * 0.86).max(40.0);
+            let max_line_w = (video_rect.width() * 0.86)
+                .min((video_rect.width() - outline_px * 2.0 - 8.0).max(1.0))
+                .max(1.0);
 
-            let measured: Vec<MeasuredCaptionWord> = upper
-                .split_whitespace()
-                .map(|w| {
-                    let g = painter.layout_no_wrap(w.to_string(), font.clone(), Color32::WHITE);
-                    let size = g.size();
-                    MeasuredCaptionWord {
-                        text: w.to_string(),
-                        font: font.clone(),
-                        size,
-                        box_w: size.x,
-                        is_active: false,
-                    }
+            let paragraphs: Vec<Vec<MeasuredCaptionWord>> = upper
+                .split('\n')
+                .map(|para| {
+                    para.split_whitespace()
+                        .map(|w| {
+                            let g =
+                                painter.layout_no_wrap(w.to_string(), font.clone(), Color32::WHITE);
+                            let base_size = g.size();
+                            MeasuredCaptionWord {
+                                text: w.to_string(),
+                                base_size,
+                                galley: g,
+                                is_active: false,
+                            }
+                        })
+                        .collect()
                 })
+                .filter(|p: &Vec<MeasuredCaptionWord>| !p.is_empty())
                 .collect();
-            let lines = wrap_caption_words(measured, space_w, max_line_w);
+            let lines = wrap_caption_paragraphs(paragraphs, space_w, max_line_w);
             if lines.is_empty() {
                 return;
             }
@@ -1157,69 +1216,75 @@ fn draw_caption_overlay(
             for (line_words, line_w, line_h) in lines {
                 let mut x = center_x - line_w * 0.5;
                 for word in line_words {
-                    let wy = y + (line_h - word.size.y) * 0.5;
+                    let wy = y + (line_h - word.base_size.y) * 0.5;
                     draw_outlined_caption_word(
                         painter,
                         Pos2::new(x, wy),
                         &word.text,
-                        word.font,
+                        font.clone(),
                         Color32::WHITE,
                         outline_px,
                         true,
+                        Some(word.galley),
                     );
-                    x += word.box_w + space_w;
+                    x += word.base_size.x + space_w;
                 }
                 y += line_h + line_gap;
             }
         }
         CaptionStyle::KaraokeHighlight | CaptionStyle::BoldBox => {
-            let active_idx = active_cue.and_then(|c| caption_active_word_index(c, playhead));
-            let pop_scale = active_cue.map_or(1.0, |c| caption_pop_scale(c, playhead));
-            let base_font_size = (video_rect.height() * 0.056).clamp(15.0, 34.0);
+            let active_idx = caption_active_word_index(active_cue, playhead);
+            let pop_scale = caption_pop_scale(active_cue, playhead);
+            let base_font_size = (eff_h * 0.056).clamp(13.0, 34.0);
+            let base_font = FontId::proportional(base_font_size);
             let is_karaoke = matches!(style, CaptionStyle::KaraokeHighlight);
             let active_scale = if is_karaoke {
                 1.0 + (pop_scale - 1.0) * 0.75
             } else {
                 1.0
             };
-            let outline_px = (2.2 * (video_rect.height() / 540.0).clamp(0.65, 1.6)).clamp(1.2, 4.0);
-            let pill_pad_x = (base_font_size * 0.28).clamp(4.0, 10.0);
+            let outline_px = (2.2 * (eff_h / 540.0).clamp(0.65, 1.6)).clamp(1.2, 4.0);
+            let pill_pad_x = (base_font_size * 0.24).clamp(3.0, 9.0);
             let pill_pad_y = (base_font_size * 0.14).clamp(2.0, 6.0);
             let space_w = (base_font_size * 0.34).max(5.0);
-            let max_line_w = (video_rect.width() * 0.86).max(40.0);
+            let max_line_w = (video_rect.width() * 0.86)
+                .min((video_rect.width() - outline_px * 2.0 - pill_pad_x * 2.0 - 8.0).max(1.0))
+                .max(1.0);
 
-            let measured: Vec<MeasuredCaptionWord> = trimmed
-                .split_whitespace()
-                .enumerate()
-                .map(|(idx, w)| {
-                    let is_active = active_idx == Some(idx);
-                    let fsize = if is_active {
-                        base_font_size * active_scale
-                    } else {
-                        base_font_size
-                    };
-                    let font = FontId::proportional(fsize);
-                    let g = painter.layout_no_wrap(w.to_string(), font.clone(), Color32::WHITE);
-                    let size = g.size();
-                    let box_w = if !is_karaoke && is_active {
-                        size.x + pill_pad_x * 2.0
-                    } else {
-                        size.x
-                    };
-                    MeasuredCaptionWord {
-                        text: w.to_string(),
-                        font,
-                        size,
-                        box_w,
-                        is_active,
-                    }
+            // Measure and wrap EVERY word strictly at `base_font_size` so activating a word
+            // never changes line widths, never re-wraps lines, and never shifts neighboring words.
+            let normalized = trimmed.replace("\r\n", "\n").replace('\r', "\n");
+            let mut global_word_idx = 0usize;
+            let paragraphs: Vec<Vec<MeasuredCaptionWord>> = normalized
+                .split('\n')
+                .map(|para| {
+                    para.split_whitespace()
+                        .map(|w| {
+                            let is_active = active_idx == Some(global_word_idx);
+                            global_word_idx += 1;
+                            let g = painter.layout_no_wrap(
+                                w.to_string(),
+                                base_font.clone(),
+                                Color32::WHITE,
+                            );
+                            let base_size = g.size();
+                            MeasuredCaptionWord {
+                                text: w.to_string(),
+                                base_size,
+                                galley: g,
+                                is_active,
+                            }
+                        })
+                        .collect()
                 })
+                .filter(|p: &Vec<MeasuredCaptionWord>| !p.is_empty())
                 .collect();
-            let lines = wrap_caption_words(measured, space_w, max_line_w);
+
+            let lines = wrap_caption_paragraphs(paragraphs, space_w, max_line_w);
             if lines.is_empty() {
                 return;
             }
-            let line_gap = (base_font_size * 0.22).clamp(4.0, 12.0);
+            let line_gap = (base_font_size * 0.24).clamp(4.0, 12.0);
             let total_h: f32 = lines.iter().map(|(_, _, h)| *h).sum::<f32>()
                 + line_gap * (lines.len().saturating_sub(1) as f32);
             let anchor_y = video_rect.top() + video_rect.height() * 0.80;
@@ -1233,50 +1298,82 @@ fn draw_caption_overlay(
             for (line_words, line_w, line_h) in lines {
                 let mut x = center_x - line_w * 0.5;
                 for word in line_words {
-                    let wy = y + (line_h - word.size.y) * 0.5;
+                    let wy = y + (line_h - word.base_size.y) * 0.5;
                     if is_karaoke {
-                        let color = if word.is_active {
-                            highlight_yellow
+                        if word.is_active {
+                            let active_font = FontId::proportional(base_font_size * active_scale);
+                            let active_g = painter.layout_no_wrap(
+                                word.text.clone(),
+                                active_font.clone(),
+                                highlight_yellow,
+                            );
+                            let asize = active_g.size();
+                            // Center scaled active word on its fixed base slot so neighbors never jump.
+                            let ax = x + (word.base_size.x - asize.x) * 0.5;
+                            let ay = wy + (word.base_size.y - asize.y) * 0.5;
+                            draw_outlined_caption_word(
+                                painter,
+                                Pos2::new(ax, ay),
+                                &word.text,
+                                active_font,
+                                highlight_yellow,
+                                outline_px,
+                                true,
+                                Some(active_g),
+                            );
                         } else {
-                            Color32::WHITE
-                        };
-                        draw_outlined_caption_word(
-                            painter,
-                            Pos2::new(x, wy),
-                            &word.text,
-                            word.font,
-                            color,
-                            outline_px,
-                            true,
-                        );
+                            draw_outlined_caption_word(
+                                painter,
+                                Pos2::new(x, wy),
+                                &word.text,
+                                base_font.clone(),
+                                Color32::WHITE,
+                                outline_px,
+                                true,
+                                Some(word.galley),
+                            );
+                        }
                     } else if word.is_active {
-                        let text_pos = Pos2::new(x + pill_pad_x, wy);
+                        let (core, punct) = split_trailing_punct(&word.text);
+                        let core_w = if punct.is_empty() {
+                            word.base_size.x
+                        } else {
+                            painter
+                                .layout_no_wrap(core.to_string(), base_font.clone(), Color32::WHITE)
+                                .size()
+                                .x
+                        };
                         let pill_rect = Rect::from_min_size(
-                            Pos2::new(x, wy - pill_pad_y),
-                            Vec2::new(word.box_w, word.size.y + pill_pad_y * 2.0),
+                            Pos2::new(x - pill_pad_x, wy - pill_pad_y),
+                            Vec2::new(
+                                core_w + pill_pad_x * 2.0,
+                                word.base_size.y + pill_pad_y * 2.0,
+                            ),
                         );
                         painter.rect_filled(pill_rect, CornerRadius::same(6), pill_purple);
                         draw_outlined_caption_word(
                             painter,
-                            text_pos,
+                            Pos2::new(x, wy),
                             &word.text,
-                            word.font,
+                            base_font.clone(),
                             Color32::WHITE,
                             0.0,
                             true,
+                            Some(word.galley),
                         );
                     } else {
                         draw_outlined_caption_word(
                             painter,
                             Pos2::new(x, wy),
                             &word.text,
-                            word.font,
+                            base_font.clone(),
                             Color32::WHITE,
                             outline_px,
                             false,
+                            Some(word.galley),
                         );
                     }
-                    x += word.box_w + space_w;
+                    x += word.base_size.x + space_w;
                 }
                 y += line_h + line_gap;
             }

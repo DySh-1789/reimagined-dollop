@@ -50,6 +50,7 @@ impl Command for RippleDelete {
 
         // 1. Remove target clips and compute each surviving clip's initial per-track ripple shift.
         let mut shifts: HashMap<ClipId, Time> = HashMap::new();
+        let mut all_removed_spans: Vec<(Time, Time)> = Vec::new();
         for trk in project.timeline.all_tracks_mut() {
             let mut removed_spans: Vec<(Time, Time)> = trk
                 .clips
@@ -57,6 +58,7 @@ impl Command for RippleDelete {
                 .filter(|c| targets.contains(&c.id))
                 .map(|c| (c.timeline_start, c.duration))
                 .collect();
+            all_removed_spans.extend(removed_spans.iter().copied());
             trk.clips.retain(|c| !targets.contains(&c.id));
             removed_spans.sort_by_key(|(start, _)| *start);
             for c in &trk.clips {
@@ -153,6 +155,9 @@ impl Command for RippleDelete {
             prune_invalid_transitions_on_track(trk, &project.media);
         }
         project.timeline.prune_orphan_clip_markers();
+        project
+            .timeline
+            .shift_captions_for_removed_spans(&all_removed_spans);
 
         if let Err(e) = project.timeline.validate(&project.media) {
             project.timeline = backup;
@@ -219,6 +224,10 @@ impl Command for RippleTrim {
             }
         }
         let backup = project.timeline.clone();
+        let primary_bounds = project
+            .timeline
+            .find_clip(self.clip_id)
+            .map(|(_, c)| (c.timeline_start, c.timeline_end()));
         let shift_per_target = match self.edge {
             TrimEdge::Right => self.delta,
             TrimEdge::Left => -self.delta,
@@ -432,6 +441,25 @@ impl Command for RippleTrim {
             if track_touched {
                 trk.sort_clips();
                 prune_invalid_transitions_on_track(trk, &project.media);
+            }
+        }
+
+        if let Some((old_start, old_end)) = primary_bounds {
+            match self.edge {
+                TrimEdge::Right => {
+                    project.timeline.shift_captions_after(old_end, self.delta);
+                }
+                TrimEdge::Left => {
+                    if self.delta > Time::ZERO {
+                        project
+                            .timeline
+                            .shift_captions_for_removed_spans(&[(old_start, self.delta)]);
+                    } else if self.delta < Time::ZERO {
+                        project
+                            .timeline
+                            .shift_captions_after(old_start, -self.delta);
+                    }
+                }
             }
         }
 

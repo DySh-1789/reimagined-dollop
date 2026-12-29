@@ -1095,6 +1095,9 @@ impl Command for InsertFreezeFrame {
                 m.clip_id = Some(right_id);
             }
         }
+        project
+            .timeline
+            .shift_captions_after(self.split_time, self.hold_duration);
 
         if let Err(e) = project.timeline.validate(&project.media) {
             project.timeline = backup;

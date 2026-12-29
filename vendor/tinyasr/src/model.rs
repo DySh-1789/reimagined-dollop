@@ -3333,7 +3333,7 @@ impl<'m> Stream<'m> {
             if self.keep_enc {
                 self.enc.extend_from_slice(slice);
             }
-            let frame0 = (self.chunks * out_step) as u32;
+            let frame0 = (self.chunks * m.chunk / 2) as u32;
             return m.greedy(slice, take, self.lang, &mut self.dec, frame0);
         }
         let Some(emb) = &m.embed else {

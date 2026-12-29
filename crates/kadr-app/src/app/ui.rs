@@ -673,6 +673,7 @@ impl KadrApp {
                         &self.selected_clips,
                         self.selected_transition,
                         self.selected_title,
+                        self.selected_caption,
                         self.edit_tool,
                         self.lang,
                         &mut self.timeline_state,
@@ -737,6 +738,7 @@ impl KadrApp {
                             primary_selected,
                             self.selected_transition,
                             self.selected_title,
+                            self.selected_caption,
                             self.attr_clipboard.is_some(),
                             &mut self.ui_panels.inspector_tab,
                             self.lang,
@@ -775,11 +777,7 @@ impl KadrApp {
             .show(ui, |ui| {
                 ui.add_enabled_ui(!ui_locked, |ui| {
                     let playhead = self.playback.playhead();
-                    let active_caption = self
-                        .project
-                        .timeline
-                        .caption_at(playhead)
-                        .map(|c| c.text.as_str());
+                    let active_caption = self.project.timeline.caption_at(playhead);
                     desired_preview_dims = panels::preview::show(
                         ui,
                         &self.project,
@@ -874,9 +872,17 @@ impl KadrApp {
                     dlg.start_export(&self.project, ctx.clone());
                 }
             }
-            ExportDialogEvent::Finished(enc_name) => {
+            ExportDialogEvent::Finished {
+                encoder_name,
+                error,
+            } => {
                 self.playback.sync_project(&self.project);
-                if let Some(enc) = enc_name {
+                if let Some(err) = error {
+                    self.set_status(format!(
+                        "{}: {err}",
+                        self.lang.t("Export failed", "Ошибка экспорта")
+                    ));
+                } else if let Some(enc) = encoder_name {
                     self.set_status(format!(
                         "{} ({enc})",
                         self.lang.t("Export finished", "Экспорт завершён")
@@ -918,6 +924,7 @@ impl KadrApp {
                 self.dialogs
                     .ai_dialog
                     .show(ctx, &self.project, primary_selected, self.lang);
+            let had_ai_actions = !ai_actions.is_empty();
             for act in ai_actions {
                 match act {
                     AiDialogAction::ReplaceCaptions(cues) => {
@@ -937,6 +944,9 @@ impl KadrApp {
                     }
                     AiDialogAction::Status(msg) => self.set_status(msg),
                 }
+            }
+            if had_ai_actions {
+                ctx.request_repaint();
             }
         }
 

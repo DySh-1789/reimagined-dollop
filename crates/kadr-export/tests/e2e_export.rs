@@ -714,6 +714,7 @@ fn v060_audio_only_wav_export_and_ass_sidecar() {
         start: Time::ZERO,
         end: Time::from_secs_f64(1.0),
         text: "Hello ASS".into(),
+        words: Vec::new(),
     });
 
     let dir = std::env::temp_dir().join(format!("kadr_v060_wav_{}", uuid::Uuid::new_v4()));

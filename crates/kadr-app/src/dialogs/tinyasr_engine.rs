@@ -1,6 +1,6 @@
 use crate::i18n::Language;
 use flate2::read::GzDecoder;
-use kadr_core::{CaptionCue, ClipId, Project, Time};
+use kadr_core::{CaptionCue, CaptionWord, ClipId, Project, Time};
 use kadr_media::decode_audio_streaming_cancellable;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -368,6 +368,7 @@ pub struct TranscriptionTarget {
     pub source_in: Option<Time>,
     pub source_end: Option<Time>,
     pub timeline_offset: Time,
+    pub speed: f64,
 }
 
 pub struct TinyAsrOutput {
@@ -376,82 +377,158 @@ pub struct TinyAsrOutput {
 }
 
 /// Resolves the best audio source for transcription:
-/// 1. Primary selected clip (if its asset has audio) — transcribes the clip range and aligns cues to its timeline start.
-/// 2. First audio clip on the timeline.
-/// 3. First video clip with an audio stream on the timeline.
-/// 4. First media pool asset with audio (or any asset, probed in the worker).
+/// 1. Primary selected clip (if explicitly selected: respects track/clip mute, checks linked audio clip if video has none, and errors clearly instead of transcribing an unrelated clip).
+/// 2. Earliest non-muted clip on eligible audio tracks (respecting track `solo` and `muted`).
+/// 3. Earliest clip with audio on non-muted video tracks.
+/// 4. Media pool asset with audio.
 pub fn resolve_transcription_target(
     project: &Project,
     primary_selected: Option<ClipId>,
-) -> Option<TranscriptionTarget> {
+    ui_lang: Language,
+) -> Result<TranscriptionTarget, String> {
     if let Some(cid) = primary_selected
-        && let Some((_, clip)) = project.timeline.find_clip(cid)
-        && let Some(asset) = project.media.get(clip.source)
-        && let Some(audio) = &asset.audio
+        && let Some((trk, clip)) = project.timeline.find_clip(cid)
     {
-        return Some(TranscriptionTarget {
-            media_path: asset.path.clone(),
-            stream_index: Some(audio.stream_index.0),
-            source_in: Some(clip.source_in),
-            source_end: Some(clip.source_end()),
-            timeline_offset: clip.timeline_start,
-        });
+        if trk.muted {
+            return Err(ui_lang
+                .t(
+                    "Selected clip's track is muted. Unmute it or clear selection before transcribing.",
+                    "Дорожка выбранного клипа заглушена. Включите звук или снимите выделение перед распознаванием.",
+                )
+                .to_string());
+        }
+        if let Some(asset) = project.media.get(clip.source)
+            && let Some(audio) = &asset.audio
+        {
+            return Ok(TranscriptionTarget {
+                media_path: asset.path.clone(),
+                stream_index: Some(audio.stream_index.0),
+                source_in: Some(clip.source_in),
+                source_end: Some(clip.source_end()),
+                timeline_offset: clip.timeline_start,
+                speed: clip.speed.as_f64().max(0.01),
+            });
+        }
+        // If a video clip has a linked audio clip on an audio track (e.g. after ReplaceClipAudio), use it.
+        if let Some(link) = clip.link {
+            for (linked_tid, linked_cid) in project.timeline.linked_clip_ids(link) {
+                if let Some((ltrk, lclip)) = project.timeline.find_clip(linked_cid)
+                    && ltrk.id == linked_tid
+                    && ltrk.kind == kadr_core::TrackKind::Audio
+                {
+                    if ltrk.muted {
+                        return Err(ui_lang
+                            .t(
+                                "Linked audio track is muted. Unmute it before transcribing.",
+                                "Связанная аудиодорожка заглушена. Включите звук перед распознаванием.",
+                            )
+                            .to_string());
+                    }
+                    if let Some(asset) = project.media.get(lclip.source)
+                        && let Some(audio) = &asset.audio
+                    {
+                        return Ok(TranscriptionTarget {
+                            media_path: asset.path.clone(),
+                            stream_index: Some(audio.stream_index.0),
+                            source_in: Some(lclip.source_in),
+                            source_end: Some(lclip.source_end()),
+                            timeline_offset: lclip.timeline_start,
+                            speed: lclip.speed.as_f64().max(0.01),
+                        });
+                    }
+                }
+            }
+        }
+        return Err(ui_lang
+            .t(
+                "Selected clip has no audio stream. Select an audio/video clip with sound or clear selection.",
+                "Выбранный клип не содержит аудиодорожку. Выберите клип со звуком или снимите выделение.",
+            )
+            .to_string());
     }
 
+    let any_audio_solo = project.timeline.audio_tracks.iter().any(|t| t.solo);
+    let mut best_audio: Option<(Time, TranscriptionTarget)> = None;
     for trk in &project.timeline.audio_tracks {
+        if trk.muted || (any_audio_solo && !trk.solo) {
+            continue;
+        }
         for clip in &trk.clips {
             if let Some(asset) = project.media.get(clip.source)
                 && let Some(audio) = &asset.audio
             {
-                return Some(TranscriptionTarget {
-                    media_path: asset.path.clone(),
-                    stream_index: Some(audio.stream_index.0),
-                    source_in: Some(clip.source_in),
-                    source_end: Some(clip.source_end()),
-                    timeline_offset: clip.timeline_start,
-                });
+                let replace = best_audio
+                    .as_ref()
+                    .is_none_or(|(t, _)| clip.timeline_start < *t);
+                if replace {
+                    best_audio = Some((
+                        clip.timeline_start,
+                        TranscriptionTarget {
+                            media_path: asset.path.clone(),
+                            stream_index: Some(audio.stream_index.0),
+                            source_in: Some(clip.source_in),
+                            source_end: Some(clip.source_end()),
+                            timeline_offset: clip.timeline_start,
+                            speed: clip.speed.as_f64().max(0.01),
+                        },
+                    ));
+                }
             }
         }
     }
+    if let Some((_, target)) = best_audio {
+        return Ok(target);
+    }
 
+    let mut best_video: Option<(Time, TranscriptionTarget)> = None;
     for trk in &project.timeline.video_tracks {
+        if trk.muted {
+            continue;
+        }
         for clip in &trk.clips {
             if let Some(asset) = project.media.get(clip.source)
                 && let Some(audio) = &asset.audio
             {
-                return Some(TranscriptionTarget {
-                    media_path: asset.path.clone(),
-                    stream_index: Some(audio.stream_index.0),
-                    source_in: Some(clip.source_in),
-                    source_end: Some(clip.source_end()),
-                    timeline_offset: clip.timeline_start,
-                });
+                let replace = best_video
+                    .as_ref()
+                    .is_none_or(|(t, _)| clip.timeline_start < *t);
+                if replace {
+                    best_video = Some((
+                        clip.timeline_start,
+                        TranscriptionTarget {
+                            media_path: asset.path.clone(),
+                            stream_index: Some(audio.stream_index.0),
+                            source_in: Some(clip.source_in),
+                            source_end: Some(clip.source_end()),
+                            timeline_offset: clip.timeline_start,
+                            speed: clip.speed.as_f64().max(0.01),
+                        },
+                    ));
+                }
             }
         }
+    }
+    if let Some((_, target)) = best_video {
+        return Ok(target);
     }
 
     if let Some(asset) = project.media.assets.values().find(|a| a.audio.is_some()) {
-        return Some(TranscriptionTarget {
+        return Ok(TranscriptionTarget {
             media_path: asset.path.clone(),
             stream_index: asset.audio.as_ref().map(|a| a.stream_index.0),
             source_in: None,
             source_end: None,
             timeline_offset: Time::ZERO,
+            speed: 1.0,
         });
     }
 
-    project
-        .media
-        .assets
-        .values()
-        .next()
-        .map(|a| TranscriptionTarget {
-            media_path: a.path.clone(),
-            stream_index: a.audio.as_ref().map(|au| au.stream_index.0),
-            source_in: None,
-            source_end: None,
-            timeline_offset: Time::ZERO,
-        })
+    Err(ui_lang
+        .t(
+            "No audio clips or media with sound found in the project.",
+            "В проекте нет аудиоклипов или медиафайлов со звуком.",
+        )
+        .to_string())
 }
 
 fn is_gzip_file(path: &Path) -> io::Result<bool> {
@@ -588,19 +665,37 @@ fn detect_language_with_tinylid(
         return fallback;
     }
     let Some(lid_path) = tinylid_path else {
+        tracing::warn!(
+            fallback = %fallback,
+            "TinyLID model not found; falling back to first model language"
+        );
         return fallback;
     };
-    let Ok(lid_bytes) = read_maybe_gzip(lid_path) else {
-        return fallback;
+    let lid_bytes = match read_maybe_gzip(lid_path) {
+        Ok(b) => b,
+        Err(e) => {
+            tracing::warn!(path = %lid_path.display(), error = %e, fallback = %fallback, "Failed to read TinyLID model");
+            return fallback;
+        }
     };
-    let Ok(mut lid) = tinyasr::lid::Model::from_bytes(&lid_bytes) else {
-        return fallback;
+    let mut lid = match tinyasr::lid::Model::from_bytes(&lid_bytes) {
+        Ok(m) => m,
+        Err(e) => {
+            tracing::warn!(path = %lid_path.display(), error = %e, fallback = %fallback, "Failed to initialize TinyLID model");
+            return fallback;
+        }
     };
-    let _ = lid.set_vad(vad_bytes);
+    if let Err(e) = lid.set_vad(vad_bytes) {
+        tracing::warn!(error = %e, "Failed to attach Silero VAD to TinyLID");
+    }
     lid.set_threads(threads);
-    lid.detect(audio_16k, candidate_langs)
-        .map(|(code, _prob)| code)
-        .unwrap_or(fallback)
+    match lid.detect(audio_16k, candidate_langs) {
+        Some((code, _prob)) => code,
+        None => {
+            tracing::warn!(fallback = %fallback, "TinyLID returned no confident language prediction");
+            fallback
+        }
+    }
 }
 
 /// Runs in-process Telegram TinyASR transcription on the resolved audio target.
@@ -626,6 +721,25 @@ pub fn run_tinyasr_transcription(
             ),
             model_path.display()
         ));
+    }
+
+    let sample_rate = tinyasr::SAMPLE_RATE;
+    let start_frame: u64 = target
+        .source_in
+        .map(|t| ((t.as_secs_f64() * sample_rate as f64).round() as i64).max(0) as u64)
+        .unwrap_or(0);
+    let end_frame: Option<u64> = target
+        .source_end
+        .map(|t| ((t.as_secs_f64() * sample_rate as f64).round() as i64).max(0) as u64);
+    if let Some(end_f) = end_frame
+        && end_f <= start_frame
+    {
+        return Err(ui_lang
+            .t(
+                "Selected clip has empty audio range.",
+                "Выбранный клип имеет пустой аудиодиапазон.",
+            )
+            .to_string());
     }
 
     let model_dir = model_path.parent();
@@ -666,22 +780,13 @@ pub fn run_tinyasr_transcription(
         .map(|n| n.get().clamp(1, 4))
         .unwrap_or(2);
 
-    let (models, vad_bytes) = load_tinyasr_models(model_path, &vad_path, threads, ui_lang)?;
+    let (models, mut vad_bytes) = load_tinyasr_models(model_path, &vad_path, threads, ui_lang)?;
 
     if cancel.load(Ordering::Acquire) {
         return Err(ui_lang
             .t("Transcription cancelled", "Распознавание отменено")
             .to_string());
     }
-
-    let sample_rate = tinyasr::SAMPLE_RATE;
-    let start_frame: u64 = target
-        .source_in
-        .map(|t| ((t.as_secs_f64() * sample_rate as f64).round() as i64).max(0) as u64)
-        .unwrap_or(0);
-    let end_frame: Option<u64> = target.source_end.map(|t| {
-        (((t.as_secs_f64() * sample_rate as f64).round() as i64).max(0) as u64).max(start_frame)
-    });
 
     // When auto-detecting language, buffer up to the first 60s of speech (~3.8 MB at 16 kHz mono)
     // for TinyLID, then drop the LID model before streaming the rest of the recording.
@@ -691,24 +796,34 @@ pub fn run_tinyasr_transcription(
     let mut resolved_lang: Option<String> = match requested_lang {
         TinyAsrLanguage::Auto => None,
         TinyAsrLanguage::Code(code) => {
-            // Verify the loaded model supports the explicitly chosen language; if the user picked
-            // a custom `.tzf` pack that doesn't include `code`, fall back to Auto detection.
-            let candidate_ok = models.langs().iter().any(|l| {
+            let supported = models.langs();
+            let matched = supported.iter().find(|l| {
                 l.eq_ignore_ascii_case(code)
                     || l.split(['-', '_'])
                         .next()
                         .is_some_and(|base| base.eq_ignore_ascii_case(code))
             });
-            if candidate_ok {
-                Some(code.clone())
+            if let Some(exact) = matched {
+                Some((*exact).to_string())
             } else {
-                None
+                let list = supported.join(", ");
+                return Err(format!(
+                    "{} '{code}'. {}: {list}",
+                    ui_lang.t(
+                        "Selected TinyASR model does not support language",
+                        "Выбранная модель TinyASR не поддерживает язык"
+                    ),
+                    ui_lang.t("Supported languages", "Поддерживаемые языки")
+                ));
             }
         }
     };
 
     let mut transcription: Option<tinyasr::Transcription<'_>> = None;
     if let Some(ref lang_code) = resolved_lang {
+        // Explicit language does not need TinyLID, release raw VAD bytes immediately.
+        vad_bytes.clear();
+        vad_bytes.shrink_to_fit();
         transcription = Some(
             tinyasr::Transcription::new(&models, lang_code, tinyasr::DEFAULT_BEAM).map_err(
                 |e| {
@@ -757,7 +872,12 @@ pub fn run_tinyasr_transcription(
                         &mut pending_mono
                     };
                     for pair in stereo[s0..s1].as_chunks::<2>().0 {
-                        mono_dest.push(0.5 * (pair[0] + pair[1]));
+                        let mono = 0.5 * (pair[0] + pair[1]);
+                        mono_dest.push(if mono.is_finite() {
+                            mono.clamp(-1.0, 1.0)
+                        } else {
+                            0.0
+                        });
                     }
                 }
             }
@@ -774,6 +894,8 @@ pub fn run_tinyasr_transcription(
                 &vad_bytes,
                 threads,
             );
+            vad_bytes.clear();
+            vad_bytes.shrink_to_fit();
             match tinyasr::Transcription::new(&models, &picked, tinyasr::DEFAULT_BEAM) {
                 Ok(mut tr) => {
                     for chunk in lid_probe_buf.chunks(PUSH_CHUNK_SAMPLES) {
@@ -846,6 +968,8 @@ pub fn run_tinyasr_transcription(
             &vad_bytes,
             threads,
         );
+        vad_bytes.clear();
+        vad_bytes.shrink_to_fit();
         let mut tr =
             tinyasr::Transcription::new(&models, &picked, tinyasr::DEFAULT_BEAM).map_err(|e| {
                 format!(
@@ -894,7 +1018,12 @@ pub fn run_tinyasr_transcription(
     }
 
     let offset_secs = target.timeline_offset.as_secs_f64().max(0.0);
-    let cues = words_to_caption_cues(&all_words, offset_secs);
+    let speed = if target.speed.is_finite() && target.speed > 0.01 {
+        target.speed
+    } else {
+        1.0
+    };
+    let cues = words_to_caption_cues(&all_words, offset_secs, speed);
     let detected_lang = resolved_lang.unwrap_or_else(|| "auto".to_string());
     Ok(TinyAsrOutput {
         cues,
@@ -919,10 +1048,12 @@ fn ends_with_clause_punct(word: &str) -> bool {
 }
 
 /// Converts TinyASR word-level timestamps into readable subtitle `CaptionCue` blocks,
-/// splitting at sentence endings, natural speech pauses, and caption length/duration limits.
+/// scaling timestamps by `clip_speed`, preserving exact per-word `CaptionWord` spans,
+/// and ensuring cues never overlap.
 pub fn words_to_caption_cues(
     words: &[tinyasr::Word],
     timeline_offset_secs: f64,
+    clip_speed: f64,
 ) -> Vec<CaptionCue> {
     const MAX_CUE_CHARS: usize = 64;
     const MAX_CUE_WORDS: usize = 12;
@@ -936,33 +1067,45 @@ pub fn words_to_caption_cues(
     } else {
         0.0
     };
+    let speed = if clip_speed.is_finite() && clip_speed > 0.01 {
+        clip_speed
+    } else {
+        1.0
+    };
 
     let mut cues: Vec<CaptionCue> = Vec::new();
     let mut cur_text = String::new();
     let mut cur_chars: usize = 0;
-    let mut cur_words: usize = 0;
+    let mut cur_words_count: usize = 0;
+    let mut cur_word_spans: Vec<CaptionWord> = Vec::new();
     let mut cur_start: f64 = 0.0;
     let mut cur_end: f64 = 0.0;
 
     let flush = |cues: &mut Vec<CaptionCue>,
                  cur_text: &mut String,
                  cur_chars: &mut usize,
-                 cur_words: &mut usize,
+                 cur_words_count: &mut usize,
+                 cur_word_spans: &mut Vec<CaptionWord>,
                  cur_start: f64,
                  cur_end: f64| {
         let trimmed = cur_text.trim();
         if !trimmed.is_empty() {
             let start_s = (cur_start + offset).max(0.0);
             let end_s = (cur_end + offset).max(start_s + MIN_CUE_DURATION_SECS);
-            cues.push(CaptionCue::new(
+            let mut cue = CaptionCue::with_words(
                 Time::from_secs_f64(start_s),
                 Time::from_secs_f64(end_s),
                 trimmed.to_string(),
-            ));
+                std::mem::take(cur_word_spans),
+            );
+            cue.clamp_words_to_bounds();
+            cues.push(cue);
+        } else {
+            cur_word_spans.clear();
         }
         cur_text.clear();
         *cur_chars = 0;
-        *cur_words = 0;
+        *cur_words_count = 0;
     };
 
     for w in words {
@@ -971,52 +1114,69 @@ pub fn words_to_caption_cues(
             continue;
         }
         let w_start = if w.start.is_finite() {
-            f64::from(w.start).max(0.0)
+            (f64::from(w.start).max(0.0)) / speed
         } else {
             cur_end
         };
         let w_end = if w.end.is_finite() {
-            f64::from(w.end).max(w_start)
+            (f64::from(w.end).max(0.0) / speed).max(w_start)
         } else {
             w_start + MIN_CUE_DURATION_SECS
         };
 
         let token_chars = token.chars().count();
-        let needs_space = cur_words > 0 && !w.join;
+        let needs_space = cur_words_count > 0 && !w.join;
         let projected_chars = cur_chars + usize::from(needs_space) + token_chars;
         let projected_dur = w_end - cur_start;
 
-        if cur_words > 0 {
+        if cur_words_count > 0 {
             let pause = w_start - cur_end;
             if pause >= PAUSE_SPLIT_SECS
                 || projected_chars > MAX_CUE_CHARS
-                || cur_words >= MAX_CUE_WORDS
+                || cur_words_count >= MAX_CUE_WORDS
                 || projected_dur > MAX_CUE_SECS
             {
                 flush(
                     &mut cues,
                     &mut cur_text,
                     &mut cur_chars,
-                    &mut cur_words,
+                    &mut cur_words_count,
+                    &mut cur_word_spans,
                     cur_start,
                     cur_end,
                 );
             }
         }
 
-        if cur_words == 0 {
+        let abs_w_start = Time::from_secs_f64((w_start + offset).max(0.0));
+        let abs_w_end = Time::from_secs_f64((w_end + offset).max(w_start + offset));
+
+        if cur_words_count == 0 {
             cur_start = w_start;
             cur_end = w_end;
+            cur_word_spans.push(CaptionWord {
+                text: token.to_string(),
+                start: abs_w_start,
+                end: abs_w_end,
+            });
         } else {
             if !w.join {
                 cur_text.push(' ');
                 cur_chars += 1;
+                cur_word_spans.push(CaptionWord {
+                    text: token.to_string(),
+                    start: abs_w_start,
+                    end: abs_w_end,
+                });
+            } else if let Some(last_w) = cur_word_spans.last_mut() {
+                last_w.text.push_str(token);
+                last_w.end = last_w.end.max(abs_w_end);
             }
             cur_end = cur_end.max(w_end);
         }
         cur_text.push_str(token);
         cur_chars += token_chars;
-        cur_words += 1;
+        cur_words_count += 1;
 
         if ends_with_sentence_punct(token)
             || (cur_chars >= CLAUSE_MIN_CHARS && ends_with_clause_punct(token))
@@ -1025,7 +1185,8 @@ pub fn words_to_caption_cues(
                 &mut cues,
                 &mut cur_text,
                 &mut cur_chars,
-                &mut cur_words,
+                &mut cur_words_count,
+                &mut cur_word_spans,
                 cur_start,
                 cur_end,
             );
@@ -1036,10 +1197,21 @@ pub fn words_to_caption_cues(
         &mut cues,
         &mut cur_text,
         &mut cur_chars,
-        &mut cur_words,
+        &mut cur_words_count,
+        &mut cur_word_spans,
         cur_start,
         cur_end,
     );
+
+    // Clamp consecutive cues so MIN_CUE_DURATION_SECS never causes cue[i].end > cue[i + 1].start.
+    for i in 0..cues.len().saturating_sub(1) {
+        let next_start = cues[i + 1].start;
+        if cues[i].end > next_start {
+            let min_end = cues[i].start + Time::from_millis(1);
+            cues[i].end = next_start.max(min_end);
+            cues[i].clamp_words_to_bounds();
+        }
+    }
 
     cues
 }
@@ -1081,7 +1253,7 @@ mod tests {
     }
 
     #[test]
-    fn words_to_caption_cues_splits_sentences_and_pauses() {
+    fn words_to_caption_cues_splits_sentences_and_pauses_and_stores_words() {
         let words = vec![
             word("Привет,", 0.0, 0.4),
             word("мир!", 0.45, 0.9),
@@ -1090,14 +1262,33 @@ mod tests {
             word("после", 3.2, 3.6),
             word("паузы.", 3.65, 4.1),
         ];
-        let cues = words_to_caption_cues(&words, 10.0);
+        let cues = words_to_caption_cues(&words, 10.0, 1.0);
         assert_eq!(cues.len(), 3);
         assert_eq!(cues[0].text, "Привет, мир!");
+        assert_eq!(cues[0].words.len(), 2);
+        assert!((cues[0].words[0].start.as_secs_f64() - 10.0).abs() < 1e-3);
+        assert!((cues[0].words[1].start.as_secs_f64() - 10.45).abs() < 1e-3);
         assert!((cues[0].start.as_secs_f64() - 10.0).abs() < 1e-3);
         assert!((cues[0].end.as_secs_f64() - 10.9).abs() < 1e-3);
         assert_eq!(cues[1].text, "Это тест");
         assert_eq!(cues[2].text, "после паузы.");
         assert!((cues[2].start.as_secs_f64() - 13.2).abs() < 1e-3);
+    }
+
+    #[test]
+    fn words_to_caption_cues_scales_by_clip_speed_and_prevents_overlap() {
+        let words = vec![
+            word("Раз.", 0.0, 0.05),
+            word("Два.", 0.08, 0.12),
+            word("Три.", 4.0, 6.0),
+        ];
+        let cues = words_to_caption_cues(&words, 5.0, 2.0);
+        assert_eq!(cues.len(), 3);
+        // 4.0s / 2.0 + 5.0 = 7.0s, 6.0s / 2.0 + 5.0 = 8.0s
+        assert!((cues[2].start.as_secs_f64() - 7.0).abs() < 1e-3);
+        assert!((cues[2].end.as_secs_f64() - 8.0).abs() < 1e-3);
+        // No overlap between cue 0 and cue 1 despite MIN_CUE_DURATION_SECS
+        assert!(cues[0].end <= cues[1].start);
     }
 
     #[test]
@@ -1122,9 +1313,11 @@ mod tests {
                 join: true,
             },
         ];
-        let cues = words_to_caption_cues(&words, 0.0);
+        let cues = words_to_caption_cues(&words, 0.0, 1.0);
         assert_eq!(cues.len(), 1);
         assert_eq!(cues[0].text, "你好。");
+        assert_eq!(cues[0].words.len(), 1);
+        assert_eq!(cues[0].words[0].text, "你好。");
     }
 
     #[test]
@@ -1132,12 +1325,103 @@ mod tests {
         let words: Vec<tinyasr::Word> = (0..18)
             .map(|i| word("пример", i as f32 * 0.25, (i + 1) as f32 * 0.25))
             .collect();
-        let cues = words_to_caption_cues(&words, 0.0);
+        let cues = words_to_caption_cues(&words, 0.0, 1.0);
         assert!(cues.len() >= 2);
         for cue in &cues {
             assert!(cue.text.chars().count() <= 64);
             assert!(cue.end > cue.start);
+            assert_eq!(cue.words.len(), cue.text.split_whitespace().count());
         }
+    }
+
+    #[test]
+    fn resolve_transcription_target_respects_muted_solo_speed_and_selected_errors() {
+        use kadr_core::{
+            AudioStreamInfo, Clip, ColorInfo, MediaAsset, Rational, StreamIndex, VideoStreamInfo,
+        };
+
+        let mut proj = Project::new("test");
+        let audio_asset = MediaAsset {
+            id: kadr_core::MediaId::new(),
+            name: "a.wav".into(),
+            path: PathBuf::from("a.wav"),
+            duration: Time::from_secs_f64(10.0),
+            is_image: false,
+            video: None,
+            audio: Some(AudioStreamInfo {
+                stream_index: StreamIndex(0),
+                sample_rate: 48000,
+                channels: 2,
+            }),
+        };
+        let video_only_asset = MediaAsset {
+            id: kadr_core::MediaId::new(),
+            name: "v.mp4".into(),
+            path: PathBuf::from("v.mp4"),
+            duration: Time::from_secs_f64(10.0),
+            is_image: false,
+            video: Some(VideoStreamInfo {
+                stream_index: StreamIndex(0),
+                width: 1920,
+                height: 1080,
+                fps: Rational::new(30, 1),
+                is_vfr: false,
+                color: ColorInfo::default(),
+                rotation_deg: 0,
+            }),
+            audio: None,
+        };
+        let a_id = audio_asset.id;
+        let v_id = video_only_asset.id;
+        proj.media.insert(audio_asset);
+        proj.media.insert(video_only_asset);
+
+        let mut c_late = Clip::new(
+            a_id,
+            StreamIndex(0),
+            Time::from_secs_f64(5.0),
+            Time::ZERO,
+            Time::from_secs_f64(2.0),
+        );
+        c_late.speed = Rational::new(2, 1);
+        let c_late_id = c_late.id;
+        let c_early = Clip::new(
+            a_id,
+            StreamIndex(0),
+            Time::from_secs_f64(1.0),
+            Time::ZERO,
+            Time::from_secs_f64(2.0),
+        );
+        let v_clip = Clip::new(
+            v_id,
+            StreamIndex(0),
+            Time::ZERO,
+            Time::ZERO,
+            Time::from_secs_f64(3.0),
+        );
+        let v_clip_id = v_clip.id;
+
+        proj.timeline.audio_tracks[0].clips.push(c_late);
+        proj.timeline.audio_tracks[1].clips.push(c_early);
+        proj.timeline.video_tracks[0].clips.push(v_clip);
+
+        // Without selection: picks earliest timeline clip (A2 at 1.0s)
+        let tgt = resolve_transcription_target(&proj, None, Language::En).unwrap();
+        assert!((tgt.timeline_offset.as_secs_f64() - 1.0).abs() < 1e-6);
+
+        // Soloing A1 forces picking A1 (at 5.0s, speed 2.0)
+        proj.timeline.audio_tracks[0].solo = true;
+        let tgt = resolve_transcription_target(&proj, None, Language::En).unwrap();
+        assert!((tgt.timeline_offset.as_secs_f64() - 5.0).abs() < 1e-6);
+        assert!((tgt.speed - 2.0).abs() < 1e-6);
+        proj.timeline.audio_tracks[0].solo = false;
+
+        // Selecting video-only clip errors explicitly instead of transcribing A1/A2
+        assert!(resolve_transcription_target(&proj, Some(v_clip_id), Language::En).is_err());
+
+        // Muting A1 and selecting c_late errors explicitly
+        proj.timeline.audio_tracks[0].muted = true;
+        assert!(resolve_transcription_target(&proj, Some(c_late_id), Language::En).is_err());
     }
 
     #[test]
@@ -1156,6 +1440,7 @@ mod tests {
             source_in: None,
             source_end: None,
             timeline_offset: Time::ZERO,
+            speed: 1.0,
         };
         let cancel = AtomicBool::new(false);
         let out = run_tinyasr_transcription(

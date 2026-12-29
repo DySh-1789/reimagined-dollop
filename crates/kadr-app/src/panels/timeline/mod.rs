@@ -10,9 +10,11 @@ use super::{AppAction, EditTool};
 use crate::i18n::Language;
 use egui::{CursorIcon, Pos2, Rect, Sense};
 use kadr_audio::WaveformCache;
-use kadr_core::{ClipId, MediaId, Project, Time, TitleId, TrackId, TransitionId};
-use kadr_playback::PlaybackEngine;
-use state::{HEADER_W, HSCROLL_ROW_H, RULER_H, update_pointer_and_pan_state};
+use kadr_core::{CaptionId, ClipId, MediaId, Project, Time, TitleId, TrackId, TransitionId};
+use kadr_playback::{PlaybackEngine, PlaybackState};
+use state::{
+    HEADER_W, HSCROLL_ROW_H, RULER_H, apply_follow_playhead_scroll, update_pointer_and_pan_state,
+};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// Shared read-only per-frame context passed across timeline submodules to avoid parameter drilling.
@@ -24,6 +26,7 @@ pub(super) struct TimelineCtx<'a> {
     pub(super) selected_clips: &'a BTreeSet<ClipId>,
     pub(super) selected_transition: Option<(TrackId, TransitionId)>,
     pub(super) selected_title: Option<TitleId>,
+    pub(super) selected_caption: Option<CaptionId>,
     pub(super) edit_tool: EditTool,
     pub(super) lang: Language,
     pub(super) full_rect: Rect,
@@ -46,6 +49,7 @@ pub fn show(
     selected_clips: &BTreeSet<ClipId>,
     selected_transition: Option<(TrackId, TransitionId)>,
     selected_title: Option<TitleId>,
+    selected_caption: Option<CaptionId>,
     edit_tool: EditTool,
     lang: Language,
     state: &mut TimelineViewState,
@@ -74,6 +78,7 @@ pub fn show(
     }
 
     let pointer = update_pointer_and_pan_state(ui, project, canvas_rect, enabled, state);
+    let is_playing = matches!(playback.state(), PlaybackState::Playing { .. });
     let mut tctx = TimelineCtx {
         project,
         thumbnails,
@@ -82,6 +87,7 @@ pub fn show(
         selected_clips,
         selected_transition,
         selected_title,
+        selected_caption,
         edit_tool,
         lang,
         full_rect,
@@ -93,23 +99,49 @@ pub fn show(
         playhead: playback.playhead(),
     };
 
-    // 1. Top row: Track toolbar + Edit mode selector + Ruler
+    // 1. Top row: Track toolbar + Edit mode selector + Auto-scroll toggle + Ruler
     ruler::show_top_toolbar_and_ruler(ui, &tctx, playback, state, actions);
     tctx.playhead = playback.playhead();
+    if enabled {
+        let visible_secs = canvas_w / state.px_per_sec.max(1.0);
+        if apply_follow_playhead_scroll(
+            state,
+            tctx.playhead.as_secs_f64() as f32,
+            visible_secs,
+            is_playing,
+        ) {
+            ui.ctx().request_repaint();
+        }
+    }
     ui.separator();
 
-    // 2. Scrollable tracks area (reserve exact space at the bottom for the horizontal scrollbar)
+    // 2. Pinned T1/CC strips + scrollable V/A tracks area (reserve exact space for horizontal scrollbar)
     let tracks::TrackRowsLayout {
         track_slots,
         titles_lane,
         captions_lane,
+        pinned_top,
         tracks_clip_rect,
-    } = tracks::build_track_rows(ui, project, canvas_w, lang, actions);
+    } = tracks::build_track_rows(ui, project, canvas_w, tctx.playhead, lang, actions);
+    // Clamp the right edge to `tracks_clip_rect.right()` so `bg_resp` and clips never swallow clicks
+    // on the vertical scrollbar of the tracks `ScrollArea`.
+    let visible_canvas_right = tracks_clip_rect.right().min(canvas_right).max(canvas_left);
     let visible_canvas_rect = Rect::from_min_max(
         Pos2::new(canvas_left, tracks_clip_rect.top()),
-        Pos2::new(canvas_right, tracks_clip_rect.bottom()),
+        Pos2::new(visible_canvas_right, tracks_clip_rect.bottom()),
+    );
+    let pinned_canvas_rect = Rect::from_min_max(
+        Pos2::new(canvas_left, pinned_top.min(tracks_clip_rect.top())),
+        Pos2::new(visible_canvas_right, tracks_clip_rect.top()),
+    );
+    let full_lanes_clip_rect = Rect::from_min_max(
+        Pos2::new(canvas_left, pinned_top.min(tracks_clip_rect.top())),
+        Pos2::new(visible_canvas_right, tracks_clip_rect.bottom()),
     );
     tctx.visible_canvas_rect = visible_canvas_rect;
+    tctx.canvas_right = visible_canvas_right;
+    tctx.canvas_w = (visible_canvas_right - canvas_left).max(1.0);
+    let pinned_painter = ui.painter().with_clip_rect(pinned_canvas_rect);
     let painter = ui.painter().with_clip_rect(visible_canvas_rect);
 
     // 3a. Register empty-canvas hit target BEFORE clips/titles/transitions so foreground items win egui hit-testing
@@ -121,10 +153,12 @@ pub fn show(
         )
     });
 
-    // 3b. Paint track backgrounds, titles/captions strips, clips, waveforms, thumbnails, markers, and transitions
+    // 3b. Paint track backgrounds, pinned titles/captions strips, clips, waveforms, thumbnails, markers, and transitions
     let mut active_snap_secs = state.active_snap_secs();
     let (rendered_clip_rects, any_clip_interacted) = tracks::paint_and_interact_tracks(
         ui,
+        &pinned_painter,
+        pinned_canvas_rect,
         &painter,
         &track_slots,
         titles_lane,
@@ -153,7 +187,13 @@ pub fn show(
                 Some(Time::from_secs_f64(state.x_to_secs(pos.x, canvas_left)));
         }
         let rmb_time = state.context_menu_time.unwrap_or(tctx.playhead);
-        context_menu::show_empty_canvas_context_menu(&bg_resp, rmb_time, lang, actions);
+        context_menu::show_empty_canvas_context_menu(
+            &bg_resp,
+            rmb_time,
+            project.timeline.captions_locked,
+            lang,
+            actions,
+        );
 
         drag::handle_external_drops(
             ui,
@@ -166,8 +206,15 @@ pub fn show(
         );
     }
 
-    // 4. Timeline markers, snap guide line, and playhead overlay
-    tracks::paint_canvas_overlays(&painter, &tctx, active_snap_secs, tracks_clip_rect, state);
+    // 4. Timeline markers, snap guide line, and playhead overlay across pinned + scrollable lanes
+    let overlay_painter = ui.painter().with_clip_rect(full_lanes_clip_rect);
+    tracks::paint_canvas_overlays(
+        &overlay_painter,
+        &tctx,
+        active_snap_secs,
+        full_lanes_clip_rect,
+        state,
+    );
 
     // 5. Interactive horizontal scrollbar
     tracks::show_horizontal_scrollbar(ui, &tctx, tracks_clip_rect, state);
@@ -182,8 +229,8 @@ pub fn show(
 mod tests {
     use super::drag::{snap_clip_move, snap_time};
     use super::state::{
-        WheelAction, apply_pan_drag, apply_timeline_wheel, compute_hscroll_metrics,
-        scroll_secs_from_thumb_left,
+        WheelAction, apply_follow_playhead_scroll, apply_pan_drag, apply_timeline_wheel,
+        compute_hscroll_metrics, scroll_secs_from_thumb_left,
     };
     use super::*;
     use egui::{Color32, PointerButton, Vec2};
@@ -395,6 +442,7 @@ mod tests {
                             &empty_sel,
                             None,
                             None,
+                            None,
                             EditTool::Select,
                             Language::En,
                             st,
@@ -589,5 +637,41 @@ mod tests {
         let (snapped, line) = snap_time(4.53, 0.0, &proj, &[], None, 100.0);
         assert_eq!(line, Some(4.5));
         assert!((snapped - 4.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn follow_playhead_auto_scrolls_on_page_turn_and_respects_toggle_and_drags() {
+        let mut st = TimelineViewState {
+            px_per_sec: 100.0,
+            scroll_secs: 0.0,
+            follow_playhead: true,
+            ..Default::default()
+        };
+
+        // Inside viewport (0..8.8s of 10s visible): no scroll change
+        assert!(!apply_follow_playhead_scroll(&mut st, 5.0, 10.0, true));
+        assert_eq!(st.scroll_secs, 0.0);
+
+        // Paused even past right edge: no scroll change
+        assert!(!apply_follow_playhead_scroll(&mut st, 12.0, 10.0, false));
+        assert_eq!(st.scroll_secs, 0.0);
+
+        // Playing past 88% trigger (9.0s > 8.8s): page-turns so playhead sits near 12% left margin (9.0 - 1.2 = 7.8s)
+        assert!(apply_follow_playhead_scroll(&mut st, 9.0, 10.0, true));
+        assert!((st.scroll_secs - 7.8).abs() < 1e-4);
+
+        // Playhead jumps behind viewport left edge (e.g. loop/seek to 2.0s while playing): scrolls back
+        assert!(apply_follow_playhead_scroll(&mut st, 2.0, 10.0, true));
+        assert!((st.scroll_secs - 0.8).abs() < 1e-4);
+
+        // Disabled follow_playhead toggle: no auto-scroll
+        st.follow_playhead = false;
+        assert!(!apply_follow_playhead_scroll(&mut st, 25.0, 10.0, true));
+        assert!((st.scroll_secs - 0.8).abs() < 1e-4);
+
+        // Active pan drag suppresses auto-scroll even when follow_playhead is true
+        st.follow_playhead = true;
+        st.pan_drag = Some((100.0, st.scroll_secs));
+        assert!(!apply_follow_playhead_scroll(&mut st, 25.0, 10.0, true));
     }
 }

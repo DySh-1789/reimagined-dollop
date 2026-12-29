@@ -5,13 +5,14 @@ use crate::panels::{AppAction, EditTool};
 use crate::shortcuts::{self, ShortcutAction};
 use crate::workspace::WorkspacePreset;
 use kadr_core::{
-    AddClips, AddMarker, AddTitle, AddTrack, AspectPreset, CaptionStyle, ClearKeyframes, Clip,
-    ClipAttributesClipboard, ClipId, ClipPropsSnapshot, ColorPreset, Command, CompoundCommand,
-    EditError, InsertFreezeFrame, LinkId, LutGradeParams, Marker, MarkerColor, MediaId,
-    PasteClipAttributes, Project, Rational, RemoveAudioOnly, RemoveClips, RemoveKeyframe,
-    RemoveTitle, RemoveTransition, ReplaceClipAudio, RippleDelete, SetClipAudioDsp, SetClipEffects,
-    SetClipProps, SetKeyframe, SetSequenceSettings, SetTransitionKind, SplitAt, Time, TitlePreset,
-    Track, TrackId, TrackKind, UnlinkClips, UpdateTitle, format_youtube_chapters, remove_autosave,
+    AddCaption, AddClips, AddMarker, AddTitle, AddTrack, AspectPreset, CaptionCue, CaptionStyle,
+    ClearKeyframes, Clip, ClipAttributesClipboard, ClipId, ClipPropsSnapshot, ColorPreset, Command,
+    CompoundCommand, EditError, InsertFreezeFrame, LinkId, LutGradeParams, Marker, MarkerColor,
+    MediaId, PasteClipAttributes, Project, Rational, RemoveAudioOnly, RemoveCaption, RemoveClips,
+    RemoveKeyframe, RemoveTitle, RemoveTransition, ReplaceClipAudio, RippleDelete, SetCaptionStyle,
+    SetCaptionsTrackFlags, SetClipAudioDsp, SetClipEffects, SetClipProps, SetKeyframe,
+    SetSequenceSettings, SetTransitionKind, SplitAt, Time, TitlePreset, Track, TrackId, TrackKind,
+    UnlinkClips, UpdateTitle, format_youtube_chapters, remove_autosave,
 };
 use kadr_playback::PlaybackState;
 use std::any::Any;
@@ -250,41 +251,6 @@ impl Command for SetClipsGainCmd {
     }
 }
 
-/// Local undoable command for switching the active Shorts/Reels caption style preset.
-#[derive(Debug)]
-struct SetCaptionStyleCmd {
-    next: CaptionStyle,
-    prev: Option<CaptionStyle>,
-}
-
-impl SetCaptionStyleCmd {
-    fn new(next: CaptionStyle) -> Self {
-        Self { next, prev: None }
-    }
-}
-
-impl Command for SetCaptionStyleCmd {
-    fn apply(&mut self, project: &mut Project) -> Result<(), EditError> {
-        self.prev = Some(project.timeline.caption_style);
-        project.timeline.caption_style = self.next;
-        Ok(())
-    }
-
-    fn revert(&mut self, project: &mut Project) {
-        if let Some(prev) = self.prev {
-            project.timeline.caption_style = prev;
-        }
-    }
-
-    fn label(&self) -> &str {
-        "Set Caption Style"
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
-}
-
 impl KadrApp {
     fn add_asset_to_timeline(
         &mut self,
@@ -418,6 +384,7 @@ impl KadrApp {
                 self.primary_selected = next_selected;
                 self.selected_transition = None;
                 self.selected_title = None;
+                self.selected_caption = None;
             }
         }
     }
@@ -454,6 +421,14 @@ impl KadrApp {
     }
 
     fn delete_selected(&mut self) {
+        if let Some(caption_id) = self.selected_caption {
+            let before_rev = self.history.revision();
+            self.execute_command(Box::new(RemoveCaption::new(caption_id)));
+            if self.history.revision() != before_rev {
+                self.selected_caption = None;
+            }
+            return;
+        }
         if let Some(title_id) = self.selected_title {
             let before_rev = self.history.revision();
             self.execute_command(Box::new(RemoveTitle::new(title_id)));
@@ -1156,6 +1131,9 @@ impl KadrApp {
                 }
             }
             ShortcutAction::Import => self.open_import_dialog(ctx),
+            ShortcutAction::OpenAiStudio => {
+                self.dialogs.ai_dialog.open = true;
+            }
         }
     }
 
@@ -1177,8 +1155,79 @@ impl KadrApp {
                     self.open_export_dialog();
                 }
             }
-            PaletteCommand::OpenAiDialog | PaletteCommand::AutoCutSilence => {
+            PaletteCommand::OpenAiDialog => {
                 self.dialogs.ai_dialog.open = true;
+            }
+            PaletteCommand::AutoCutSilence => {
+                self.dialogs.ai_dialog.open = true;
+                let primary = self.primary_selected_clip();
+                self.dialogs.ai_dialog.trigger_auto_cut_silence(
+                    ctx,
+                    &self.project,
+                    primary,
+                    self.lang,
+                );
+            }
+            PaletteCommand::AddCaptionAtPlayhead => {
+                let ph = self.playback.playhead();
+                let cue = CaptionCue::new(
+                    ph,
+                    ph + Time::from_secs_f64(2.0),
+                    self.lang.t("New caption", "Новый субтитр"),
+                );
+                let cid = cue.id;
+                let before_rev = self.history.revision();
+                self.execute_command(Box::new(AddCaption::new(cue)));
+                if self.history.revision() != before_rev {
+                    self.selected_caption = Some(cid);
+                    self.selected_clips.clear();
+                    self.primary_selected = None;
+                    self.selected_transition = None;
+                    self.selected_title = None;
+                    ctx.request_repaint();
+                }
+            }
+            PaletteCommand::CycleCaptionStyle => {
+                let all = CaptionStyle::ALL;
+                let cur_idx = all
+                    .iter()
+                    .position(|&s| s == self.project.timeline.caption_style)
+                    .unwrap_or(0);
+                let next = all[(cur_idx + 1) % all.len()];
+                self.execute_command(Box::new(SetCaptionStyle::new(next)));
+                self.set_status(format!(
+                    "{}: {}",
+                    self.lang.t("Caption style", "Стиль субтитров"),
+                    self.lang.t(next.label(), next.label_ru())
+                ));
+                ctx.request_repaint();
+            }
+            PaletteCommand::ToggleCaptionsVisibility => {
+                let next_hidden = !self.project.timeline.captions_hidden;
+                self.execute_command(Box::new(SetCaptionsTrackFlags::new(
+                    Some(next_hidden),
+                    None,
+                )));
+                self.set_status(if next_hidden {
+                    self.lang.t("Captions hidden", "Субтитры скрыты")
+                } else {
+                    self.lang.t("Captions visible", "Субтитры показаны")
+                });
+                ctx.request_repaint();
+            }
+            PaletteCommand::ToggleFollowPlayhead => {
+                self.timeline_state.follow_playhead = !self.timeline_state.follow_playhead;
+                self.set_status(if self.timeline_state.follow_playhead {
+                    self.lang.t(
+                        "Timeline auto-scroll enabled",
+                        "Автоскролл таймлайна включён",
+                    )
+                } else {
+                    self.lang.t(
+                        "Timeline auto-scroll disabled",
+                        "Автоскролл таймлайна выключен",
+                    )
+                });
             }
             PaletteCommand::Undo => {
                 if self.history.undo(&mut self.project) {
@@ -1319,7 +1368,13 @@ impl KadrApp {
                     target_track,
                     at_time,
                 } => self.add_asset_to_timeline(asset_id, target_track, at_time),
-                AppAction::ExecuteCommand(cmd) => self.execute_command(cmd),
+                AppAction::ExecuteCommand(cmd) => {
+                    let is_cap = cmd.is_captions_only();
+                    self.execute_command(cmd);
+                    if is_cap {
+                        ctx.request_repaint();
+                    }
+                }
                 AppAction::SetKeyframe {
                     clip_id,
                     param,
@@ -1387,6 +1442,16 @@ impl KadrApp {
                         self.selected_clips.clear();
                         self.primary_selected = None;
                         self.selected_transition = None;
+                        self.selected_caption = None;
+                    }
+                }
+                AppAction::SelectCaption(cid) => {
+                    self.selected_caption = cid;
+                    if cid.is_some() {
+                        self.selected_clips.clear();
+                        self.primary_selected = None;
+                        self.selected_transition = None;
+                        self.selected_title = None;
                     }
                 }
                 AppAction::AddTitlePreset(preset) => {
@@ -1404,13 +1469,14 @@ impl KadrApp {
                 }
                 AppAction::SetCaptionStyle(style) => {
                     let before_rev = self.history.revision();
-                    self.execute_command(Box::new(SetCaptionStyleCmd::new(style)));
+                    self.execute_command(Box::new(SetCaptionStyle::new(style)));
                     if self.history.revision() != before_rev {
                         self.set_status(format!(
                             "{}: {}",
                             self.lang.t("Caption style", "Стиль субтитров"),
                             self.lang.t(style.label(), style.label_ru())
                         ));
+                        ctx.request_repaint();
                     }
                 }
                 AppAction::ToggleScopes => {
@@ -1431,6 +1497,7 @@ impl KadrApp {
                     self.primary_selected = cid;
                     self.selected_transition = None;
                     self.selected_title = None;
+                    self.selected_caption = None;
                 }
                 AppAction::SelectClips(ids) => {
                     self.primary_selected = ids.first().copied();
@@ -1438,6 +1505,7 @@ impl KadrApp {
                     self.selected_transition = None;
                     if !self.selected_clips.is_empty() {
                         self.selected_title = None;
+                        self.selected_caption = None;
                     }
                 }
                 AppAction::ToggleSelectClip(cid) => {
@@ -1451,18 +1519,21 @@ impl KadrApp {
                     }
                     self.selected_transition = None;
                     self.selected_title = None;
+                    self.selected_caption = None;
                 }
                 AppAction::AddSelectClip(cid) => {
                     self.selected_clips.insert(cid);
                     self.primary_selected = Some(cid);
                     self.selected_transition = None;
                     self.selected_title = None;
+                    self.selected_caption = None;
                 }
                 AppAction::SelectTransition(tid) => {
                     self.selected_transition = tid;
                     self.selected_clips.clear();
                     self.primary_selected = None;
                     self.selected_title = None;
+                    self.selected_caption = None;
                 }
                 AppAction::SetEditTool(tool) => self.edit_tool = tool,
                 AppAction::SplitAtPlayhead => self.split_selected_or_under_playhead(),

@@ -1,5 +1,5 @@
 use egui::{CursorIcon, PointerButton, Pos2, Rect, Vec2};
-use kadr_core::{ClipId, Project, Time, TrackId, TrackKind, TrimEdge};
+use kadr_core::{CaptionId, ClipId, Project, Time, TrackId, TrackKind, TrimEdge};
 
 pub(super) const HEADER_W: f32 = 236.0;
 pub(super) const RULER_H: f32 = 28.0;
@@ -78,6 +78,24 @@ pub(super) enum ActiveTimelineDrag {
         preview_gain_db: f32,
         start_y: f32,
     },
+    CaptionMove {
+        caption_id: CaptionId,
+        orig_start: Time,
+        orig_end: Time,
+        grab_offset_secs: f32,
+        preview_start: Time,
+        preview_end: Time,
+        snap_secs: Option<f64>,
+    },
+    CaptionTrim {
+        caption_id: CaptionId,
+        edge: TrimEdge,
+        orig_start: Time,
+        orig_end: Time,
+        preview_start: Time,
+        preview_end: Time,
+        snap_secs: Option<f64>,
+    },
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -106,6 +124,8 @@ pub(super) enum WheelAction {
 pub struct TimelineViewState {
     pub px_per_sec: f32,
     pub scroll_secs: f32,
+    /// When `true`, automatically scrolls the timeline viewport to keep the playhead in view during playback.
+    pub follow_playhead: bool,
     pub(super) active_drag: Option<ActiveTimelineDrag>,
     pub(super) pan_drag: Option<(f32, f32)>,
     pub(super) hscroll_drag: Option<HScrollDrag>,
@@ -118,6 +138,7 @@ impl Default for TimelineViewState {
         Self {
             px_per_sec: 90.0,
             scroll_secs: 0.0,
+            follow_playhead: true,
             active_drag: None,
             pan_drag: None,
             hscroll_drag: None,
@@ -148,7 +169,9 @@ impl TimelineViewState {
             Some(ActiveTimelineDrag::Move { snap_secs, .. })
             | Some(ActiveTimelineDrag::Trim { snap_secs, .. })
             | Some(ActiveTimelineDrag::Rolling { snap_secs, .. })
-            | Some(ActiveTimelineDrag::Slide { snap_secs, .. }) => *snap_secs,
+            | Some(ActiveTimelineDrag::Slide { snap_secs, .. })
+            | Some(ActiveTimelineDrag::CaptionMove { snap_secs, .. })
+            | Some(ActiveTimelineDrag::CaptionTrim { snap_secs, .. }) => *snap_secs,
             Some(ActiveTimelineDrag::Slip { .. })
             | Some(ActiveTimelineDrag::Marquee { .. })
             | Some(ActiveTimelineDrag::FadeIn { .. })
@@ -168,9 +191,53 @@ impl TimelineViewState {
             | Some(ActiveTimelineDrag::FadeOut { clip_id, .. })
             | Some(ActiveTimelineDrag::VolumeDrag { clip_id, .. }) => Some(*clip_id),
             Some(ActiveTimelineDrag::Rolling { left_clip_id, .. }) => Some(*left_clip_id),
-            Some(ActiveTimelineDrag::Marquee { .. }) | None => None,
+            Some(ActiveTimelineDrag::Marquee { .. })
+            | Some(ActiveTimelineDrag::CaptionMove { .. })
+            | Some(ActiveTimelineDrag::CaptionTrim { .. })
+            | None => None,
         }
     }
+
+    pub(super) fn dragged_caption_id(&self) -> Option<CaptionId> {
+        match &self.active_drag {
+            Some(ActiveTimelineDrag::CaptionMove { caption_id, .. })
+            | Some(ActiveTimelineDrag::CaptionTrim { caption_id, .. }) => Some(*caption_id),
+            _ => None,
+        }
+    }
+}
+
+/// Page-turn auto-scroll helper: keeps `playhead_secs` visible while playing by advancing
+/// `state.scroll_secs` whenever the playhead crosses past the right trigger zone (88% of viewport)
+/// or jumps behind the left edge, placing it comfortably near the left margin (12% of viewport).
+pub(super) fn apply_follow_playhead_scroll(
+    state: &mut TimelineViewState,
+    playhead_secs: f32,
+    visible_secs: f32,
+    is_playing: bool,
+) -> bool {
+    if !state.follow_playhead
+        || !is_playing
+        || !playhead_secs.is_finite()
+        || !visible_secs.is_finite()
+        || visible_secs <= 0.05
+        || state.active_drag.is_some()
+        || state.pan_drag.is_some()
+        || state.hscroll_drag.is_some()
+    {
+        return false;
+    }
+    let playhead = playhead_secs.max(0.0);
+    let left_edge = state.scroll_secs.max(0.0);
+    let right_trigger = left_edge + visible_secs * 0.88;
+    if playhead > right_trigger || playhead < left_edge {
+        let next = (playhead - visible_secs * 0.12).max(0.0);
+        if (next - state.scroll_secs).abs() > 1e-4 {
+            state.scroll_secs = next;
+            return true;
+        }
+    }
+    false
 }
 
 pub(super) struct TrackSlot {
@@ -247,6 +314,11 @@ pub(super) fn update_pointer_and_pan_state(
                 project.timeline.find_clip(*left_clip_id).is_some()
                     && project.timeline.find_clip(*right_clip_id).is_some()
             }
+            Some(ActiveTimelineDrag::CaptionMove { caption_id, .. })
+            | Some(ActiveTimelineDrag::CaptionTrim { caption_id, .. }) => {
+                !project.timeline.captions_locked
+                    && project.timeline.find_caption(*caption_id).is_some()
+            }
         };
         if !drag_valid {
             state.active_drag = None;
@@ -254,8 +326,8 @@ pub(super) fn update_pointer_and_pan_state(
         if mmb_pressed
             && state.active_drag.is_none()
             && state.hscroll_drag.is_none()
+            && ui.rect_contains_pointer(canvas_rect)
             && let Some(ptr) = ptr_pos
-            && canvas_rect.contains(ptr)
         {
             state.pan_drag = Some((ptr.x, state.scroll_secs));
         }

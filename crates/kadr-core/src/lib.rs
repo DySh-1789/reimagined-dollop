@@ -16,8 +16,8 @@ pub mod transition;
 
 pub use budget::{MemoryBudget, MemoryBudgetPreset};
 pub use captions::{
-    CaptionCue, CaptionId, CaptionStyle, caption_active_word_index, caption_pop_scale, format_ass,
-    format_srt, format_vtt, parse_srt, parse_vtt,
+    CaptionCue, CaptionId, CaptionStyle, CaptionWord, caption_active_word_index, caption_pop_scale,
+    format_ass, format_ass_styled, format_srt, format_vtt, is_webvtt_content, parse_srt, parse_vtt,
 };
 pub use clip::{
     BlendMode, Clip, ClipAudio, ClipAudioDsp, ClipEffectsParams, ClipId, ColorPreset, EffectId,
@@ -29,10 +29,10 @@ pub use command::{
     History, ImportMedia, InsertFreezeFrame, LinkClips, MAX_HISTORY, MoveClips,
     PasteClipAttributes, RelocateMedia, RemoveAudioOnly, RemoveCaption, RemoveClips,
     RemoveKeyframe, RemoveMarker, RemoveTitle, RemoveTrack, RemoveTransition, ReplaceCaptions,
-    ReplaceClipAudio, RippleDelete, RippleTrim, RollingEdit, SetClipAudioDsp, SetClipEffects,
-    SetClipProps, SetKeyframe, SetSequenceSettings, SetTrackFlags, SetTransitionDuration,
-    SetTransitionKind, SlideClip, SlipClip, SplitAt, TrimClip, TrimEdge, UnlinkClips,
-    UpdateCaption, UpdateMarker, UpdateTitle,
+    ReplaceClipAudio, RippleDelete, RippleTrim, RollingEdit, SetCaptionStyle,
+    SetCaptionsTrackFlags, SetClipAudioDsp, SetClipEffects, SetClipProps, SetKeyframe,
+    SetSequenceSettings, SetTrackFlags, SetTransitionDuration, SetTransitionKind, SlideClip,
+    SlipClip, SplitAt, TrimClip, TrimEdge, UnlinkClips, UpdateCaption, UpdateMarker, UpdateTitle,
 };
 pub use frame::{PixelFormat, Plane, VideoFrame, next_frame_id};
 pub use io::{

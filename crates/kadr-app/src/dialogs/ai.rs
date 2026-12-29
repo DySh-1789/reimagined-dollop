@@ -10,7 +10,8 @@ use crossbeam_channel::{Receiver, bounded};
 use egui::Color32;
 use kadr_audio::{LoudnessStats, SilenceConfig, detect_silences, measure_loudness};
 use kadr_core::{
-    CaptionCue, CaptionId, ClipId, Project, Time, format_srt, format_vtt, parse_srt, parse_vtt,
+    CaptionCue, CaptionId, ClipId, Project, Time, format_srt, format_vtt, is_webvtt_content,
+    parse_srt, parse_vtt,
 };
 use kadr_media::decode_audio_streaming_cancellable;
 use std::io;
@@ -275,18 +276,49 @@ impl AiDialogState {
 
     fn refresh_tinyasr_model_status(&mut self) {
         let found = find_tinyasr_model(self.tinyasr_model);
-        let extra_dir = if !self.tinyasr_model_path.trim().is_empty() {
-            Path::new(self.tinyasr_model_path.trim()).parent()
+        let trimmed = self.tinyasr_model_path.trim();
+        let custom_exists = !trimmed.is_empty() && Path::new(trimmed).is_file();
+        let extra_dir = if !trimmed.is_empty() {
+            Path::new(trimmed).parent()
         } else {
             found.as_deref().and_then(Path::parent)
         };
         let vad_ready = find_silero_vad(extra_dir).is_some();
-        self.cached_model_bundled = found.as_deref().is_some_and(is_bundled_path);
-        self.cached_model_ready = found.is_some() && vad_ready;
-        if self.tinyasr_model_path.trim().is_empty()
+        self.cached_model_bundled = if custom_exists {
+            is_bundled_path(Path::new(trimmed))
+        } else {
+            found.as_deref().is_some_and(is_bundled_path)
+        };
+        self.cached_model_ready = (custom_exists || found.is_some()) && vad_ready;
+        if trimmed.is_empty()
             && let Some(p) = found
         {
             self.tinyasr_model_path = p.to_string_lossy().into_owned();
+        }
+    }
+
+    pub fn trigger_auto_cut_silence(
+        &mut self,
+        ctx: &egui::Context,
+        project: &Project,
+        primary_selected: Option<ClipId>,
+        lang: Language,
+    ) {
+        self.open = true;
+        if self.is_audio_running() {
+            return;
+        }
+        if let Some(target) = resolve_selected_audio_target(project, primary_selected) {
+            self.start_audio_silence(ctx.clone(), target, self.silence_cfg, true, lang);
+        } else {
+            self.last_status = None;
+            self.last_error = Some(
+                lang.t(
+                    "Select a clip with audio on the timeline first.",
+                    "Сначала выберите клип со звуком на таймлайне.",
+                )
+                .to_string(),
+            );
         }
     }
 
@@ -382,13 +414,27 @@ impl AiDialogState {
                 .as_ref()
                 .is_some_and(std::thread::JoinHandle::is_finished)
         {
-            if let Some(handle) = self.worker_handle.take() {
-                let _ = handle.join();
-            }
+            let panicked = self
+                .worker_handle
+                .take()
+                .is_some_and(|handle| handle.join().is_err());
             if let Some(rx) = self.result_rx.take()
                 && let Ok(res) = rx.try_recv()
             {
                 finished_result = Some(res);
+            } else {
+                let err = if panicked {
+                    lang.t(
+                        "TinyASR worker panicked unexpectedly.",
+                        "Фоновый поток TinyASR завершился аварийно.",
+                    )
+                } else {
+                    lang.t(
+                        "TinyASR worker exited without a result.",
+                        "Фоновый поток TinyASR завершился без результата.",
+                    )
+                };
+                finished_result = Some(Err(err.to_string()));
             }
         }
 
@@ -431,13 +477,30 @@ impl AiDialogState {
                 .as_ref()
                 .is_some_and(std::thread::JoinHandle::is_finished)
         {
-            if let Some(handle) = self.audio_handle.take() {
-                let _ = handle.join();
-            }
+            let panicked = self
+                .audio_handle
+                .take()
+                .is_some_and(|handle| handle.join().is_err());
             if let Some(rx) = self.audio_rx.take()
                 && let Ok(res) = rx.try_recv()
             {
                 audio_res = Some(res);
+            } else {
+                self.auto_cut_on_detect = false;
+                let err = if panicked {
+                    lang.t(
+                        "Audio worker panicked unexpectedly.",
+                        "Фоновый аудио-поток завершился аварийно.",
+                    )
+                } else if self.audio_cancel_flag.load(Ordering::Acquire) {
+                    lang.t("Audio processing cancelled", "Обработка аудио отменена")
+                } else {
+                    lang.t(
+                        "Audio worker exited without a result.",
+                        "Фоновый аудио-поток завершился без результата.",
+                    )
+                };
+                audio_res = Some(Err(err.to_string()));
             }
         }
         if let Some(res) = audio_res {
@@ -558,13 +621,27 @@ impl AiDialogState {
                 .as_ref()
                 .is_some_and(std::thread::JoinHandle::is_finished)
         {
-            if let Some(handle) = self.download_handle.take() {
-                let _ = handle.join();
-            }
+            let panicked = self
+                .download_handle
+                .take()
+                .is_some_and(|handle| handle.join().is_err());
             if let Some(rx) = self.download_rx.take()
                 && let Ok(res) = rx.try_recv()
             {
                 download_res = Some(res);
+            } else {
+                let err = if panicked {
+                    lang.t(
+                        "Model download worker panicked unexpectedly.",
+                        "Поток загрузки модели завершился аварийно.",
+                    )
+                } else {
+                    lang.t(
+                        "Model download worker exited without a result.",
+                        "Поток загрузки модели завершился без результата.",
+                    )
+                };
+                download_res = Some(Err(err.to_string()));
             }
         }
         if let Some(res) = download_res {
@@ -608,13 +685,27 @@ impl AiDialogState {
                 .as_ref()
                 .is_some_and(std::thread::JoinHandle::is_finished)
         {
-            if let Some(handle) = self.vocal_download_handle.take() {
-                let _ = handle.join();
-            }
+            let panicked = self
+                .vocal_download_handle
+                .take()
+                .is_some_and(|handle| handle.join().is_err());
             if let Some(rx) = self.vocal_download_rx.take()
                 && let Ok(res) = rx.try_recv()
             {
                 vocal_dl_res = Some(res);
+            } else {
+                let err = if panicked {
+                    lang.t(
+                        "MDX-Net download worker panicked unexpectedly.",
+                        "Поток загрузки MDX-Net завершился аварийно.",
+                    )
+                } else {
+                    lang.t(
+                        "MDX-Net download worker exited without a result.",
+                        "Поток загрузки MDX-Net завершился без результата.",
+                    )
+                };
+                vocal_dl_res = Some(Err(err.to_string()));
             }
         }
         if let Some(res) = vocal_dl_res {
@@ -628,6 +719,7 @@ impl AiDialogState {
                 Ok(path) => {
                     self.vocal_model_path = path.to_string_lossy().into_owned();
                     self.cached_vocal_model_ready = find_cached_vocal_model().is_some();
+                    self.help_status_cache = None;
                     self.last_error = None;
                     let msg = format!(
                         "{}: {}",
@@ -944,26 +1036,26 @@ impl AiDialogState {
         let spawn_res = std::thread::Builder::new()
             .name("kadr-audio-loudness".to_string())
             .spawn(move || {
-                if cancel.load(Ordering::Acquire) {
-                    return;
-                }
-                let res = decode_clip_audio_range(&target, &cancel, lang).map(|clipped| {
-                    let stats = measure_loudness(&clipped, target.sample_rate, target_lufs);
-                    AudioJobResult::Loudness {
-                        clip_id: target.clip_id,
-                        target_lufs,
-                        stats,
-                    }
-                });
-                if !cancel.load(Ordering::Acquire) {
-                    let _ = tx.send(res);
-                    ctx.request_repaint();
-                }
+                let res = if cancel.load(Ordering::Acquire) {
+                    Err(lang.t("Cancelled", "Отменено").to_string())
+                } else {
+                    decode_clip_audio_range(&target, &cancel, lang).map(|clipped| {
+                        let stats = measure_loudness(&clipped, target.sample_rate, target_lufs);
+                        AudioJobResult::Loudness {
+                            clip_id: target.clip_id,
+                            target_lufs,
+                            stats,
+                        }
+                    })
+                };
+                let _ = tx.send(res);
+                ctx.request_repaint();
             });
         match spawn_res {
             Ok(h) => self.audio_handle = Some(h),
             Err(e) => {
                 self.audio_rx = None;
+                self.last_status = None;
                 self.last_error = Some(format!(
                     "{}: {e}",
                     lang.t(
@@ -980,12 +1072,14 @@ impl AiDialogState {
         ctx: egui::Context,
         target: ClipAudioTarget,
         cfg: SilenceConfig,
+        auto_cut: bool,
         lang: Language,
     ) {
         if self.is_audio_running() {
             return;
         }
         self.cancel_audio_and_join();
+        self.auto_cut_on_detect = auto_cut;
         let cancel = Arc::new(AtomicBool::new(false));
         self.audio_cancel_flag = Arc::clone(&cancel);
         let (tx, rx) = bounded(1);
@@ -998,25 +1092,26 @@ impl AiDialogState {
         let spawn_res = std::thread::Builder::new()
             .name("kadr-audio-silence".to_string())
             .spawn(move || {
-                if cancel.load(Ordering::Acquire) {
-                    return;
-                }
-                let res = decode_clip_audio_range(&target, &cancel, lang).map(|clipped| {
-                    let intervals = detect_silences(&clipped, target.sample_rate, cfg);
-                    AudioJobResult::Silences {
-                        clip_id: target.clip_id,
-                        intervals,
-                    }
-                });
-                if !cancel.load(Ordering::Acquire) {
-                    let _ = tx.send(res);
-                    ctx.request_repaint();
-                }
+                let res = if cancel.load(Ordering::Acquire) {
+                    Err(lang.t("Cancelled", "Отменено").to_string())
+                } else {
+                    decode_clip_audio_range(&target, &cancel, lang).map(|clipped| {
+                        let intervals = detect_silences(&clipped, target.sample_rate, cfg);
+                        AudioJobResult::Silences {
+                            clip_id: target.clip_id,
+                            intervals,
+                        }
+                    })
+                };
+                let _ = tx.send(res);
+                ctx.request_repaint();
             });
         match spawn_res {
             Ok(h) => self.audio_handle = Some(h),
             Err(e) => {
                 self.audio_rx = None;
+                self.auto_cut_on_detect = false;
+                self.last_status = None;
                 self.last_error = Some(format!(
                     "{}: {e}",
                     lang.t(
@@ -1099,6 +1194,9 @@ impl AiDialogState {
                                         .clicked()
                                     {
                                         self.help_open = !self.help_open;
+                                        if self.help_open {
+                                            self.help_status_cache = None;
+                                        }
                                     }
                                 },
                             );
@@ -1299,7 +1397,10 @@ impl AiDialogState {
                                                 .load(Ordering::Relaxed)
                                                 as f64
                                                 / (1024.0 * 1024.0);
-                                            ui.label(format!("{mb:.1} MB"));
+                                            ui.label(format!(
+                                                "{mb:.1} {}",
+                                                lang.t("MB", "МБ")
+                                            ));
                                             if ui.button(lang.t("Cancel", "Отмена")).clicked() {
                                                 trigger_cancel_download = true;
                                             }
@@ -1361,37 +1462,39 @@ impl AiDialogState {
                                     ui.end_row();
 
                                     ui.label(lang.t("Model File:", "Файл модели:"));
-                                    ui.horizontal(|ui| {
-                                        ui.add(
-                                            egui::TextEdit::singleline(
-                                                &mut self.tinyasr_model_path,
-                                            )
-                                            .desired_width(245.0)
-                                            .hint_text(self.tinyasr_model.filename()),
-                                        );
-                                        if ui
-                                            .button(lang.t("Auto", "Авто"))
-                                            .on_hover_text(lang.t(
-                                                "Locate bundled or cached TinyASR model",
-                                                "Найти встроенную или скачанную модель TinyASR",
-                                            ))
-                                            .clicked()
-                                        {
-                                            self.tinyasr_model_path =
-                                                find_tinyasr_model(self.tinyasr_model)
-                                                    .map(|p| p.to_string_lossy().into_owned())
-                                                    .unwrap_or_default();
-                                            self.refresh_tinyasr_model_status();
-                                        }
-                                        if ui.button(lang.t("Browse...", "Обзор...")).clicked()
-                                            && let Some(p) = rfd::FileDialog::new()
-                                                .add_filter("TinyASR Model", &["tzf", "gz"])
-                                                .pick_file()
-                                        {
-                                            self.tinyasr_model_path =
-                                                p.to_string_lossy().into_owned();
-                                            self.refresh_tinyasr_model_status();
-                                        }
+                                    ui.add_enabled_ui(!is_downloading, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.add(
+                                                egui::TextEdit::singleline(
+                                                    &mut self.tinyasr_model_path,
+                                                )
+                                                .desired_width(245.0)
+                                                .hint_text(self.tinyasr_model.filename()),
+                                            );
+                                            if ui
+                                                .button(lang.t("Auto", "Авто"))
+                                                .on_hover_text(lang.t(
+                                                    "Locate bundled or cached TinyASR model",
+                                                    "Найти встроенную или скачанную модель TinyASR",
+                                                ))
+                                                .clicked()
+                                            {
+                                                self.tinyasr_model_path =
+                                                    find_tinyasr_model(self.tinyasr_model)
+                                                        .map(|p| p.to_string_lossy().into_owned())
+                                                        .unwrap_or_default();
+                                                self.refresh_tinyasr_model_status();
+                                            }
+                                            if ui.button(lang.t("Browse...", "Обзор...")).clicked()
+                                                && let Some(p) = rfd::FileDialog::new()
+                                                    .add_filter("TinyASR Model", &["tzf", "gz"])
+                                                    .pick_file()
+                                            {
+                                                self.tinyasr_model_path =
+                                                    p.to_string_lossy().into_owned();
+                                                self.refresh_tinyasr_model_status();
+                                            }
+                                        });
                                     });
                                     ui.end_row();
                                 });
@@ -1538,26 +1641,33 @@ impl AiDialogState {
 
                                     ui.label(lang.t("ONNX Model:", "ONNX-модель:"));
                                     ui.horizontal(|ui| {
-                                        ui.add(
-                                            egui::TextEdit::singleline(&mut self.vocal_model_path)
+                                        ui.add_enabled_ui(!vocal_downloading, |ui| {
+                                            ui.add(
+                                                egui::TextEdit::singleline(
+                                                    &mut self.vocal_model_path,
+                                                )
                                                 .desired_width(220.0)
                                                 .hint_text(mdx_vocal_model_filename()),
-                                        );
-                                        if ui.button(lang.t("Browse...", "Обзор...")).clicked()
-                                            && let Some(p) = rfd::FileDialog::new()
-                                                .add_filter("ONNX Model", &["onnx"])
-                                                .pick_file()
-                                        {
-                                            self.vocal_model_path =
-                                                p.to_string_lossy().into_owned();
-                                        }
+                                            );
+                                            if ui.button(lang.t("Browse...", "Обзор...")).clicked()
+                                                && let Some(p) = rfd::FileDialog::new()
+                                                    .add_filter("ONNX Model", &["onnx"])
+                                                    .pick_file()
+                                            {
+                                                self.vocal_model_path =
+                                                    p.to_string_lossy().into_owned();
+                                            }
+                                        });
                                         if vocal_downloading {
                                             let mb = self
                                                 .vocal_download_progress_bytes
                                                 .load(Ordering::Relaxed)
                                                 as f64
                                                 / (1024.0 * 1024.0);
-                                            ui.label(format!("{mb:.1} MB"));
+                                            ui.label(format!(
+                                                "{mb:.1} {}",
+                                                lang.t("MB", "МБ")
+                                            ));
                                             if ui.button(lang.t("Cancel", "Отмена")).clicked() {
                                                 trigger_cancel_vocal_download = true;
                                             }
@@ -1744,11 +1854,21 @@ impl AiDialogState {
                                             .collect::<Vec<_>>()
                                             .join("\n");
                                     }
+                                    let captions_locked = project.timeline.captions_locked;
                                     if ui
                                         .add_enabled(
-                                            !project.timeline.captions.is_empty(),
+                                            !project.timeline.captions.is_empty()
+                                                && !captions_locked,
                                             egui::Button::new(lang.t("Clear", "Очистить")),
                                         )
+                                        .on_disabled_hover_text(if captions_locked {
+                                            lang.t(
+                                                "Captions track is locked",
+                                                "Дорожка субтитров заблокирована",
+                                            )
+                                        } else {
+                                            ""
+                                        })
                                         .clicked()
                                     {
                                         let msg = lang
@@ -1822,7 +1942,16 @@ impl AiDialogState {
                                         }
                                     }
                                     if ui
-                                        .button(lang.t("Import SRT/VTT", "Импорт SRT/VTT"))
+                                        .add_enabled(
+                                            !captions_locked,
+                                            egui::Button::new(
+                                                lang.t("Import SRT/VTT", "Импорт SRT/VTT"),
+                                            ),
+                                        )
+                                        .on_disabled_hover_text(lang.t(
+                                            "Captions track is locked",
+                                            "Дорожка субтитров заблокирована",
+                                        ))
                                         .clicked()
                                         && let Some(path) = rfd::FileDialog::new()
                                             .add_filter("Subtitles", &["srt", "vtt"])
@@ -1830,29 +1959,43 @@ impl AiDialogState {
                                     {
                                         match std::fs::read_to_string(&path) {
                                             Ok(content) => {
-                                                let is_vtt = path
-                                                    .extension()
-                                                    .and_then(|e| e.to_str())
-                                                    .is_some_and(|e| {
-                                                        e.eq_ignore_ascii_case("vtt")
-                                                    });
+                                                let is_vtt = is_webvtt_content(&content)
+                                                    || path
+                                                        .extension()
+                                                        .and_then(|e| e.to_str())
+                                                        .is_some_and(|e| {
+                                                            e.eq_ignore_ascii_case("vtt")
+                                                        });
                                                 let cues = if is_vtt {
                                                     parse_vtt(&content)
                                                 } else {
                                                     parse_srt(&content)
                                                 };
-                                                let msg = format!(
-                                                    "{}: {}",
-                                                    lang.t(
-                                                        "Imported cues",
-                                                        "Импортировано реплик"
-                                                    ),
-                                                    cues.len()
-                                                );
-                                                self.last_error = None;
-                                                self.last_status = Some(msg.clone());
-                                                actions.push(AiDialogAction::ReplaceCaptions(cues));
-                                                actions.push(AiDialogAction::Status(msg));
+                                                if cues.is_empty() {
+                                                    self.last_status = None;
+                                                    self.last_error = Some(
+                                                        lang.t(
+                                                            "No valid subtitle cues found in file. Existing subtitles were kept.",
+                                                            "В файле не найдено корректных субтитров. Текущие субтитры сохранены.",
+                                                        )
+                                                        .to_string(),
+                                                    );
+                                                } else {
+                                                    let msg = format!(
+                                                        "{}: {}",
+                                                        lang.t(
+                                                            "Imported cues",
+                                                            "Импортировано реплик"
+                                                        ),
+                                                        cues.len()
+                                                    );
+                                                    self.last_error = None;
+                                                    self.last_status = Some(msg.clone());
+                                                    actions.push(AiDialogAction::ReplaceCaptions(
+                                                        cues,
+                                                    ));
+                                                    actions.push(AiDialogAction::Status(msg));
+                                                }
                                             }
                                             Err(e) => {
                                                 self.last_error = Some(format!(
@@ -1877,38 +2020,52 @@ impl AiDialogState {
                             ));
                         } else {
                             let fps = project.settings.fps;
+                            let captions_locked = project.timeline.captions_locked;
                             egui::ScrollArea::vertical()
                                 .id_salt("ai_captions_list")
                                 .max_height(140.0)
                                 .show(ui, |ui| {
                                     for (idx, cue) in project.timeline.captions.iter().enumerate() {
-                                        ui.horizontal(|ui| {
-                                            ui.monospace(format!(
-                                                "{:>2}. {} - {}",
-                                                idx + 1,
-                                                cue.start.format_timecode(fps),
-                                                cue.end.format_timecode(fps)
-                                            ));
-                                            let preview_text = cue.text.replace('\n', " ");
-                                            ui.label(preview_text);
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    if ui
-                                                        .small_button("x")
-                                                        .on_hover_text(lang.t(
-                                                            "Remove subtitle cue",
-                                                            "Удалить субтитр",
-                                                        ))
-                                                        .clicked()
-                                                    {
-                                                        actions.push(
-                                                            AiDialogAction::RemoveCaption(cue.id),
-                                                        );
-                                                    }
-                                                },
-                                            );
-                                        });
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if ui
+                                                    .add_enabled(
+                                                        !captions_locked,
+                                                        egui::Button::new("x").small(),
+                                                    )
+                                                    .on_hover_text(lang.t(
+                                                        "Remove subtitle cue",
+                                                        "Удалить субтитр",
+                                                    ))
+                                                    .clicked()
+                                                {
+                                                    actions.push(AiDialogAction::RemoveCaption(
+                                                        cue.id,
+                                                    ));
+                                                }
+                                                ui.with_layout(
+                                                    egui::Layout::left_to_right(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        ui.monospace(format!(
+                                                            "{:>2}. {} - {}",
+                                                            idx + 1,
+                                                            cue.start.format_timecode(fps),
+                                                            cue.end.format_timecode(fps)
+                                                        ));
+                                                        let preview_text =
+                                                            cue.text.replace('\n', " ");
+                                                        ui.add(
+                                                            egui::Label::new(preview_text)
+                                                                .truncate(),
+                                                        )
+                                                        .on_hover_text(&cue.text);
+                                                    },
+                                                );
+                                            },
+                                        );
                                     }
                                 });
                         }
@@ -2133,7 +2290,8 @@ impl AiDialogState {
         if trigger_silence
             && let Some(target) = resolve_selected_audio_target(project, primary_selected)
         {
-            self.start_audio_silence(ctx.clone(), target, self.silence_cfg, lang);
+            let auto_cut = self.auto_cut_on_detect;
+            self.start_audio_silence(ctx.clone(), target, self.silence_cfg, auto_cut, lang);
         }
 
         if trigger_cancel_vocal_download {
@@ -2181,16 +2339,14 @@ impl AiDialogState {
         }
 
         if trigger_tinyasr {
-            if let Some(target) = resolve_transcription_target(project, primary_selected) {
-                self.start_tinyasr(ctx.clone(), target, lang);
-            } else {
-                self.last_error = Some(
-                    lang.t(
-                        "No media asset found in project. Import an audio/video clip first.",
-                        "В проекте нет медиафайлов. Сначала импортируйте аудио или видео.",
-                    )
-                    .to_string(),
-                );
+            match resolve_transcription_target(project, primary_selected, lang) {
+                Ok(target) => {
+                    self.start_tinyasr(ctx.clone(), target, lang);
+                }
+                Err(err) => {
+                    self.last_status = None;
+                    self.last_error = Some(err);
+                }
             }
         }
 
@@ -2536,6 +2692,47 @@ impl Drop for PartFileGuard {
     }
 }
 
+static DOWNLOAD_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn verify_gzip_header(path: &Path) -> io::Result<bool> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path)?;
+    let mut magic = [0u8; 2];
+    let n = f.read(&mut magic)?;
+    Ok(n == 2 && magic == [0x1f, 0x8b])
+}
+
+fn replace_file_atomically(part_path: &Path, final_path: &Path) -> io::Result<()> {
+    let parent = final_path.parent().unwrap_or_else(|| Path::new("."));
+    let filename = final_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("model.bin");
+    let seq = DOWNLOAD_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let backup_path = parent.join(format!(".{filename}.bak.{}.{seq}", std::process::id()));
+
+    let had_existing = final_path.exists();
+    if had_existing {
+        let _ = std::fs::remove_file(&backup_path);
+        std::fs::rename(final_path, &backup_path)?;
+    }
+
+    match std::fs::rename(part_path, final_path) {
+        Ok(()) => {
+            if had_existing {
+                let _ = std::fs::remove_file(&backup_path);
+            }
+            Ok(())
+        }
+        Err(err) => {
+            if had_existing {
+                let _ = std::fs::rename(&backup_path, final_path);
+            }
+            Err(err)
+        }
+    }
+}
+
 fn download_tinyasr_file(
     url: &str,
     final_path: &Path,
@@ -2555,10 +2752,17 @@ fn download_tinyasr_file(
         .and_then(|n| n.to_str())
         .unwrap_or("model.bin");
     let parent = final_path.parent().unwrap_or_else(|| Path::new("."));
-    let part_path = parent.join(format!("{filename}.part"));
+    let seq = DOWNLOAD_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let part_path = parent.join(format!(".{filename}.part.{pid}.{seq}"));
+    let stderr_path = parent.join(format!(".{filename}.stderr.{pid}.{seq}.tmp"));
     let _ = std::fs::remove_file(&part_path);
     let mut part_guard = PartFileGuard::new(part_path.clone());
+    let _stderr_guard = PartFileGuard::new(stderr_path.clone());
 
+    let stderr_file = std::fs::File::create(&stderr_path)
+        .map(Stdio::from)
+        .unwrap_or_else(|_| Stdio::null());
     let mut cmd = ProcessCommand::new("curl");
     cmd.arg("-fL")
         .arg("--proto")
@@ -2577,7 +2781,7 @@ fn download_tinyasr_file(
         .arg(&part_path)
         .arg(url)
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(stderr_file);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -2617,8 +2821,14 @@ fn download_tinyasr_file(
         match child.try_wait() {
             Ok(Some(status)) => {
                 if !status.success() {
+                    let tail = read_stderr_tail(&stderr_path);
+                    let detail = if tail.is_empty() {
+                        format!("{filename}, {status}")
+                    } else {
+                        format!("{filename}, {status}: {tail}")
+                    };
                     return Err(format!(
-                        "{} ({filename}, {status})",
+                        "{} ({detail})",
                         ui_lang.t(
                             "Model download failed (curl exited with error)",
                             "Ошибка загрузки модели (curl завершился с ошибкой)"
@@ -2647,12 +2857,18 @@ fn download_tinyasr_file(
             )
             .to_string());
     }
+    if filename.ends_with(".gz") && !verify_gzip_header(&part_path).unwrap_or(false) {
+        return Err(format!(
+            "{} ({filename})",
+            ui_lang.t(
+                "Downloaded file is corrupted (invalid gzip header)",
+                "Скачанный файл повреждён (неверный заголовок gzip)"
+            )
+        ));
+    }
     progress_bytes.store(base_progress.saturating_add(size), Ordering::Relaxed);
 
-    if final_path.exists() {
-        let _ = std::fs::remove_file(final_path);
-    }
-    std::fs::rename(&part_path, final_path).map_err(|e| {
+    replace_file_atomically(&part_path, final_path).map_err(|e| {
         format!(
             "{}: {e}",
             ui_lang.t(
@@ -2741,11 +2957,26 @@ pub fn mdx_vocal_model_download_url() -> &'static str {
 }
 
 pub fn default_vocal_models_dir() -> PathBuf {
-    default_tinyasr_models_dir()
-        .parent()
-        .and_then(Path::parent)
-        .map(|p| p.join("vocal_models"))
-        .unwrap_or_else(|| PathBuf::from("vocal_models"))
+    #[cfg(target_os = "windows")]
+    if let Ok(local) = std::env::var("LOCALAPPDATA")
+        && !local.trim().is_empty()
+    {
+        return PathBuf::from(local).join("kadr").join("vocal_models");
+    }
+    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME")
+        && !xdg.trim().is_empty()
+    {
+        return PathBuf::from(xdg).join("kadr").join("vocal_models");
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        return PathBuf::from(home)
+            .join(".cache")
+            .join("kadr")
+            .join("vocal_models");
+    }
+    std::env::temp_dir().join("kadr").join("vocal_models")
 }
 
 fn find_cached_vocal_model() -> Option<PathBuf> {
@@ -2865,9 +3096,11 @@ fn run_vocal_model_download(
         )
     })?;
 
+    let seq = DOWNLOAD_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
     let final_path = models_dir.join(mdx_vocal_model_filename());
-    let part_path = models_dir.join(format!("{}.part", mdx_vocal_model_filename()));
-    let stderr_path = models_dir.join("vocal_download.stderr.tmp");
+    let part_path = models_dir.join(format!(".{}.part.{pid}.{seq}", mdx_vocal_model_filename()));
+    let stderr_path = models_dir.join(format!(".vocal_download.stderr.{pid}.{seq}.tmp"));
     let _ = std::fs::remove_file(&part_path);
     let mut part_guard = PartFileGuard::new(part_path.clone());
     let _stderr_guard = PartFileGuard::new(stderr_path.clone());
@@ -2969,10 +3202,7 @@ fn run_vocal_model_download(
             .to_string());
     }
     progress_bytes.store(size, Ordering::Relaxed);
-    if final_path.exists() {
-        let _ = std::fs::remove_file(&final_path);
-    }
-    std::fs::rename(&part_path, &final_path).map_err(|e| {
+    replace_file_atomically(&part_path, &final_path).map_err(|e| {
         format!(
             "{}: {e}",
             ui_lang.t(

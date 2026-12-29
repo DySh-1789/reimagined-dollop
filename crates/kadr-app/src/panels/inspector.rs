@@ -2,13 +2,13 @@ use super::AppAction;
 use crate::i18n::Language;
 use crate::theme;
 use egui::{Color32, RichText};
-use kadr_core::captions::CaptionStyle;
+use kadr_core::captions::{CaptionId, CaptionStyle};
 use kadr_core::lut::{CinemaLutPreset, LutGradeParams, parse_cube_lut};
 use kadr_core::{
     BlendMode, Clip, ClipAudioDsp, ClipId, ClipPropsSnapshot, ColorPreset, Easing, KeyframeParam,
-    LinkClips, Project, Rational, RemoveTransition, SetClipProps, SetTransitionDuration,
-    TICKS_PER_SECOND, Time, TitleAlign, TitleAnimation, TitleId, TitlePreset, TrackId,
-    TransitionId, TransitionKind, UnlinkClips,
+    LinkClips, Project, Rational, RemoveCaption, RemoveTransition, SetCaptionsTrackFlags,
+    SetClipProps, SetTransitionDuration, TICKS_PER_SECOND, Time, TitleAlign, TitleAnimation,
+    TitleId, TitlePreset, TrackId, TransitionId, TransitionKind, UnlinkClips, UpdateCaption,
 };
 use std::collections::BTreeSet;
 use std::ops::RangeInclusive;
@@ -133,6 +133,8 @@ fn show_caption_style_card(
     }
     let mut style = project.timeline.caption_style;
     let current_lbl = lang.t_str(style.label(), style.label_ru());
+    let hidden = project.timeline.captions_hidden;
+    let locked = project.timeline.captions_locked;
     theme::section_card(
         ui,
         lang.t(
@@ -159,6 +161,41 @@ fn show_caption_style_card(
                             }
                         }
                     });
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if theme::pill_toggle(
+                    ui,
+                    if hidden {
+                        lang.t("Hidden", "Скрыты")
+                    } else {
+                        lang.t("Visible", "Видимы")
+                    },
+                    !hidden,
+                    theme::ACCENT_AMBER,
+                )
+                .clicked()
+                {
+                    actions.push(AppAction::ExecuteCommand(Box::new(
+                        SetCaptionsTrackFlags::new(Some(!hidden), None),
+                    )));
+                }
+                if theme::pill_toggle(
+                    ui,
+                    if locked {
+                        lang.t("Locked", "Заблок.")
+                    } else {
+                        lang.t("Unlocked", "Разблок.")
+                    },
+                    locked,
+                    theme::ACCENT_BLUE,
+                )
+                .clicked()
+                {
+                    actions.push(AppAction::ExecuteCommand(Box::new(
+                        SetCaptionsTrackFlags::new(None, Some(!locked)),
+                    )));
+                }
             });
         },
     );
@@ -556,6 +593,130 @@ fn show_title_inspector(
     true
 }
 
+fn show_caption_inspector(
+    ui: &mut egui::Ui,
+    project: &Project,
+    caption_id: CaptionId,
+    lang: Language,
+    actions: &mut Vec<AppAction>,
+) -> bool {
+    let Some(cue) = project.timeline.find_caption(caption_id) else {
+        return false;
+    };
+
+    let locked = project.timeline.captions_locked;
+    let mut text = cue.text.clone();
+    let mut start_s = cue.start.as_secs_f64();
+    let mut end_s = cue.end.as_secs_f64();
+    let mut changed = false;
+
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        theme::section_card(
+            ui,
+            lang.t("Caption Cue", "Субтитр"),
+            false,
+            None,
+            |ui| {
+                if locked {
+                    ui.label(
+                        RichText::new(lang.t(
+                            "Captions track is locked (unlock to edit).",
+                            "Дорожка субтитров заблокирована (разблокируйте для правки).",
+                        ))
+                        .size(11.0)
+                        .color(theme::ACCENT_AMBER),
+                    );
+                    ui.add_space(4.0);
+                }
+
+                ui.add_enabled_ui(!locked, |ui| {
+                    ui.label(
+                        RichText::new(lang.t("Text", "Текст"))
+                            .size(11.0)
+                            .color(theme::TEXT_MUTED),
+                    );
+                    changed |= ui
+                        .add(
+                            egui::TextEdit::multiline(&mut text)
+                                .desired_rows(3)
+                                .desired_width(f32::INFINITY),
+                        )
+                        .changed();
+
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(lang.t("Start:", "Старт:"));
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut start_s)
+                                    .speed(0.05)
+                                    .range(0.0..=36_000.0)
+                                    .fixed_decimals(2)
+                                    .suffix("s"),
+                            )
+                            .changed()
+                        {
+                            start_s = start_s.max(0.0);
+                            if end_s < start_s + 0.1 {
+                                end_s = start_s + 0.1;
+                            }
+                            changed = true;
+                        }
+                        ui.label(lang.t("End:", "Конец:"));
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut end_s)
+                                    .speed(0.05)
+                                    .range(0.1..=36_000.0)
+                                    .fixed_decimals(2)
+                                    .suffix("s"),
+                            )
+                            .changed()
+                        {
+                            end_s = end_s.max(start_s + 0.1);
+                            changed = true;
+                        }
+                    });
+                });
+
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.small_button(lang.t("Jump to Cue", "К началу")).clicked() {
+                        actions.push(AppAction::SeekTo(cue.start));
+                    }
+                    if !locked
+                        && ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(lang.t("Delete Caption", "Удалить субтитр"))
+                                        .color(theme::ACCENT_RED),
+                                )
+                                .fill(Color32::from_rgba_unmultiplied(239, 68, 68, 28))
+                                .stroke(egui::Stroke::new(1.0, theme::ACCENT_RED)),
+                            )
+                            .clicked()
+                    {
+                        actions.push(AppAction::ExecuteCommand(Box::new(RemoveCaption::new(
+                            caption_id,
+                        ))));
+                        actions.push(AppAction::SelectCaption(None));
+                    }
+                });
+            },
+        );
+        show_caption_style_card(ui, project, lang, actions);
+    });
+
+    if changed && !locked {
+        let next_start = Time::from_secs_f64(start_s.max(0.0));
+        let next_end = Time::from_secs_f64(end_s.max(start_s + 0.1));
+        actions.push(AppAction::ExecuteCommand(Box::new(UpdateCaption::new(
+            caption_id, next_start, next_end, text,
+        ))));
+    }
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn show(
     ui: &mut egui::Ui,
@@ -565,11 +726,19 @@ pub fn show(
     primary_selected: Option<ClipId>,
     selected_transition: Option<(TrackId, TransitionId)>,
     selected_title: Option<TitleId>,
+    selected_caption: Option<CaptionId>,
     has_attr_clipboard: bool,
     active_tab: &mut InspectorTab,
     lang: Language,
     actions: &mut Vec<AppAction>,
 ) {
+    // Smart context: Caption Cue editor takes immediate focus when a caption is selected
+    if let Some(caption_id) = selected_caption
+        && show_caption_inspector(ui, project, caption_id, lang, actions)
+    {
+        return;
+    }
+
     // Smart context: Title Overlay editor takes immediate focus when a title is selected
     if let Some(title_id) = selected_title
         && show_title_inspector(ui, project, title_id, lang, actions)
@@ -656,6 +825,10 @@ pub fn show(
             actions.push(AppAction::ExecuteCommand(Box::new(
                 SetTransitionDuration::new(trk_id, tr_id, Time::from_secs_f64(0.5), Some(0x7777)),
             )));
+        }
+        if !project.timeline.captions.is_empty() {
+            ui.add_space(6.0);
+            show_caption_style_card(ui, project, lang, actions);
         }
         return;
     }
@@ -839,7 +1012,8 @@ pub fn show(
     let mut effects_changed = false;
     let mut dsp_changed = false;
 
-    egui::ScrollArea::vertical().show(ui, |ui| match *active_tab {
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        match *active_tab {
         InspectorTab::Transform => {
             let transform_modified = transform.x.abs() > 1e-4
                 || transform.y.abs() > 1e-4
@@ -1040,8 +1214,6 @@ pub fn show(
                     }
                 }
             }
-
-            show_caption_style_card(ui, project, lang, actions);
 
             let crop_modified = effects.has_crop() || effects.flip_h || effects.flip_v;
             if theme::section_card(
@@ -1836,7 +2008,9 @@ pub fn show(
                 dsp_changed = true;
             }
             }
+            }
         }
+        show_caption_style_card(ui, project, lang, actions);
     });
 
     ui.ctx()

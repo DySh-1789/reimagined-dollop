@@ -429,6 +429,12 @@ pub struct Timeline {
     /// Active visual style preset for rendered captions. Defaults to `Classic` for backward compatibility.
     #[serde(default)]
     pub caption_style: crate::captions::CaptionStyle,
+    /// When `true`, hides rendered captions in preview and timeline CC lane (`M` toggle).
+    #[serde(default)]
+    pub captions_hidden: bool,
+    /// When `true`, locks the `CC` captions lane against timeline edits and ripple shifts (`L` toggle).
+    #[serde(default)]
+    pub captions_locked: bool,
     /// Text/title overlays rendered above video layers. Defaults to empty for backward compatibility.
     #[serde(default)]
     pub titles: Vec<TitleOverlay>,
@@ -447,18 +453,21 @@ impl Timeline {
             .collect()
     }
 
-    /// Returns the caption cue active at timeline timestamp `t` (`start <= t < end`) in `O(log N)`
-    /// time using binary search over captions sorted by `start`, accurately scanning overlapping cues.
+    /// Returns the caption cue active at timeline timestamp `t` (`start <= t < end`).
+    /// Uses `O(log N)` binary search when sorted by `start`, falling back to a linear scan otherwise.
     #[inline]
     pub fn caption_at(&self, t: Time) -> Option<&crate::captions::CaptionCue> {
-        if self.captions.is_empty() {
+        if self.captions.is_empty() || self.captions_hidden {
             return None;
         }
-        let pos = self.captions.partition_point(|c| c.start <= t);
-        self.captions[..pos]
-            .iter()
-            .rev()
-            .find(|c| t >= c.start && t < c.end)
+        let slice: &[crate::captions::CaptionCue] =
+            if self.captions.windows(2).all(|w| w[0].start <= w[1].start) {
+                let pos = self.captions.partition_point(|c| c.start <= t);
+                &self.captions[..pos]
+            } else {
+                &self.captions
+            };
+        slice.iter().rev().find(|c| t >= c.start && t < c.end)
     }
 
     /// Returns the caption cue active at timeline timestamp `t` (`start <= t < end`).
@@ -470,7 +479,7 @@ impl Timeline {
     /// Returns all caption cues active at timeline timestamp `t` (`start <= t < end`).
     #[inline]
     pub fn active_captions_at(&self, t: Time) -> Vec<&crate::captions::CaptionCue> {
-        if self.captions.is_empty() {
+        if self.captions.is_empty() || self.captions_hidden {
             return Vec::new();
         }
         let slice: &[crate::captions::CaptionCue] =
@@ -483,9 +492,111 @@ impl Timeline {
         slice.iter().filter(|c| t >= c.start && t < c.end).collect()
     }
 
+    /// Finds a caption cue by ID.
+    pub fn find_caption(
+        &self,
+        id: crate::captions::CaptionId,
+    ) -> Option<&crate::captions::CaptionCue> {
+        self.captions.iter().find(|c| c.id == id)
+    }
+
+    /// Shifts and trims unlocked captions when timeline intervals `[start, start + dur)` are removed
+    /// (e.g. `RippleDelete` or `CutSilences`).
+    pub fn shift_captions_for_removed_spans(&mut self, removed_spans: &[(Time, Time)]) {
+        if self.captions.is_empty() || self.captions_locked || removed_spans.is_empty() {
+            return;
+        }
+        // Merge overlapping/adjacent removed intervals `[s, e)` in ascending order.
+        let mut intervals: Vec<(Time, Time)> = removed_spans
+            .iter()
+            .filter(|(_, dur)| dur.0 > 0)
+            .map(|&(s, dur)| (s.max(Time::ZERO), s.max(Time::ZERO).saturating_add(dur)))
+            .collect();
+        if intervals.is_empty() {
+            return;
+        }
+        intervals.sort_by_key(|&(s, e)| (s, e));
+        let mut merged: Vec<(Time, Time)> = Vec::with_capacity(intervals.len());
+        for (s, e) in intervals {
+            if let Some(last) = merged.last_mut()
+                && s <= last.1
+            {
+                last.1 = last.1.max(e);
+            } else {
+                merged.push((s, e));
+            }
+        }
+
+        let map_time = |t: Time| -> Time {
+            let mut removed = Time::ZERO;
+            for &(rs, re) in &merged {
+                if t <= rs {
+                    break;
+                } else if t >= re {
+                    removed = removed.saturating_add(re - rs);
+                } else {
+                    removed = removed.saturating_add(t - rs);
+                    break;
+                }
+            }
+            Time((t.0 - removed.0).max(0))
+        };
+
+        let mut next = Vec::with_capacity(self.captions.len());
+        for mut cue in std::mem::take(&mut self.captions) {
+            let new_start = map_time(cue.start);
+            let new_end = map_time(cue.end);
+            if new_end <= new_start {
+                continue;
+            }
+            cue.start = new_start;
+            cue.end = new_end;
+            for w in &mut cue.words {
+                w.start = map_time(w.start).clamp(new_start, new_end);
+                w.end = map_time(w.end).clamp(w.start, new_end);
+            }
+            next.push(cue);
+        }
+        next.sort_by_key(|c| (c.start, c.end, c.id));
+        self.captions = next;
+    }
+
+    /// Shifts unlocked captions at or after `pivot` by `delta` (positive for push-right,
+    /// negative for pull-left), trimming cues that straddle a negative collapse `[pivot + delta, pivot)`.
+    pub fn shift_captions_after(&mut self, pivot: Time, delta: Time) {
+        if self.captions.is_empty() || self.captions_locked || delta == Time::ZERO {
+            return;
+        }
+        if delta.0 < 0 {
+            let remove_dur = Time(delta.0.saturating_neg());
+            let remove_start = Time((pivot.0 - remove_dur.0).max(0));
+            let actual_dur = pivot - remove_start;
+            if actual_dur.0 > 0 {
+                self.shift_captions_for_removed_spans(&[(remove_start, actual_dur)]);
+            }
+            return;
+        }
+        for cue in &mut self.captions {
+            if cue.start >= pivot {
+                cue.shift_by(delta);
+            } else if cue.end > pivot {
+                cue.end = cue.end.saturating_add(delta);
+                for w in &mut cue.words {
+                    if w.start >= pivot {
+                        w.start = w.start.saturating_add(delta);
+                        w.end = w.end.saturating_add(delta);
+                    } else if w.end > pivot {
+                        w.end = w.end.saturating_add(delta);
+                    }
+                }
+            }
+        }
+        self.captions.sort_by_key(|c| (c.start, c.end, c.id));
+    }
+
     /// Returns sorted, deduplicated caption start and end timestamps in seconds for semantic snapping.
     pub fn caption_bounds_secs(&self) -> Vec<f64> {
-        if self.captions.is_empty() {
+        if self.captions.is_empty() || self.captions_hidden {
             return Vec::new();
         }
         let mut ticks: Vec<i64> = Vec::with_capacity(self.captions.len() * 2);

@@ -119,6 +119,8 @@ impl Project {
                 markers: Vec::new(),
                 captions: Vec::new(),
                 caption_style: crate::captions::CaptionStyle::default(),
+                captions_hidden: false,
+                captions_locked: false,
                 titles: Vec::new(),
             },
         }

@@ -315,48 +315,20 @@ impl<'m> Session<'m> {
                 .get(t.id as usize)
                 .is_some_and(|p| p.starts_with('▁'))
         };
-        if let Some(j) = self
-            .stoks
-            .iter()
-            .position(first)
-            .and_then(|i| (1..=i).rev().find(|&j| word(&self.stoks[j])))
-        {
+        let drain_n = self.stoks.iter().position(first).and_then(|i| {
+            (1..=i)
+                .rev()
+                .find(|&j| word(&self.stoks[j]))
+                .or((i > 0).then_some(i))
+        });
+        if let Some(j) = drain_n {
             self.stoks.drain(..j);
             self.ntok = self.ntok.saturating_sub(j);
         }
     }
 
-    /// Capital after . ? ! (the re-decode sees the frozen sentence as left context and often continues it in
-    /// lowercase).
-    fn cap_first(&self, ws: &[W]) -> Vec<Word> {
-        self.out(
-            ws,
-            ws.iter().enumerate().map(|(i, w)| {
-                if i == 0 && self.ended {
-                    cap(&w.w)
-                } else {
-                    w.w.clone()
-                }
-            }),
-            self.last_end,
-        )
-    }
-
-    /// Frozen words go out once (commit); the open region and the live tail on every change.
-    #[cold]
-    fn display(&mut self) {
-        // stream words after the last word the re-decode wrote (not after the audio it saw: if it wrote nothing for
-        // the end, the stream's words stay)
-        let o0 = self.open0 as f64 / SR as f64;
-        let after = self.open.last().map_or(o0, |w| w.te + 0.04);
-        let mut tw: Vec<W> = self
-            .stream_words()
-            .into_iter()
-            .filter(|w| w.t >= after && w.t >= o0)
-            .collect();
-        // the full pass times a word earlier than the stream: the stream's copy of the re-decode's last words (or
-        // a partial word piece like "дума" after "думаешь?") can pass the time filter and show twice. Stream words
-        // that repeat or prefix-match the last open (or just-frozen) words within 0.8 s go
+    /// Drops stream tail words that repeat or prefix-match the last open or just-frozen words within 0.8 s.
+    fn dedup_stream_words(&self, tw: &mut Vec<W>) {
         let (lw_te, last): (Option<f64>, Vec<String>) = if let Some(lw) = self.open.last() {
             (
                 Some(lw.te),
@@ -390,6 +362,37 @@ impl<'m> Session<'m> {
             }
             tw.drain(..k);
         }
+    }
+
+    /// Capital after . ? ! (the re-decode sees the frozen sentence as left context and often continues it in
+    /// lowercase).
+    fn cap_first(&self, ws: &[W]) -> Vec<Word> {
+        self.out(
+            ws,
+            ws.iter().enumerate().map(|(i, w)| {
+                if i == 0 && self.ended {
+                    cap(&w.w)
+                } else {
+                    w.w.clone()
+                }
+            }),
+            self.last_end,
+        )
+    }
+
+    /// Frozen words go out once (commit); the open region and the live tail on every change.
+    #[cold]
+    fn display(&mut self) {
+        // stream words after the last word the re-decode wrote (not after the audio it saw: if it wrote nothing for
+        // the end, the stream's words stay)
+        let o0 = self.open0 as f64 / SR as f64;
+        let after = self.open.last().map_or(o0, |w| w.te + 0.04);
+        let mut tw: Vec<W> = self
+            .stream_words()
+            .into_iter()
+            .filter(|w| w.t >= after && w.t >= o0)
+            .collect();
+        self.dedup_stream_words(&mut tw);
         // the tail's first letter is capitalized as one string (the first word with a letter)
         let mut open = self.cap_first(&self.open);
         let from = open.last().map_or(self.last_end, |w| w.end as f64); // the tail goes on after the open words
@@ -613,11 +616,12 @@ impl<'m> Session<'m> {
         let o0 = self.open0 as f64 / SR as f64;
         let after = self.open.last().map_or(o0, |w| w.te + 0.04);
         let lim = p0 as f64 / SR as f64 + 0.5;
-        let extra: Vec<W> = self
+        let mut extra: Vec<W> = self
             .stream_words()
             .into_iter()
             .filter(|w| w.t >= after && w.t >= o0 && w.t < lim)
             .collect();
+        self.dedup_stream_words(&mut extra);
         self.open.extend(extra);
         self.spoke = false;
         self.unfinished = false;

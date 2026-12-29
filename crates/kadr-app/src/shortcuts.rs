@@ -28,6 +28,7 @@ pub enum ShortcutAction {
     Open,
     Export,
     Import,
+    OpenAiStudio,
 }
 
 #[allow(dead_code)]
@@ -67,6 +68,9 @@ pub fn poll_shortcuts_with_palette(
             }
             if i.key_pressed(Key::V) {
                 return Some(ShortcutAction::PasteAttributes);
+            }
+            if i.key_pressed(Key::A) {
+                return Some(ShortcutAction::OpenAiStudio);
             }
         }
         if cmd && !m.shift && !m.alt {

@@ -27,7 +27,10 @@ pub enum ExportDialogEvent {
     /// Emitted when the user clicks "Start Export"; the caller must release playback caches and
     /// stop background media/proxy workers before invoking [`ExportDialogState::start_export`].
     RequestStart,
-    Finished(Option<String>),
+    Finished {
+        encoder_name: Option<String>,
+        error: Option<String>,
+    },
     Status(String),
 }
 
@@ -177,16 +180,15 @@ pub fn show(
     let mut event = ExportDialogEvent::None;
     if dlg.was_running && !is_running {
         dlg.was_running = false;
-        let had_err = dlg
-            .last_progress
-            .as_ref()
-            .and_then(|p| p.error.as_ref())
-            .is_some();
-        event = ExportDialogEvent::Finished(if had_err {
-            None
-        } else {
-            dlg.active_encoder_name.clone()
-        });
+        let err = dlg.last_progress.as_ref().and_then(|p| p.error.clone());
+        event = ExportDialogEvent::Finished {
+            encoder_name: if err.is_some() {
+                None
+            } else {
+                dlg.active_encoder_name.clone()
+            },
+            error: err,
+        };
     }
     if is_running {
         // Export thread wakes the UI immediately on throttled progress/completion/error events;
@@ -308,15 +310,42 @@ pub fn show(
                         }
 
                         ui.label(lang.t("Subtitles:", "Субтитры:"));
+                        let cue_count = project.timeline.captions.len();
+                        let has_captions = cue_count > 0;
                         ui.horizontal(|ui| {
-                            ui.checkbox(
-                                &mut dlg.settings.export_srt_sidecar,
-                                lang.t("Export .srt", "Экспорт .srt"),
-                            );
-                            ui.checkbox(
-                                &mut dlg.settings.export_ass_sidecar,
-                                lang.t("Export .ass", "Экспорт .ass"),
-                            );
+                            ui.add_enabled_ui(has_captions, |ui| {
+                                ui.checkbox(
+                                    &mut dlg.settings.export_srt_sidecar,
+                                    lang.t("Export .srt", "Экспорт .srt"),
+                                );
+                                ui.checkbox(
+                                    &mut dlg.settings.export_ass_sidecar,
+                                    lang.t("Export .ass", "Экспорт .ass"),
+                                )
+                                .on_hover_text(lang.t(
+                                    "Exports styled .ass using the active caption preset",
+                                    "Экспортирует стилизованный .ass с текущим пресетом субтитров",
+                                ));
+                                if !dlg.settings.audio_only_wav {
+                                    let burn_enabled = !project.timeline.captions_hidden;
+                                    ui.add_enabled(
+                                        burn_enabled,
+                                        egui::Checkbox::new(
+                                            &mut dlg.settings.burn_in_captions,
+                                            lang.t("Burn-in", "Вжечь в видео"),
+                                        ),
+                                    )
+                                    .on_hover_text(lang.t(
+                                        "Render active subtitle style directly into exported video frames",
+                                        "Вжечь активный стиль субтитров прямо в кадры экспортируемого видео",
+                                    ))
+                                    .on_disabled_hover_text(lang.t(
+                                        "Captions track is hidden (unmute CC lane to burn in)",
+                                        "Дорожка субтитров скрыта (включите дорожку CC для вжигания)",
+                                    ));
+                                }
+                            });
+                            ui.weak(format!("({cue_count})"));
                         });
                         ui.end_row();
 
@@ -419,8 +448,8 @@ pub fn show(
                 ui.add(
                     egui::ProgressBar::new(prog.fraction)
                         .show_percentage()
-                        .text(if let Some(err) = &prog.error {
-                            format!("{}: {err}", lang.t("Error", "Ошибка"))
+                        .text(if prog.error.is_some() {
+                            lang.t("Export Failed", "Ошибка экспорта").to_string()
                         } else if prog.done {
                             format!(
                                 "{}{enc_suffix}!",
@@ -436,6 +465,13 @@ pub fn show(
                             )
                         }),
                 );
+                if let Some(err) = &prog.error {
+                    ui.add_space(4.0);
+                    ui.colored_label(
+                        egui::Color32::from_rgb(248, 113, 113),
+                        format!("{}: {err}", lang.t("Error", "Ошибка")),
+                    );
+                }
             }
 
             ui.add_space(6.0);

@@ -157,6 +157,8 @@ mod tests {
             markers: vec![],
             captions: vec![],
             caption_style: Default::default(),
+            captions_hidden: false,
+            captions_locked: false,
             titles: Vec::new(),
         };
 
@@ -327,6 +329,8 @@ mod tests {
             markers: vec![],
             captions: vec![],
             caption_style: Default::default(),
+            captions_hidden: false,
+            captions_locked: false,
             titles: Vec::new(),
         };
         let mut out2 = vec![0.0_f32; 256 * 2];
@@ -393,6 +397,8 @@ mod tests {
             markers: vec![],
             captions: vec![],
             caption_style: Default::default(),
+            captions_hidden: false,
+            captions_locked: false,
             titles: Vec::new(),
         };
 
@@ -486,6 +492,8 @@ mod tests {
             markers: vec![],
             captions: vec![],
             caption_style: Default::default(),
+            captions_hidden: false,
+            captions_locked: false,
             titles: Vec::new(),
         };
         let mut out_fade = vec![0.0_f32; 256 * 2];
@@ -877,6 +885,8 @@ mod tests {
             markers: vec![],
             captions: vec![],
             caption_style: Default::default(),
+            captions_hidden: false,
+            captions_locked: false,
             titles: Vec::new(),
         };
 

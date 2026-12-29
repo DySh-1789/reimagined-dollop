@@ -7,7 +7,10 @@ mod title;
 mod track;
 mod transition;
 
-pub use caption::{AddCaption, RemoveCaption, ReplaceCaptions, UpdateCaption};
+pub use caption::{
+    AddCaption, RemoveCaption, ReplaceCaptions, SetCaptionStyle, SetCaptionsTrackFlags,
+    UpdateCaption,
+};
 pub use clip::{
     AddClips, ClipMove, ClipPropsSnapshot, ImportMedia, InsertFreezeFrame, LinkClips, MoveClips,
     RelocateMedia, RemoveAudioOnly, RemoveClips, ReplaceClipAudio, SetClipProps, SplitAt, TrimClip,
@@ -23,7 +26,7 @@ pub use title::{AddTitle, RemoveTitle, UpdateTitle};
 pub use track::{AddTrack, RemoveTrack, SetSequenceSettings, SetTrackFlags};
 pub use transition::{AddTransition, RemoveTransition, SetTransitionDuration, SetTransitionKind};
 
-use crate::captions::CaptionId;
+use crate::captions::{CaptionCue, CaptionId};
 use crate::clip::ClipId;
 use crate::marker::{Marker, MarkerId};
 use crate::media::MediaId;
@@ -77,6 +80,11 @@ pub trait Command: Send + std::fmt::Debug {
     /// Returns `true` for commands that only mutate clip visual/audio properties without
     /// altering timeline structure or clip timing (enables fast playback property sync).
     fn is_clip_props_only(&self) -> bool {
+        false
+    }
+    /// Returns `true` for commands that only mutate captions/subtitles or their track flags
+    /// without altering video/audio tracks, allowing callers to skip playback decoder resync.
+    fn is_captions_only(&self) -> bool {
         false
     }
     /// Optional coalescing for continuous UI drags (e.g. inspector sliders).
@@ -138,22 +146,27 @@ impl Command for CompoundCommand {
         !self.commands.is_empty() && self.commands.iter().all(|c| c.is_clip_props_only())
     }
 
+    fn is_captions_only(&self) -> bool {
+        !self.commands.is_empty() && self.commands.iter().all(|c| c.is_captions_only())
+    }
+
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
         self
     }
 }
 
-/// Compact per-track undo delta storing only the tracks and markers actually modified by a command,
-/// avoiding full `Timeline::clone()` memory amplification across `MAX_HISTORY` entries.
+/// Compact per-track undo delta storing only the tracks, markers, and captions actually modified
+/// by a command, avoiding full `Timeline::clone()` memory amplification across `MAX_HISTORY` entries.
 #[derive(Debug, Clone)]
 struct TimelineDelta {
     video_tracks: Vec<(usize, Track)>,
     audio_tracks: Vec<(usize, Track)>,
     markers: Option<Vec<Marker>>,
+    captions: Option<Vec<CaptionCue>>,
 }
 
 impl TimelineDelta {
-    /// Captures only the tracks and markers from `before` that differ from `after`.
+    /// Captures only the tracks, markers, and captions from `before` that differ from `after`.
     fn from_diff(before: Timeline, after: &Timeline) -> Self {
         let video_tracks = before
             .video_tracks
@@ -168,14 +181,16 @@ impl TimelineDelta {
             .filter(|(i, t)| after.audio_tracks.get(*i) != Some(t))
             .collect();
         let markers = (before.markers != after.markers).then_some(before.markers);
+        let captions = (before.captions != after.captions).then_some(before.captions);
         Self {
             video_tracks,
             audio_tracks,
             markers,
+            captions,
         }
     }
 
-    /// Captures the subset of `source` matching the track/marker slots touched by `mask`.
+    /// Captures the subset of `source` matching the track/marker/caption slots touched by `mask`.
     fn capture_matching(source: &Timeline, mask: &TimelineDelta) -> Self {
         let video_tracks = mask
             .video_tracks
@@ -188,14 +203,16 @@ impl TimelineDelta {
             .filter_map(|(i, _)| source.audio_tracks.get(*i).cloned().map(|t| (*i, t)))
             .collect();
         let markers = mask.markers.as_ref().map(|_| source.markers.clone());
+        let captions = mask.captions.as_ref().map(|_| source.captions.clone());
         Self {
             video_tracks,
             audio_tracks,
             markers,
+            captions,
         }
     }
 
-    /// Applies saved tracks and markers back onto `timeline`.
+    /// Applies saved tracks, markers, and captions back onto `timeline`.
     fn restore(self, timeline: &mut Timeline) {
         for (i, t) in self.video_tracks {
             if let Some(slot) = timeline.video_tracks.get_mut(i) {
@@ -209,6 +226,9 @@ impl TimelineDelta {
         }
         if let Some(markers) = self.markers {
             timeline.markers = markers;
+        }
+        if let Some(captions) = self.captions {
+            timeline.captions = captions;
         }
     }
 }

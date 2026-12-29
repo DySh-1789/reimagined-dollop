@@ -3,8 +3,8 @@ use super::context_menu::{
     show_clip_context_menu, show_track_header_context_menu, show_transition_context_menu,
 };
 use super::drag::{
-    DragClipInfo, handle_audio_fade_drag, handle_audio_volume_drag, handle_clip_body_drag,
-    handle_rolling_drag, handle_trim_drag,
+    DragClipInfo, handle_audio_fade_drag, handle_audio_volume_drag, handle_caption_body_drag,
+    handle_caption_trim_drag, handle_clip_body_drag, handle_rolling_drag, handle_trim_drag,
 };
 use super::state::{
     ActiveTimelineDrag, DIVIDER_H, HEADER_W, HSCROLL_H, HSCROLL_ROW_H, HScrollDrag, TRACK_GAP,
@@ -17,7 +17,10 @@ use crate::theme;
 use egui::{
     Color32, CornerRadius, CursorIcon, FontId, PointerButton, Pos2, Rect, Sense, Stroke, Vec2,
 };
-use kadr_core::{Clip, ClipId, Project, SetTrackFlags, Time, Track, TrackId, TrackKind, TrimEdge};
+use kadr_core::{
+    AddCaption, CaptionCue, Clip, ClipId, Project, RemoveCaption, ReplaceCaptions,
+    SetCaptionsTrackFlags, SetTrackFlags, Time, Track, TrackId, TrackKind, TrimEdge,
+};
 
 const TITLE_ROW_H: f32 = 24.0;
 
@@ -25,6 +28,7 @@ pub(super) struct TrackRowsLayout {
     pub(super) track_slots: Vec<TrackSlot>,
     pub(super) titles_lane: Option<Rect>,
     pub(super) captions_lane: Option<Rect>,
+    pub(super) pinned_top: f32,
     pub(super) tracks_clip_rect: Rect,
 }
 
@@ -37,76 +41,162 @@ fn paint_header_stripe(ui: &egui::Ui, rect: Rect, color: Color32) {
         .rect_filled(stripe, CornerRadius::same(1), color);
 }
 
-/// Renders the scrollable V/A track rows (plus optional Titles & Captions strips) with 3px colored
-/// left header stripes and returns the collected layout rects.
+/// Renders pinned optional Titles & Captions strips above the vertically scrollable V/A track rows
+/// with 3px colored left header stripes and returns the collected layout rects.
 pub(super) fn build_track_rows(
     ui: &mut egui::Ui,
     project: &Project,
     canvas_w: f32,
+    playhead: Time,
     lang: Language,
     actions: &mut Vec<AppAction>,
 ) -> TrackRowsLayout {
     let mut track_slots: Vec<TrackSlot> = Vec::new();
     let mut titles_lane: Option<Rect> = None;
     let mut captions_lane: Option<Rect> = None;
+    let mut pinned_top: Option<f32> = None;
+
+    // Pin compact Titles strip above scrollable V/A tracks when timeline has title overlays.
+    if !project.timeline.titles.is_empty() {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            let hdr_resp = ui
+                .allocate_ui_with_layout(
+                    Vec2::new(HEADER_W, TITLE_ROW_H),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.add_space(8.0);
+                        ui.colored_label(theme::ACCENT_PURPLE, lang.t("T1 Titles", "T1 Титры"));
+                    },
+                )
+                .response;
+            paint_header_stripe(ui, hdr_resp.rect, theme::ACCENT_PURPLE);
+            let (lane_rect, _) =
+                ui.allocate_exact_size(Vec2::new(canvas_w, TITLE_ROW_H), Sense::hover());
+            pinned_top.get_or_insert(lane_rect.top());
+            titles_lane = Some(lane_rect);
+        });
+        ui.add_space(TRACK_GAP);
+    }
+
+    // Pin compact Captions strip above scrollable V/A tracks when timeline has subtitles.
+    if !project.timeline.captions.is_empty() {
+        let cap_hidden = project.timeline.captions_hidden;
+        let cap_locked = project.timeline.captions_locked;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            let hdr_resp = ui
+                .allocate_ui_with_layout(
+                    Vec2::new(HEADER_W, TITLE_ROW_H),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        ui.add_space(8.0);
+                        ui.colored_label(theme::ACCENT_AMBER, lang.t("CC Captions", "CC Субтитры"));
+                        if ui
+                            .selectable_label(cap_hidden, "M")
+                            .on_hover_text(
+                                lang.t("Hide / Show Captions", "Скрыть / Показать субтитры"),
+                            )
+                            .clicked()
+                        {
+                            actions.push(AppAction::ExecuteCommand(Box::new(
+                                SetCaptionsTrackFlags::new(Some(!cap_hidden), None),
+                            )));
+                        }
+                        if ui
+                            .selectable_label(cap_locked, "L")
+                            .on_hover_text(lang.t(
+                                "Lock / Unlock Captions Track",
+                                "Заблокировать / Разблокировать дорожку субтитров",
+                            ))
+                            .clicked()
+                        {
+                            actions.push(AppAction::ExecuteCommand(Box::new(
+                                SetCaptionsTrackFlags::new(None, Some(!cap_locked)),
+                            )));
+                        }
+                    },
+                )
+                .response;
+            paint_header_stripe(ui, hdr_resp.rect, theme::ACCENT_AMBER);
+            let hdr_menu = ui.interact(
+                hdr_resp.rect,
+                ui.make_persistent_id("cc_hdr_ctx"),
+                Sense::click(),
+            );
+            hdr_menu.context_menu(|ui| {
+                if !cap_locked
+                    && ui
+                        .button(lang.t("Add Caption at Playhead", "Добавить субтитр по курсору"))
+                        .clicked()
+                {
+                    let cue = CaptionCue::new(
+                        playhead,
+                        playhead + Time::from_secs_f64(2.0),
+                        lang.t("New caption", "Новый субтитр"),
+                    );
+                    let cid = cue.id;
+                    actions.push(AppAction::ExecuteCommand(Box::new(AddCaption::new(cue))));
+                    actions.push(AppAction::SelectCaption(Some(cid)));
+                    ui.close();
+                }
+                if ui
+                    .button(if cap_hidden {
+                        lang.t("Show Captions", "Показать субтитры")
+                    } else {
+                        lang.t("Hide Captions", "Скрыть субтитры")
+                    })
+                    .clicked()
+                {
+                    actions.push(AppAction::ExecuteCommand(Box::new(
+                        SetCaptionsTrackFlags::new(Some(!cap_hidden), None),
+                    )));
+                    ui.close();
+                }
+                if ui
+                    .button(if cap_locked {
+                        lang.t("Unlock Captions Track", "Разблокировать субтитры")
+                    } else {
+                        lang.t("Lock Captions Track", "Заблокировать субтитры")
+                    })
+                    .clicked()
+                {
+                    actions.push(AppAction::ExecuteCommand(Box::new(
+                        SetCaptionsTrackFlags::new(None, Some(!cap_locked)),
+                    )));
+                    ui.close();
+                }
+                if !cap_locked {
+                    ui.separator();
+                    if ui
+                        .button(lang.t("Clear All Captions", "Очистить все субтитры"))
+                        .clicked()
+                    {
+                        actions.push(AppAction::ExecuteCommand(Box::new(ReplaceCaptions::new(
+                            Vec::new(),
+                        ))));
+                        actions.push(AppAction::SelectCaption(None));
+                        ui.close();
+                    }
+                }
+            });
+
+            let (lane_rect, _) =
+                ui.allocate_exact_size(Vec2::new(canvas_w, TITLE_ROW_H), Sense::hover());
+            pinned_top.get_or_insert(lane_rect.top());
+            captions_lane = Some(lane_rect);
+        });
+        ui.add_space(TRACK_GAP);
+    }
+
     let tracks_max_h = (ui.available_height() - HSCROLL_ROW_H - 2.0).max(16.0);
     let tracks_area = egui::ScrollArea::vertical()
         .min_scrolled_height(16.0)
         .max_height(tracks_max_h)
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            // Optional compact Titles strip at top when timeline has title overlays (purple 3px stripe)
-            if !project.timeline.titles.is_empty() {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 0.0;
-                    let hdr_resp = ui
-                        .allocate_ui_with_layout(
-                            Vec2::new(HEADER_W, TITLE_ROW_H),
-                            egui::Layout::left_to_right(egui::Align::Center),
-                            |ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                ui.add_space(8.0);
-                                ui.colored_label(
-                                    theme::ACCENT_PURPLE,
-                                    lang.t("T1 Titles", "T1 Титры"),
-                                );
-                            },
-                        )
-                        .response;
-                    paint_header_stripe(ui, hdr_resp.rect, theme::ACCENT_PURPLE);
-                    let (lane_rect, _) =
-                        ui.allocate_exact_size(Vec2::new(canvas_w, TITLE_ROW_H), Sense::hover());
-                    titles_lane = Some(lane_rect);
-                });
-                ui.add_space(TRACK_GAP);
-            }
-
-            // Optional compact Captions strip when timeline has subtitles (amber 3px stripe)
-            if !project.timeline.captions.is_empty() {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 0.0;
-                    let hdr_resp = ui
-                        .allocate_ui_with_layout(
-                            Vec2::new(HEADER_W, TITLE_ROW_H),
-                            egui::Layout::left_to_right(egui::Align::Center),
-                            |ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                ui.add_space(8.0);
-                                ui.colored_label(
-                                    theme::ACCENT_AMBER,
-                                    lang.t("CC Captions", "CC Субтитры"),
-                                );
-                            },
-                        )
-                        .response;
-                    paint_header_stripe(ui, hdr_resp.rect, theme::ACCENT_AMBER);
-                    let (lane_rect, _) =
-                        ui.allocate_exact_size(Vec2::new(canvas_w, TITLE_ROW_H), Sense::hover());
-                    captions_lane = Some(lane_rect);
-                });
-                ui.add_space(TRACK_GAP);
-            }
-
             let mut build_row = |ui: &mut egui::Ui, trk: &Track| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
@@ -188,11 +278,13 @@ pub(super) fn build_track_rows(
             }
         });
 
+    let tracks_clip_rect = tracks_area.inner_rect;
     TrackRowsLayout {
         track_slots,
         titles_lane,
         captions_lane,
-        tracks_clip_rect: tracks_area.inner_rect,
+        pinned_top: pinned_top.unwrap_or(tracks_clip_rect.top()),
+        tracks_clip_rect,
     }
 }
 
@@ -647,6 +739,7 @@ fn paint_clip_visuals(
             && !target.slot.locked
             && ctx.edit_tool == EditTool::Select
             && ctx.enabled
+            && target.pointer_in_clip
             && target.ptr_pos.is_some_and(|p| {
                 p.x >= clip_rect.left() + TRIM_HANDLE_PX
                     && p.x <= clip_rect.right() - TRIM_HANDLE_PX
@@ -676,11 +769,13 @@ fn paint_clip_visuals(
             );
             let fi_hovered = !fi_dragging
                 && ctx.enabled
+                && target.pointer_in_clip
                 && target.ptr_pos.is_some_and(|p| {
                     (p.x - fi_pos.x).abs() <= 6.5 && (p.y - fi_pos.y).abs() <= 6.5
                 });
             let fo_hovered = !fo_dragging
                 && ctx.enabled
+                && target.pointer_in_clip
                 && target.ptr_pos.is_some_and(|p| {
                     (p.x - fo_pos.x).abs() <= 6.5 && (p.y - fo_pos.y).abs() <= 6.5
                 });
@@ -870,6 +965,7 @@ struct ClipRenderTarget<'a> {
     rect: Rect,
     visible: Rect,
     ptr_pos: Option<Pos2>,
+    pointer_in_clip: bool,
 }
 
 fn interact_clip(
@@ -1149,6 +1245,8 @@ fn interact_clip(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paint_and_interact_tracks(
     ui: &mut egui::Ui,
+    pinned_painter: &egui::Painter,
+    pinned_canvas_rect: Rect,
     painter: &egui::Painter,
     track_slots: &[TrackSlot],
     titles_lane: Option<Rect>,
@@ -1166,9 +1264,12 @@ pub(super) fn paint_and_interact_tracks(
     let mut rendered_clip_rects: Vec<(ClipId, Rect)> = Vec::new();
     let mut any_clip_interacted = false;
 
-    // Paint Titles strip if present
+    // Paint pinned Titles strip if present
     if let Some(lane_rect) = titles_lane {
-        painter.rect_filled(lane_rect, 3.0, Color32::from_rgb(28, 24, 36));
+        let lane_vis = lane_rect.intersect(pinned_canvas_rect);
+        if lane_vis.is_positive() {
+            pinned_painter.rect_filled(lane_vis, 3.0, Color32::from_rgb(28, 24, 36));
+        }
         for title in &ctx.project.timeline.titles {
             let x0 = state.time_to_x(title.start, ctx.canvas_left);
             let x1 = state.time_to_x(title.end(), ctx.canvas_left);
@@ -1176,7 +1277,7 @@ pub(super) fn paint_and_interact_tracks(
                 Pos2::new(x0, lane_rect.top() + 2.0),
                 Pos2::new(x1.max(x0 + 18.0), lane_rect.bottom() - 2.0),
             );
-            let vis = pill.intersect(ctx.visible_canvas_rect);
+            let vis = pill.intersect(pinned_canvas_rect);
             if !vis.is_positive() {
                 continue;
             }
@@ -1186,8 +1287,8 @@ pub(super) fn paint_and_interact_tracks(
             } else {
                 Color32::from_rgb(112, 26, 75)
             };
-            painter.rect_filled(pill, CornerRadius::same(3), fill);
-            painter.rect_stroke(
+            pinned_painter.rect_filled(pill, CornerRadius::same(3), fill);
+            pinned_painter.rect_stroke(
                 pill,
                 CornerRadius::same(3),
                 Stroke::new(
@@ -1200,10 +1301,14 @@ pub(super) fn paint_and_interact_tracks(
                 ),
                 egui::StrokeKind::Inside,
             );
-            let first_line = title.text.lines().next().unwrap_or("Title");
-            let clip_painter = painter.with_clip_rect(vis);
+            let first_line = title
+                .text
+                .lines()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("Title");
+            let clip_painter = pinned_painter.with_clip_rect(vis);
             clip_painter.text(
-                Pos2::new(pill.left() + 5.0, pill.center().y),
+                Pos2::new(pill.left().max(vis.left()) + 5.0, pill.center().y),
                 egui::Align2::LEFT_CENTER,
                 format!("T  {first_line}"),
                 FontId::proportional(10.5),
@@ -1241,45 +1346,259 @@ pub(super) fn paint_and_interact_tracks(
         }
     }
 
-    // Paint Captions strip if present (amber pills)
+    // Paint pinned interactive Captions strip if present (amber pills)
     if let Some(lane_rect) = captions_lane {
-        painter.rect_filled(lane_rect, 3.0, Color32::from_rgb(32, 28, 20));
+        let cap_hidden = ctx.project.timeline.captions_hidden;
+        let cap_locked = ctx.project.timeline.captions_locked;
+        let lane_vis = lane_rect.intersect(pinned_canvas_rect);
+        if lane_vis.is_positive() {
+            let lane_bg = if cap_locked {
+                Color32::from_rgb(26, 24, 22)
+            } else if cap_hidden {
+                Color32::from_rgb(22, 20, 18)
+            } else {
+                Color32::from_rgb(32, 28, 20)
+            };
+            pinned_painter.rect_filled(lane_vis, 3.0, lane_bg);
+        }
+
+        let dragged_caption_id = state.dragged_caption_id();
         for cue in &ctx.project.timeline.captions {
-            let x0 = state.time_to_x(cue.start, ctx.canvas_left);
-            let x1 = state.time_to_x(cue.end, ctx.canvas_left);
+            if cue.start.0 < 0 || cue.end <= cue.start {
+                continue;
+            }
+            let (disp_start, disp_end) = match &state.active_drag {
+                Some(ActiveTimelineDrag::CaptionMove {
+                    caption_id,
+                    preview_start,
+                    preview_end,
+                    ..
+                })
+                | Some(ActiveTimelineDrag::CaptionTrim {
+                    caption_id,
+                    preview_start,
+                    preview_end,
+                    ..
+                }) if *caption_id == cue.id => (*preview_start, *preview_end),
+                _ => (cue.start, cue.end),
+            };
+
+            let x0 = state.time_to_x(disp_start, ctx.canvas_left);
+            let x1 = state.time_to_x(disp_end, ctx.canvas_left);
             let pill = Rect::from_min_max(
                 Pos2::new(x0, lane_rect.top() + 2.0),
                 Pos2::new(x1.max(x0 + 14.0), lane_rect.bottom() - 2.0),
             );
-            let vis = pill.intersect(ctx.visible_canvas_rect);
-            if !vis.is_positive() {
+            let vis = pill.intersect(pinned_canvas_rect);
+            let is_dragged_cue = dragged_caption_id == Some(cue.id);
+            if !vis.is_positive() && !is_dragged_cue {
                 continue;
             }
-            painter.rect_filled(
+
+            let selected = ctx.selected_caption == Some(cue.id);
+            let fill = if cap_hidden {
+                if selected {
+                    Color32::from_rgb(92, 68, 30)
+                } else {
+                    Color32::from_rgb(56, 44, 24)
+                }
+            } else if selected {
+                Color32::from_rgb(180, 118, 24)
+            } else {
+                Color32::from_rgb(122, 80, 18)
+            };
+            let stroke = if selected {
+                Stroke::new(1.8, Color32::from_rgb(254, 240, 138))
+            } else if cap_hidden {
+                Stroke::new(1.0, Color32::from_rgb(120, 96, 52))
+            } else {
+                Stroke::new(1.0, theme::ACCENT_AMBER)
+            };
+            pinned_painter.rect_filled(pill, CornerRadius::same(3), fill);
+            pinned_painter.rect_stroke(
                 pill,
                 CornerRadius::same(3),
-                Color32::from_rgba_unmultiplied(
-                    theme::ACCENT_AMBER.r(),
-                    theme::ACCENT_AMBER.g(),
-                    theme::ACCENT_AMBER.b(),
-                    90,
-                ),
-            );
-            painter.rect_stroke(
-                pill,
-                CornerRadius::same(3),
-                Stroke::new(1.0, theme::ACCENT_AMBER),
+                stroke,
                 egui::StrokeKind::Inside,
             );
-            let first_line = cue.text.lines().next().unwrap_or("CC");
-            let clip_painter = painter.with_clip_rect(vis);
-            clip_painter.text(
-                Pos2::new(pill.left() + 5.0, pill.center().y),
-                egui::Align2::LEFT_CENTER,
-                first_line,
-                FontId::proportional(10.0),
-                theme::TEXT_PRIMARY,
-            );
+
+            if vis.is_positive() {
+                let first_line = cue
+                    .text
+                    .lines()
+                    .find(|l| !l.trim().is_empty())
+                    .unwrap_or("CC");
+                let text_col = if cap_hidden {
+                    theme::TEXT_MUTED
+                } else {
+                    theme::TEXT_PRIMARY
+                };
+                let clip_painter = pinned_painter.with_clip_rect(vis);
+                clip_painter.text(
+                    Pos2::new(pill.left().max(vis.left()) + 5.0, pill.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    first_line,
+                    FontId::proportional(10.0),
+                    text_col,
+                );
+            }
+
+            if ctx.enabled {
+                let edge_w = (TRIM_HANDLE_PX - 2.0).min(pill.width() * 0.25);
+                let left_edge_r = Rect::from_min_max(
+                    pill.min,
+                    Pos2::new((pill.left() + edge_w).min(pill.center().x), pill.bottom()),
+                );
+                let right_edge_r = Rect::from_min_max(
+                    Pos2::new((pill.right() - edge_w).max(pill.center().x), pill.top()),
+                    pill.max,
+                );
+                let body_r = Rect::from_min_max(
+                    Pos2::new(left_edge_r.right(), pill.top()),
+                    Pos2::new(right_edge_r.left().max(left_edge_r.right()), pill.bottom()),
+                );
+
+                if !cap_locked && (pill.width() >= 20.0 || is_dragged_cue) {
+                    let l_vis = left_edge_r.intersect(pinned_canvas_rect);
+                    if l_vis.is_positive() || is_dragged_cue {
+                        let l_resp = ui.interact(
+                            if l_vis.is_positive() {
+                                l_vis
+                            } else {
+                                Rect::NOTHING
+                            },
+                            ui.make_persistent_id(("cap_trim_l", cue.id)),
+                            Sense::drag(),
+                        );
+                        if l_resp.hovered() || l_resp.dragged() {
+                            any_clip_interacted = true;
+                        }
+                        if (l_resp.hovered() || l_resp.dragged_by(PointerButton::Primary))
+                            && state.pan_drag.is_none()
+                            && state.hscroll_drag.is_none()
+                        {
+                            ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+                        }
+                        handle_caption_trim_drag(
+                            ui,
+                            &l_resp,
+                            cue,
+                            TrimEdge::Left,
+                            ctx,
+                            state,
+                            actions,
+                        );
+                    }
+
+                    let r_vis = right_edge_r.intersect(pinned_canvas_rect);
+                    if r_vis.is_positive() || is_dragged_cue {
+                        let r_resp = ui.interact(
+                            if r_vis.is_positive() {
+                                r_vis
+                            } else {
+                                Rect::NOTHING
+                            },
+                            ui.make_persistent_id(("cap_trim_r", cue.id)),
+                            Sense::drag(),
+                        );
+                        if r_resp.hovered() || r_resp.dragged() {
+                            any_clip_interacted = true;
+                        }
+                        if (r_resp.hovered() || r_resp.dragged_by(PointerButton::Primary))
+                            && state.pan_drag.is_none()
+                            && state.hscroll_drag.is_none()
+                        {
+                            ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+                        }
+                        handle_caption_trim_drag(
+                            ui,
+                            &r_resp,
+                            cue,
+                            TrimEdge::Right,
+                            ctx,
+                            state,
+                            actions,
+                        );
+                    }
+                }
+
+                let body_vis = if cap_locked || pill.width() < 20.0 {
+                    vis
+                } else {
+                    body_r.intersect(pinned_canvas_rect)
+                };
+                if body_vis.is_positive() || is_dragged_cue {
+                    let resp = ui.interact(
+                        if body_vis.is_positive() {
+                            body_vis
+                        } else {
+                            Rect::NOTHING
+                        },
+                        ui.make_persistent_id(("caption_pill", cue.id)),
+                        Sense::click_and_drag(),
+                    );
+                    if resp.hovered() || resp.clicked() || resp.dragged() {
+                        any_clip_interacted = true;
+                    }
+                    if resp.hovered() && !is_dragged_cue {
+                        let tip = format!(
+                            "{} -> {}\n{}",
+                            cue.start.format_timecode(ctx.project.settings.fps),
+                            cue.end.format_timecode(ctx.project.settings.fps),
+                            cue.text
+                        );
+                        resp.clone().on_hover_text(tip);
+                    }
+                    if resp.clicked_by(PointerButton::Primary) {
+                        actions.push(AppAction::SelectCaption(Some(cue.id)));
+                    }
+                    if !cap_locked {
+                        handle_caption_body_drag(ui, &resp, cue, pill.left(), ctx, state, actions);
+                    }
+                    let cue_id = cue.id;
+                    let cue_start = cue.start;
+                    let cue_end = cue.end;
+                    let cue_text = cue.text.clone();
+                    let lang = ctx.lang;
+                    resp.context_menu(|ui| {
+                        if ui
+                            .button(lang.t("Edit in Inspector", "Редактировать в инспекторе"))
+                            .clicked()
+                        {
+                            actions.push(AppAction::SelectCaption(Some(cue_id)));
+                            ui.close();
+                        }
+                        if !cap_locked {
+                            if ui
+                                .button(lang.t("Duplicate Caption", "Дублировать субтитр"))
+                                .clicked()
+                            {
+                                let dur = (cue_end - cue_start).max(Time::from_millis(500));
+                                let dup = CaptionCue::new(cue_end, cue_end + dur, cue_text.clone());
+                                let dup_id = dup.id;
+                                actions.push(AppAction::ExecuteCommand(Box::new(AddCaption::new(
+                                    dup,
+                                ))));
+                                actions.push(AppAction::SelectCaption(Some(dup_id)));
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui
+                                .button(lang.t("Delete Caption", "Удалить субтитр"))
+                                .clicked()
+                            {
+                                actions.push(AppAction::ExecuteCommand(Box::new(
+                                    RemoveCaption::new(cue_id),
+                                )));
+                                if ctx.selected_caption == Some(cue_id) {
+                                    actions.push(AppAction::SelectCaption(None));
+                                }
+                                ui.close();
+                            }
+                        }
+                    });
+                }
+            }
         }
     }
 
@@ -1358,6 +1677,8 @@ pub(super) fn paint_and_interact_tracks(
                 rect: clip_rect,
                 visible: clip_visible,
                 ptr_pos,
+                pointer_in_clip: clip_visible.is_positive()
+                    && ui.rect_contains_pointer(clip_visible),
             };
             paint_clip_visuals(painter, &target, ctx, state);
 

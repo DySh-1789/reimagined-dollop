@@ -3475,3 +3475,304 @@ fn caption_active_word_cyrillic_with_punctuation() {
     assert!((1.0..=1.18).contains(&pop_start) && pop_start > 1.0);
     assert!((caption_pop_scale(&cue, Time::from_millis(820)) - 1.0).abs() < 1e-6);
 }
+
+#[test]
+fn v095_captions_ripple_delete_trim_freeze_frame_and_undo_redo() {
+    let mut proj = Project::new("v095_ripple_captions");
+    let mut hist = History::new();
+    let asset = sample_video_audio_asset("clip", 10.0);
+    let mid = asset.id;
+    proj.media.insert(asset);
+
+    let v1 = proj.timeline.video_tracks[0].id;
+    let c1 = Clip::new(
+        mid,
+        StreamIndex(0),
+        Time::ZERO,
+        Time::ZERO,
+        Time::from_secs_f64(4.0),
+    );
+    let c2 = Clip::new(
+        mid,
+        StreamIndex(0),
+        Time::from_secs_f64(4.0),
+        Time::from_secs_f64(4.0),
+        Time::from_secs_f64(4.0),
+    );
+    let c1_id = c1.id;
+    let c2_id = c2.id;
+    hist.execute(&mut proj, Box::new(AddClips::new(vec![(v1, c1), (v1, c2)])))
+        .unwrap();
+
+    // Add 3 captions: one fully inside c1 [1s..3s], one spanning c1/c2 [3s..5s], one in c2 [6s..7s].
+    let cap1 = CaptionCue::with_words(
+        Time::from_secs_f64(1.0),
+        Time::from_secs_f64(3.0),
+        "First cue",
+        vec![
+            CaptionWord {
+                text: "First".into(),
+                start: Time::from_secs_f64(1.0),
+                end: Time::from_secs_f64(2.0),
+            },
+            CaptionWord {
+                text: "cue".into(),
+                start: Time::from_secs_f64(2.0),
+                end: Time::from_secs_f64(3.0),
+            },
+        ],
+    );
+    let cap2 = CaptionCue::new(
+        Time::from_secs_f64(3.0),
+        Time::from_secs_f64(5.0),
+        "Spanning",
+    );
+    let cap3 = CaptionCue::new(
+        Time::from_secs_f64(6.0),
+        Time::from_secs_f64(7.0),
+        "Second clip",
+    );
+    let cap1_id = cap1.id;
+    let cap2_id = cap2.id;
+    let cap3_id = cap3.id;
+    hist.execute(
+        &mut proj,
+        Box::new(ReplaceCaptions::new(vec![
+            cap1.clone(),
+            cap2.clone(),
+            cap3.clone(),
+        ])),
+    )
+    .unwrap();
+
+    // RippleDelete c1 [0s..4s] -> cap1 removed, cap2 clipped/shifted to [0s..1s], cap3 shifted to [2s..3s].
+    hist.execute(&mut proj, Box::new(RippleDelete::new(vec![c1_id], false)))
+        .unwrap();
+    assert_eq!(proj.timeline.captions.len(), 2);
+    assert!(proj.timeline.find_caption(cap1_id).is_none());
+    let c2_after = proj.timeline.find_caption(cap2_id).unwrap();
+    assert_eq!(c2_after.start, Time::ZERO);
+    assert_eq!(c2_after.end, Time::from_secs_f64(1.0));
+    let c3_after = proj.timeline.find_caption(cap3_id).unwrap();
+    assert_eq!(c3_after.start, Time::from_secs_f64(2.0));
+    assert_eq!(c3_after.end, Time::from_secs_f64(3.0));
+
+    // Undo restores all 3 captions with exact word timestamps!
+    assert!(hist.undo(&mut proj));
+    assert_eq!(proj.timeline.captions.len(), 3);
+    assert_eq!(proj.timeline.find_caption(cap1_id).unwrap().words.len(), 2);
+    assert_eq!(
+        proj.timeline.find_caption(cap3_id).unwrap().start,
+        Time::from_secs_f64(6.0)
+    );
+
+    // RippleTrim Right edge of c1 shorter by 1s (4s -> 3s): cap3 shifts 6s -> 5s.
+    hist.execute(
+        &mut proj,
+        Box::new(RippleTrim::new(
+            c1_id,
+            TrimEdge::Right,
+            Time::from_secs_f64(-1.0),
+            false,
+        )),
+    )
+    .unwrap();
+    assert_eq!(
+        proj.timeline.find_caption(cap3_id).unwrap().start,
+        Time::from_secs_f64(5.0)
+    );
+    assert!(hist.undo(&mut proj));
+    assert_eq!(
+        proj.timeline.find_caption(cap3_id).unwrap().start,
+        Time::from_secs_f64(6.0)
+    );
+
+    // RippleTrim Left edge of c2 (4s -> 5s, +1s trim inward): cap3 shifts 6s -> 5s.
+    hist.execute(
+        &mut proj,
+        Box::new(RippleTrim::new(
+            c2_id,
+            TrimEdge::Left,
+            Time::from_secs_f64(1.0),
+            false,
+        )),
+    )
+    .unwrap();
+    assert_eq!(
+        proj.timeline.find_caption(cap3_id).unwrap().start,
+        Time::from_secs_f64(5.0)
+    );
+    assert!(hist.undo(&mut proj));
+    assert_eq!(
+        proj.timeline.find_caption(cap3_id).unwrap().start,
+        Time::from_secs_f64(6.0)
+    );
+
+    // InsertFreezeFrame at 2s for +2s hold: cap3 shifts 6s -> 8s, cap2 shifts 3s..5s -> 5s..7s.
+    hist.execute(
+        &mut proj,
+        Box::new(InsertFreezeFrame::new(
+            v1,
+            c1_id,
+            Time::from_secs_f64(2.0),
+            Time::from_secs_f64(2.0),
+        )),
+    )
+    .unwrap();
+    assert_eq!(
+        proj.timeline.find_caption(cap3_id).unwrap().start,
+        Time::from_secs_f64(8.0)
+    );
+    assert_eq!(
+        proj.timeline.find_caption(cap2_id).unwrap().start,
+        Time::from_secs_f64(5.0)
+    );
+    assert!(hist.undo(&mut proj));
+    assert_eq!(
+        proj.timeline.find_caption(cap3_id).unwrap().start,
+        Time::from_secs_f64(6.0)
+    );
+    assert!(hist.redo(&mut proj).unwrap());
+    assert_eq!(
+        proj.timeline.find_caption(cap3_id).unwrap().start,
+        Time::from_secs_f64(8.0)
+    );
+}
+
+#[test]
+fn v095_captions_lock_duplicate_ids_style_flags_and_styled_ass() {
+    let mut proj = Project::new("v095_captions_misc");
+    let mut hist = History::new();
+
+    // SetCaptionStyle & SetCaptionsTrackFlags are captions-only and undoable.
+    let style_cmd = SetCaptionStyle::new(CaptionStyle::KaraokeHighlight);
+    assert!(style_cmd.is_captions_only());
+    hist.execute(&mut proj, Box::new(style_cmd)).unwrap();
+    assert_eq!(proj.timeline.caption_style, CaptionStyle::KaraokeHighlight);
+
+    let flags_cmd = SetCaptionsTrackFlags::new(Some(true), Some(true));
+    assert!(flags_cmd.is_captions_only());
+    hist.execute(&mut proj, Box::new(flags_cmd)).unwrap();
+    assert!(proj.timeline.captions_hidden);
+    assert!(proj.timeline.captions_locked);
+    assert!(proj.timeline.caption_bounds_secs().is_empty());
+
+    // Locked captions reject AddCaption and ReplaceCaptions.
+    let cue = CaptionCue::new(Time::ZERO, Time::from_secs_f64(2.0), "Привет мир");
+    assert!(
+        hist.execute(&mut proj, Box::new(AddCaption::new(cue.clone())))
+            .is_err()
+    );
+    assert!(
+        hist.execute(&mut proj, Box::new(ReplaceCaptions::new(vec![cue.clone()])),)
+            .is_err()
+    );
+
+    // Unlock and unhide.
+    hist.execute(
+        &mut proj,
+        Box::new(SetCaptionsTrackFlags::new(Some(false), Some(false))),
+    )
+    .unwrap();
+
+    // Duplicate CaptionIds must be rejected by ReplaceCaptions.
+    assert!(
+        hist.execute(
+            &mut proj,
+            Box::new(ReplaceCaptions::new(vec![cue.clone(), cue.clone()])),
+        )
+        .is_err()
+    );
+
+    // Exact word timestamps override syllable fallback.
+    let word_cue = CaptionCue::with_words(
+        Time::from_secs_f64(1.0),
+        Time::from_secs_f64(3.0),
+        "Привет мир",
+        vec![
+            CaptionWord {
+                text: "Привет".into(),
+                start: Time::from_secs_f64(1.0),
+                end: Time::from_secs_f64(1.2),
+            },
+            CaptionWord {
+                text: "мир".into(),
+                start: Time::from_secs_f64(1.2),
+                end: Time::from_secs_f64(3.0),
+            },
+        ],
+    );
+    assert_eq!(
+        caption_active_word_index(&word_cue, Time::from_secs_f64(1.1)),
+        Some(0)
+    );
+    assert_eq!(
+        caption_active_word_index(&word_cue, Time::from_secs_f64(1.25)),
+        Some(1)
+    );
+
+    // Cyrillic SRT/VTT round-trip + WebVTT detection + invalid timestamp rejection + --> escaping.
+    let arrow_cue = CaptionCue::new(
+        Time::from_secs_f64(0.5),
+        Time::from_secs_f64(2.5),
+        "Шаг 1 --> Шаг 2\nҚазақша текст",
+    );
+    let srt = format_srt(std::slice::from_ref(&arrow_cue));
+    assert!(!srt.contains("Шаг 1 --> Шаг 2"));
+    let parsed_srt = parse_srt(&srt);
+    assert_eq!(parsed_srt.len(), 1);
+    assert!(parsed_srt[0].text.contains("Қазақша текст"));
+
+    let vtt = format_vtt(std::slice::from_ref(&word_cue));
+    assert!(is_webvtt_content(&vtt));
+    assert!(!is_webvtt_content(&srt));
+    let parsed_vtt = parse_vtt(&vtt);
+    assert_eq!(parsed_vtt.len(), 1);
+    assert_eq!(parsed_vtt[0].text, "Привет мир");
+
+    // Invalid mins/secs >= 60 must be rejected.
+    let bad_srt = "1\n00:75:00,000 --> 00:75:02,000\nBad\n";
+    assert!(parse_srt(bad_srt).is_empty());
+
+    // Styled ASS output reflects each CaptionStyle.
+    let ass_classic = format_ass_styled(
+        std::slice::from_ref(&word_cue),
+        1920,
+        1080,
+        CaptionStyle::Classic,
+    );
+    let ass_pop = format_ass_styled(
+        std::slice::from_ref(&word_cue),
+        1920,
+        1080,
+        CaptionStyle::ShortsPop,
+    );
+    let ass_karaoke = format_ass_styled(
+        std::slice::from_ref(&word_cue),
+        1920,
+        1080,
+        CaptionStyle::KaraokeHighlight,
+    );
+    let ass_box = format_ass_styled(
+        std::slice::from_ref(&word_cue),
+        1920,
+        1080,
+        CaptionStyle::BoldBox,
+    );
+    assert!(ass_classic.contains("Привет мир"));
+    assert!(ass_pop.contains("ПРИВЕТ МИР"));
+    assert!(ass_karaoke.contains("\\kf"));
+    assert!(ass_box.contains("\\k"));
+    assert_eq!(CaptionStyle::ShortsPop.label_ru(), "Шортс Поп");
+
+    // Nested overlapping caption query inside [2000ms, 3000ms).
+    let outer = CaptionCue::new(Time::from_millis(1000), Time::from_millis(5000), "Outer");
+    let inner = CaptionCue::new(Time::from_millis(2000), Time::from_millis(3000), "Inner");
+    hist.execute(
+        &mut proj,
+        Box::new(ReplaceCaptions::new(vec![outer, inner])),
+    )
+    .unwrap();
+    let active_overlap = proj.timeline.active_captions_at(Time::from_millis(2500));
+    assert_eq!(active_overlap.len(), 2);
+}
