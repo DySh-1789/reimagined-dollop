@@ -34,7 +34,7 @@ brew install ffmpeg pkg-config
 ```
 
 ### Windows
-Install LLVM (`libclang`) and download a shared FFmpeg 9.1 build (e.g. BtbN [`ffmpeg-n9.1-latest-win64-lgpl-shared-9.1.zip`](https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n9.1-latest-win64-lgpl-shared-9.1.zip)), then set `FFMPEG_DIR` and add `%FFMPEG_DIR%\bin` to `PATH`. Prebuilt Windows `.exe` bundles (`kadr-windows-x64.zip` with `kadr.exe` + FFmpeg DLLs) are also available on [GitHub Releases](https://github.com/DySh-1789/reimagined-dollop/releases).
+Install LLVM (`libclang`) and download a shared FFmpeg 9.1 build (e.g. BtbN [`ffmpeg-n9.1-latest-win64-lgpl-shared-9.1.zip`](https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n9.1-latest-win64-lgpl-shared-9.1.zip)), then set `FFMPEG_DIR` and add `%FFMPEG_DIR%\bin` to `PATH`. Prebuilt Windows `.exe` bundles (`kadr-windows-x64.zip` with `kadr.exe`, FFmpeg DLLs, and bundled Telegram TinyASR models in `models/tinyasr/`) are also available on [GitHub Releases](https://github.com/DySh-1789/reimagined-dollop/releases).
 
 ## Build, Run & Test
 
@@ -85,7 +85,7 @@ cargo test -p kadr-core -p kadr-render -p kadr-audio
 | `kadr-media` | `ffmpeg-next` probe, `PtsIndex`, `FrameCache`, `GopBuffer` decoder, `HwDecodeBackend` (`D3D11VA`/`DXVA2`/`VAAPI`/`CUDA`/`VideoToolbox`), background proxy generator (`720p`/`1080p`), `Mp4Encoder`, thumbnails (zero panicking `.unwrap()`/`.expect()` in production `src/`) |
 | `kadr-playback` | `PlaybackEngine`, audio clock A/V sync, audio feeder thread, decoder prefetch, dynamic `MemoryBudget` application |
 | `kadr-export` | Offline GPU render + readback + audio mix + MP4 export pipeline |
-| `kadr-app` | Modular `eframe` desktop GUI (`panels/` — `timeline/`, `preview`, `inspector`, `media_pool`, `vu_meter`; `dialogs/export`; `media_workers`, `i18n`, `shortcuts`, `workspace`) |
+| `kadr-app` | Modular `eframe` desktop GUI (`panels/` — `timeline/`, `preview`, `inspector`, `media_pool`, `vu_meter`; `dialogs/` — `export`, `ai`, `tinyasr_engine`; `media_workers`, `i18n`, `shortcuts`, `workspace`) |
 | `xtask` | Deterministic test fixture generator (`cargo xtask fixtures`) |
 
 ## Roadmap
@@ -94,11 +94,11 @@ cargo test -p kadr-core -p kadr-render -p kadr-audio
 - **v0.3.0 Reliability & Low-Spec (Done):** Modular `kadr-app` panel/timeline architecture, zero panicking `.unwrap()`/`.expect()` in `kadr-core`/`kadr-render`/`kadr-media` production code, `MemoryBudgetPreset` (`Low`/`Balanced`/`High`), background proxy generation (`720p`/`1080p`), hardware video decoding (`D3D11VA`/`DXVA2`/`VAAPI`/`CUDA`/`VideoToolbox` + CPU fallback), markers, VU meter, EN/RU localization.
 - **Phase 2 (In Progress):** Ripple/roll/slip/slide edits, magnetic timeline, wipe/slide/zoom transitions, speed ramps.
 - **Phase 3:** Track/master mixer UI, audio fades, volume keyframes, EBU R128 loudness normalization.
-- **Phase 4:** AI tools (`whisper-rs` auto-captions with SRT/VTT/burn-in; `ort` background removal with temporal mask smoothing).
+- **Phase 4:** AI tools (built-in Telegram `tinyasr` offline auto-captions with SRT/VTT/burn-in and bundled EN/RU/UK + TinyLID models; `ort` background removal with temporal mask smoothing).
 - **Phase 5:** Bezier keyframes, rich text/titles (`cosmic-text`/`glyphon`), blend modes, chroma key, masks, PiP, LUTs, HDR→SDR tone mapping.
 - **Phase 6:** Premiere preset bindings, crash recovery, installers (`cargo-dist`), benchmarks.
 - **Future:** Standalone **Kadr Photo** app reusing `kadr-render`, and Web/WASM backend via WebCodecs.
 
 ## License
 
-Licensed under the [BSD-3-Clause License](LICENSE). Note that distributing binaries linked against a GPL FFmpeg build (`libx264`) carries GPL obligations; for BSD-3 binary distribution, link an LGPL FFmpeg build and encode H.264 via hardware encoders (`h264_nvenc`, `h264_vaapi`, `h264_qsv`, `h264_videotoolbox`, `h264_mf`) or `libopenh264`.
+Licensed under the [BSD-3-Clause License](LICENSE). Bundled Telegram TinyASR code and models are licensed under [Apache-2.0](vendor/tinyasr/LICENSE). Note that distributing binaries linked against a GPL FFmpeg build (`libx264`) carries GPL obligations; for BSD-3 binary distribution, link an LGPL FFmpeg build and encode H.264 via hardware encoders (`h264_nvenc`, `h264_vaapi`, `h264_qsv`, `h264_videotoolbox`, `h264_mf`) or `libopenh264`.

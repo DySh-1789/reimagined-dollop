@@ -49,7 +49,7 @@ jobs:
           else
             gh release create "$TAG" "kadr-${TAG}-source.zip" "kadr-${TAG}-source.tar.gz" \
               --title "Kadr ${TAG}" \
-              --notes "Kadr ${TAG} (Windows x64). Extract all files from kadr-windows-x64.zip into one folder and launch kadr.exe (keep bundled LGPL FFmpeg DLLs next to kadr.exe)."
+              --notes "Kadr ${TAG} (Windows x64). Extract all files from kadr-windows-x64.zip into one folder and launch kadr.exe (keep bundled LGPL FFmpeg DLLs and models/tinyasr/ next to kadr.exe)."
           fi
 
   release-windows:
@@ -59,6 +59,10 @@ jobs:
     env:
       FFMPEG_ARCHIVE_URL: https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/ffmpeg-n9.1-7-gb19b76de55-win64-lgpl-shared-9.1.zip
       FFMPEG_ARCHIVE_SHA256: 6a8af335105d39a89a4314b03d913e5e2d37a54301ba3c88e9d4a02b04fdced7
+      TINYASR_MODELS_BASE_URL: https://raw.githubusercontent.com/dkaraush/tinyasr/c2e03f26442ab2e4b9e14c3919a85eede2f86d84/models
+      TINYASR_EN_RU_UK_SHA256: 5215d4e6c90b9c119f1267862d83833ba5b6ea9c28c5df4ebefe4265e26f2f53
+      TINYASR_VAD_SHA256: 4f4fd094f7d05a852d037c5c190c91fd2c0b87047f4f788da63ad7322e7fbc13
+      TINYASR_LID_SHA256: 3c5a84e8ef21c8245f07a9fe1f3ea2c0bf1366b2a2db7ecc26668d491ecf8e79
     steps:
       - uses: actions/checkout@v4
         with:
@@ -84,6 +88,31 @@ jobs:
             throw "FFmpeg archive SHA-256 mismatch: expected $($env:FFMPEG_ARCHIVE_SHA256), got $actual"
           }
           Expand-Archive -Path $zip -DestinationPath $cacheDir -Force
+      - name: Cache Telegram TinyASR models
+        id: cache-tinyasr
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}\tinyasr-models
+          key: tinyasr-models-c2e03f26-en-ru-uk-vad-lid-v1
+      - name: Download Telegram TinyASR models
+        if: steps.cache-tinyasr.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $modelsDir = "$env:RUNNER_TEMP\tinyasr-models"
+          New-Item -ItemType Directory -Force -Path $modelsDir | Out-Null
+          $assets = @(
+            @{ Name = "en-ru-uk.tzf.gz"; Sha256 = $env:TINYASR_EN_RU_UK_SHA256 },
+            @{ Name = "silero_vad.onnx.gz"; Sha256 = $env:TINYASR_VAD_SHA256 },
+            @{ Name = "tinylid.bin.gz"; Sha256 = $env:TINYASR_LID_SHA256 }
+          )
+          foreach ($a in $assets) {
+            $dst = Join-Path $modelsDir $a.Name
+            Invoke-WebRequest -Uri "$($env:TINYASR_MODELS_BASE_URL)/$($a.Name)" -OutFile $dst
+            $actual = (Get-FileHash -Path $dst -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actual -ne $a.Sha256.ToLowerInvariant()) {
+              throw "TinyASR $($a.Name) SHA-256 mismatch: expected $($a.Sha256), got $actual"
+            }
+          }
       - name: Configure FFmpeg and libclang paths
         shell: pwsh
         run: |
@@ -104,10 +133,14 @@ jobs:
       - name: Package Windows bundle
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path dist\kadr-windows-x64 | Out-Null
+          New-Item -ItemType Directory -Force -Path dist\kadr-windows-x64\models\tinyasr | Out-Null
           Copy-Item target\dist\kadr.exe dist\kadr-windows-x64\
           Copy-Item "$env:FFMPEG_DIR\bin\*.dll" dist\kadr-windows-x64\
+          Copy-Item "$env:RUNNER_TEMP\tinyasr-models\en-ru-uk.tzf.gz" dist\kadr-windows-x64\models\tinyasr\
+          Copy-Item "$env:RUNNER_TEMP\tinyasr-models\silero_vad.onnx.gz" dist\kadr-windows-x64\models\tinyasr\
+          Copy-Item "$env:RUNNER_TEMP\tinyasr-models\tinylid.bin.gz" dist\kadr-windows-x64\models\tinyasr\
           Copy-Item LICENSE dist\kadr-windows-x64\LICENSE.txt
+          Copy-Item vendor\tinyasr\LICENSE dist\kadr-windows-x64\TINYASR-LICENSE.txt
           if (Test-Path "$env:FFMPEG_DIR\LICENSE.txt") {
             Copy-Item "$env:FFMPEG_DIR\LICENSE.txt" dist\kadr-windows-x64\FFMPEG-LICENSE.txt
           }
@@ -115,7 +148,8 @@ jobs:
             "Kadr - Video Editor (Windows x64)"
             ""
             "Extract all files into one folder and launch kadr.exe."
-            "Keep all bundled FFmpeg *.dll files in the same directory as kadr.exe."
+            "Keep all bundled FFmpeg *.dll files and the models\tinyasr\ folder in the same directory as kadr.exe."
+            "Offline auto-subtitles (Telegram TinyASR: English, Russian, Ukrainian + TinyLID auto-detect) work out of the box."
           ) | Set-Content -Path dist\kadr-windows-x64\README.txt -Encoding utf8
           Compress-Archive -Path dist\kadr-windows-x64\* -DestinationPath dist\kadr-windows-x64.zip -Force
       - name: Upload Windows build artifact
@@ -139,5 +173,5 @@ jobs:
           if ($LASTEXITCODE -eq 0) {
             gh release upload $tag dist\kadr-windows-x64.zip --clobber
           } else {
-            gh release create $tag dist\kadr-windows-x64.zip --title "Kadr $tag" --notes "Kadr $tag (Windows x64). Extract all files from kadr-windows-x64.zip into one folder and launch kadr.exe (keep bundled LGPL FFmpeg DLLs next to kadr.exe)."
+            gh release create $tag dist\kadr-windows-x64.zip --title "Kadr $tag" --notes "Kadr $tag (Windows x64). Extract all files from kadr-windows-x64.zip into one folder and launch kadr.exe (keep bundled LGPL FFmpeg DLLs and models/tinyasr/ next to kadr.exe)."
           }

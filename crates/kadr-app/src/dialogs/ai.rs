@@ -1,3 +1,10 @@
+use crate::dialogs::tinyasr_engine::{
+    SILERO_VAD_FILENAME, TINYASR_HF_URL, TINYASR_REPO_URL, TINYLID_FILENAME, TinyAsrLanguage,
+    TinyAsrModel, TinyAsrOutput, TranscriptionTarget, default_tinyasr_models_dir, find_silero_vad,
+    find_tinyasr_model, find_tinylid, is_bundled_path, is_managed_tinyasr_path,
+    language_code_label, resolve_transcription_target, run_tinyasr_transcription,
+    tinyasr_asset_download_url, tinyasr_model_download_url,
+};
 use crate::i18n::Language;
 use crossbeam_channel::{Receiver, bounded};
 use egui::Color32;
@@ -12,37 +19,6 @@ use std::process::{Command as ProcessCommand, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
-
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub enum WhisperModel {
-    Tiny,
-    #[default]
-    Base,
-    Small,
-    Medium,
-}
-
-impl WhisperModel {
-    pub const ALL: [Self; 4] = [Self::Tiny, Self::Base, Self::Small, Self::Medium];
-
-    pub const fn label(self, lang: Language) -> &'static str {
-        match self {
-            Self::Tiny => lang.t("Tiny (~150 MB RAM)", "Tiny (~150 МБ ОЗУ)"),
-            Self::Base => lang.t("Base (~300 MB RAM)", "Base (~300 МБ ОЗУ)"),
-            Self::Small => lang.t("Small (~800 MB RAM)", "Small (~800 МБ ОЗУ)"),
-            Self::Medium => lang.t("Medium (~2 GB RAM)", "Medium (~2 ГБ ОЗУ)"),
-        }
-    }
-
-    pub const fn suggested_filename(self) -> &'static str {
-        match self {
-            Self::Tiny => "ggml-tiny.bin",
-            Self::Base => "ggml-base.bin",
-            Self::Small => "ggml-small.bin",
-            Self::Medium => "ggml-medium.bin",
-        }
-    }
-}
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub enum BgRemovalModel {
@@ -66,54 +42,6 @@ impl BgRemovalModel {
                 "RMBG-1.4 (~1.2 GB RAM, High Quality)",
                 "RMBG-1.4 (~1.2 ГБ ОЗУ, высокое качество)",
             ),
-        }
-    }
-}
-
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub enum WhisperLanguage {
-    #[default]
-    Auto,
-    Ru,
-    En,
-}
-
-impl WhisperLanguage {
-    pub const ALL: [Self; 3] = [Self::Auto, Self::Ru, Self::En];
-
-    pub const fn cli_code(self) -> &'static str {
-        match self {
-            Self::Auto => "auto",
-            Self::Ru => "ru",
-            Self::En => "en",
-        }
-    }
-
-    pub const fn label(self, lang: Language) -> &'static str {
-        match self {
-            Self::Auto => lang.t("Auto", "Авто"),
-            Self::Ru => lang.t("Russian (ru)", "Русский (ru)"),
-            Self::En => lang.t("English (en)", "Английский (en)"),
-        }
-    }
-}
-
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub enum AiDevice {
-    #[default]
-    Auto,
-    Cpu,
-    Gpu,
-}
-
-impl AiDevice {
-    pub const ALL: [Self; 3] = [Self::Auto, Self::Cpu, Self::Gpu];
-
-    pub const fn label(self, lang: Language) -> &'static str {
-        match self {
-            Self::Auto => lang.t("Auto", "Авто"),
-            Self::Cpu => "CPU",
-            Self::Gpu => "GPU",
         }
     }
 }
@@ -236,12 +164,10 @@ struct ClipAudioTarget {
 pub struct AiDialogState {
     pub open: bool,
     pub help_open: bool,
-    help_status_cache: Option<[bool; 6]>,
-    pub whisper_model: WhisperModel,
-    pub whisper_lang: WhisperLanguage,
-    pub device: AiDevice,
-    pub whisper_bin_path: String,
-    pub whisper_model_path: String,
+    help_status_cache: Option<[bool; 7]>,
+    pub tinyasr_model: TinyAsrModel,
+    pub tinyasr_lang: TinyAsrLanguage,
+    pub tinyasr_model_path: String,
     pub vocal_mode: VocalRemovalMode,
     pub vocal_stem_target: VocalStemTarget,
     pub draft_chapters_text: String,
@@ -261,22 +187,19 @@ pub struct AiDialogState {
     audio_cancel_flag: Arc<AtomicBool>,
     download_cancel_flag: Arc<AtomicBool>,
     download_progress_bytes: Arc<AtomicU64>,
-    bin_install_cancel_flag: Arc<AtomicBool>,
-    bin_install_progress_bytes: Arc<AtomicU64>,
-    result_rx: Option<Receiver<Result<Vec<CaptionCue>, String>>>,
+    result_rx: Option<Receiver<Result<TinyAsrOutput, String>>>,
     worker_handle: Option<std::thread::JoinHandle<()>>,
     audio_rx: Option<Receiver<Result<AudioJobResult, String>>>,
     audio_handle: Option<std::thread::JoinHandle<()>>,
     download_rx: Option<Receiver<Result<PathBuf, String>>>,
     download_handle: Option<std::thread::JoinHandle<()>>,
-    bin_install_rx: Option<Receiver<Result<PathBuf, String>>>,
-    bin_install_handle: Option<std::thread::JoinHandle<()>>,
     vocal_download_cancel_flag: Arc<AtomicBool>,
     vocal_download_progress_bytes: Arc<AtomicU64>,
     vocal_download_rx: Option<Receiver<Result<PathBuf, String>>>,
     vocal_download_handle: Option<std::thread::JoinHandle<()>>,
     was_open: bool,
     cached_model_ready: bool,
+    cached_model_bundled: bool,
     cached_vocal_model_ready: bool,
 }
 
@@ -294,10 +217,12 @@ impl Drop for AiDialogState {
 
 impl AiDialogState {
     pub fn new() -> Self {
-        let default_model = WhisperModel::default();
-        let initial_cached = find_cached_whisper_model(default_model);
-        let cached_model_ready = initial_cached.is_some();
-        let initial_model_path = initial_cached
+        let default_model = TinyAsrModel::default();
+        let initial_found = find_tinyasr_model(default_model);
+        let vad_ready = find_silero_vad(initial_found.as_deref().and_then(Path::parent)).is_some();
+        let cached_model_bundled = initial_found.as_deref().is_some_and(is_bundled_path);
+        let cached_model_ready = initial_found.is_some() && vad_ready;
+        let initial_model_path = initial_found
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
         let initial_vocal_cached = find_cached_vocal_model();
@@ -309,11 +234,9 @@ impl AiDialogState {
             open: false,
             help_open: false,
             help_status_cache: None,
-            whisper_model: default_model,
-            whisper_lang: WhisperLanguage::default(),
-            device: AiDevice::default(),
-            whisper_bin_path: detect_whisper_binary(),
-            whisper_model_path: initial_model_path,
+            tinyasr_model: default_model,
+            tinyasr_lang: TinyAsrLanguage::default(),
+            tinyasr_model_path: initial_model_path,
             vocal_mode: VocalRemovalMode::default(),
             vocal_stem_target: VocalStemTarget::default(),
             draft_chapters_text: String::new(),
@@ -333,23 +256,37 @@ impl AiDialogState {
             audio_cancel_flag: Arc::new(AtomicBool::new(false)),
             download_cancel_flag: Arc::new(AtomicBool::new(false)),
             download_progress_bytes: Arc::new(AtomicU64::new(0)),
-            bin_install_cancel_flag: Arc::new(AtomicBool::new(false)),
-            bin_install_progress_bytes: Arc::new(AtomicU64::new(0)),
             result_rx: None,
             worker_handle: None,
             audio_rx: None,
             audio_handle: None,
             download_rx: None,
             download_handle: None,
-            bin_install_rx: None,
-            bin_install_handle: None,
             vocal_download_cancel_flag: Arc::new(AtomicBool::new(false)),
             vocal_download_progress_bytes: Arc::new(AtomicU64::new(0)),
             vocal_download_rx: None,
             vocal_download_handle: None,
             was_open: false,
             cached_model_ready,
+            cached_model_bundled,
             cached_vocal_model_ready,
+        }
+    }
+
+    fn refresh_tinyasr_model_status(&mut self) {
+        let found = find_tinyasr_model(self.tinyasr_model);
+        let extra_dir = if !self.tinyasr_model_path.trim().is_empty() {
+            Path::new(self.tinyasr_model_path.trim()).parent()
+        } else {
+            found.as_deref().and_then(Path::parent)
+        };
+        let vad_ready = find_silero_vad(extra_dir).is_some();
+        self.cached_model_bundled = found.as_deref().is_some_and(is_bundled_path);
+        self.cached_model_ready = found.is_some() && vad_ready;
+        if self.tinyasr_model_path.trim().is_empty()
+            && let Some(p) = found
+        {
+            self.tinyasr_model_path = p.to_string_lossy().into_owned();
         }
     }
 
@@ -369,19 +306,13 @@ impl AiDialogState {
             .is_some_and(|h| !h.is_finished())
     }
 
-    pub fn is_installing_bin(&self) -> bool {
-        self.bin_install_handle
-            .as_ref()
-            .is_some_and(|h| !h.is_finished())
-    }
-
     pub fn is_downloading_vocal_model(&self) -> bool {
         self.vocal_download_handle
             .as_ref()
             .is_some_and(|h| !h.is_finished())
     }
 
-    pub fn cancel_whisper_and_join(&mut self) {
+    pub fn cancel_transcription_and_join(&mut self) {
         self.cancel_flag.store(true, Ordering::Release);
         self.result_rx = None;
         if let Some(handle) = self.worker_handle.take() {
@@ -407,15 +338,6 @@ impl AiDialogState {
         self.download_progress_bytes.store(0, Ordering::Relaxed);
     }
 
-    pub fn cancel_bin_install_and_join(&mut self) {
-        self.bin_install_cancel_flag.store(true, Ordering::Release);
-        self.bin_install_rx = None;
-        if let Some(handle) = self.bin_install_handle.take() {
-            let _ = handle.join();
-        }
-        self.bin_install_progress_bytes.store(0, Ordering::Relaxed);
-    }
-
     pub fn cancel_vocal_download_and_join(&mut self) {
         self.vocal_download_cancel_flag
             .store(true, Ordering::Release);
@@ -428,10 +350,9 @@ impl AiDialogState {
     }
 
     pub fn cancel_and_join(&mut self) {
-        self.cancel_whisper_and_join();
+        self.cancel_transcription_and_join();
         self.cancel_audio_and_join();
         self.cancel_download_and_join();
-        self.cancel_bin_install_and_join();
         self.cancel_vocal_download_and_join();
     }
 
@@ -448,7 +369,7 @@ impl AiDialogState {
     }
 
     fn poll_worker(&mut self, lang: Language, actions: &mut Vec<AiDialogAction>) {
-        let mut finished_result: Option<Result<Vec<CaptionCue>, String>> = None;
+        let mut finished_result: Option<Result<TinyAsrOutput, String>> = None;
         if let Some(rx) = &self.result_rx
             && let Ok(res) = rx.try_recv()
         {
@@ -477,15 +398,16 @@ impl AiDialogState {
                 let _ = handle.join();
             }
             match res {
-                Ok(cues) => {
-                    let count = cues.len();
+                Ok(out) => {
+                    let count = out.cues.len();
                     self.last_error = None;
                     let msg = format!(
-                        "{}: {count}",
-                        lang.t("Subtitles generated", "Субтитры сгенерированы")
+                        "{} (TinyASR, {}): {count}",
+                        lang.t("Subtitles generated", "Субтитры сгенерированы"),
+                        out.detected_lang
                     );
                     self.last_status = Some(msg.clone());
-                    actions.push(AiDialogAction::ReplaceCaptions(cues));
+                    actions.push(AiDialogAction::ReplaceCaptions(out.cues));
                     actions.push(AiDialogAction::Status(msg));
                 }
                 Err(err) => {
@@ -623,7 +545,7 @@ impl AiDialogState {
             }
         }
 
-        // Poll background Whisper model download worker
+        // Poll background TinyASR model download worker
         let mut download_res: Option<Result<PathBuf, String>> = None;
         if let Some(rx) = &self.download_rx
             && let Ok(res) = rx.try_recv()
@@ -653,61 +575,13 @@ impl AiDialogState {
             self.download_progress_bytes.store(0, Ordering::Relaxed);
             match res {
                 Ok(path) => {
-                    self.whisper_model_path = path.to_string_lossy().into_owned();
-                    self.cached_model_ready =
-                        find_cached_whisper_model(self.whisper_model).is_some();
+                    self.tinyasr_model_path = path.to_string_lossy().into_owned();
+                    self.refresh_tinyasr_model_status();
+                    self.help_status_cache = None;
                     self.last_error = None;
                     let msg = format!(
                         "{}: {}",
-                        lang.t("Model downloaded", "Модель скачана"),
-                        path.display()
-                    );
-                    self.last_status = Some(msg.clone());
-                    actions.push(AiDialogAction::Status(msg));
-                }
-                Err(err) => {
-                    self.last_status = None;
-                    self.last_error = Some(err.clone());
-                    actions.push(AiDialogAction::Status(err));
-                }
-            }
-        }
-
-        // Poll background whisper-cli binary installer worker
-        let mut bin_install_res: Option<Result<PathBuf, String>> = None;
-        if let Some(rx) = &self.bin_install_rx
-            && let Ok(res) = rx.try_recv()
-        {
-            bin_install_res = Some(res);
-        }
-        if bin_install_res.is_none()
-            && self
-                .bin_install_handle
-                .as_ref()
-                .is_some_and(std::thread::JoinHandle::is_finished)
-        {
-            if let Some(handle) = self.bin_install_handle.take() {
-                let _ = handle.join();
-            }
-            if let Some(rx) = self.bin_install_rx.take()
-                && let Ok(res) = rx.try_recv()
-            {
-                bin_install_res = Some(res);
-            }
-        }
-        if let Some(res) = bin_install_res {
-            self.bin_install_rx = None;
-            if let Some(handle) = self.bin_install_handle.take() {
-                let _ = handle.join();
-            }
-            self.bin_install_progress_bytes.store(0, Ordering::Relaxed);
-            match res {
-                Ok(path) => {
-                    self.whisper_bin_path = path.to_string_lossy().into_owned();
-                    self.last_error = None;
-                    let msg = format!(
-                        "{}: {}",
-                        lang.t("whisper-cli installed", "whisper-cli установлен"),
+                        lang.t("TinyASR model downloaded", "Модель TinyASR скачана"),
                         path.display()
                     );
                     self.last_status = Some(msg.clone());
@@ -933,52 +807,7 @@ impl AiDialogState {
         }
     }
 
-    fn start_bin_install(&mut self, ctx: egui::Context, lang: Language) {
-        if self.is_installing_bin() {
-            return;
-        }
-        self.cancel_bin_install_and_join();
-
-        let cancel = Arc::new(AtomicBool::new(false));
-        let progress = Arc::new(AtomicU64::new(0));
-        self.bin_install_cancel_flag = Arc::clone(&cancel);
-        self.bin_install_progress_bytes = Arc::clone(&progress);
-
-        let (tx, rx) = bounded(1);
-        self.bin_install_rx = Some(rx);
-        self.last_error = None;
-        self.last_status = Some(
-            lang.t("Installing whisper-cli...", "Установка whisper-cli...")
-                .to_string(),
-        );
-
-        let spawn_res = std::thread::Builder::new()
-            .name("kadr-whisper-bin-install".to_string())
-            .spawn(move || {
-                let res = run_whisper_bin_install(&cancel, &progress, lang);
-                let _ = tx.send(res);
-                ctx.request_repaint();
-            });
-
-        match spawn_res {
-            Ok(handle) => {
-                self.bin_install_handle = Some(handle);
-            }
-            Err(e) => {
-                self.bin_install_rx = None;
-                self.last_status = None;
-                self.last_error = Some(format!(
-                    "{}: {e}",
-                    lang.t(
-                        "Failed to start whisper-cli installer thread",
-                        "Не удалось запустить поток установки whisper-cli"
-                    )
-                ));
-            }
-        }
-    }
-
-    fn start_model_download(&mut self, ctx: egui::Context, model: WhisperModel, lang: Language) {
+    fn start_model_download(&mut self, ctx: egui::Context, model: TinyAsrModel, lang: Language) {
         if self.is_downloading() {
             return;
         }
@@ -994,14 +823,14 @@ impl AiDialogState {
         self.last_error = None;
         self.last_status = Some(format!(
             "{} ({})...",
-            lang.t("Downloading Whisper model", "Загрузка модели Whisper"),
-            model.suggested_filename()
+            lang.t("Downloading TinyASR model", "Загрузка модели TinyASR"),
+            model.filename()
         ));
 
         let spawn_res = std::thread::Builder::new()
-            .name("kadr-whisper-download".to_string())
+            .name("kadr-tinyasr-download".to_string())
             .spawn(move || {
-                let res = run_model_download(model, &cancel, &progress, lang);
+                let res = run_tinyasr_model_download(model, &cancel, &progress, lang);
                 let _ = tx.send(res);
                 ctx.request_repaint();
             });
@@ -1024,39 +853,33 @@ impl AiDialogState {
         }
     }
 
-    fn start_whisper(&mut self, ctx: egui::Context, media_path: PathBuf, lang: Language) {
+    fn start_tinyasr(&mut self, ctx: egui::Context, target: TranscriptionTarget, lang: Language) {
         if self.is_running() {
             return;
         }
-        self.cancel_whisper_and_join();
+        self.cancel_transcription_and_join();
 
-        let bin_path = self.whisper_bin_path.trim().to_string();
-        if bin_path.is_empty() {
-            self.last_error = Some(
-                lang.t(
-                    "Specify the path to whisper-cli / whisper binary first.",
-                    "Укажите путь к исполняемому файлу whisper-cli / whisper.",
-                )
-                .to_string(),
-            );
-            return;
+        let mut model_path_str = self.tinyasr_model_path.trim().to_string();
+        if model_path_str.is_empty()
+            && let Some(found) = find_tinyasr_model(self.tinyasr_model)
+        {
+            model_path_str = found.to_string_lossy().into_owned();
+            self.tinyasr_model_path = model_path_str.clone();
         }
-
-        let model_path = self.whisper_model_path.trim().to_string();
-        if model_path.is_empty() {
+        if model_path_str.is_empty() {
             self.last_error = Some(format!(
                 "{} ({})",
                 lang.t(
-                    "Select a local Whisper .bin/.gguf model file first",
-                    "Сначала выберите локальный файл модели Whisper .bin/.gguf",
+                    "TinyASR model not found. Click 'Download Model' or select a .tzf/.tzf.gz file",
+                    "Модель TinyASR не найдена. Нажмите «Скачать модель» или выберите файл .tzf/.tzf.gz",
                 ),
-                self.whisper_model.suggested_filename()
+                self.tinyasr_model.filename()
             ));
             return;
         }
 
-        let lang_code = self.whisper_lang.cli_code().to_string();
-        let device = self.device;
+        let model_path = PathBuf::from(model_path_str);
+        let requested_lang = self.tinyasr_lang.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel_flag = Arc::clone(&cancel);
 
@@ -1065,24 +888,17 @@ impl AiDialogState {
         self.last_error = None;
         self.last_status = Some(
             lang.t(
-                "Running whisper-cli in background...",
-                "Выполняется whisper-cli в фоновом потоке...",
+                "Transcribing locally with Telegram TinyASR...",
+                "Локальное распознавание через Telegram TinyASR...",
             )
             .to_string(),
         );
 
         let spawn_res = std::thread::Builder::new()
-            .name("kadr-ai-whisper".to_string())
+            .name("kadr-ai-tinyasr".to_string())
             .spawn(move || {
-                let res = run_whisper_cli(
-                    &bin_path,
-                    &model_path,
-                    &media_path,
-                    &lang_code,
-                    device,
-                    &cancel,
-                    lang,
-                );
+                let res =
+                    run_tinyasr_transcription(&model_path, &target, &requested_lang, &cancel, lang);
                 let _ = tx.send(res);
                 ctx.request_repaint();
             });
@@ -1225,14 +1041,8 @@ impl AiDialogState {
         let is_running = self.is_running();
         let audio_running = self.is_audio_running();
         let is_downloading = self.is_downloading();
-        let is_installing_bin = self.is_installing_bin();
         let is_downloading_vocal = self.is_downloading_vocal_model();
-        if is_running
-            || audio_running
-            || is_downloading
-            || is_installing_bin
-            || is_downloading_vocal
-        {
+        if is_running || audio_running || is_downloading || is_downloading_vocal {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
 
@@ -1242,12 +1052,12 @@ impl AiDialogState {
         }
         if !self.was_open {
             self.was_open = true;
-            self.cached_model_ready = find_cached_whisper_model(self.whisper_model).is_some();
+            self.refresh_tinyasr_model_status();
             self.cached_vocal_model_ready = find_cached_vocal_model().is_some();
         }
 
         let mut window_open = self.open;
-        let mut trigger_whisper = false;
+        let mut trigger_tinyasr = false;
         let mut trigger_vocal_remove = false;
         let mut trigger_denoise = false;
         let mut trigger_vocal_download = false;
@@ -1255,8 +1065,6 @@ impl AiDialogState {
         let mut trigger_cancel = false;
         let mut trigger_download = false;
         let mut trigger_cancel_download = false;
-        let mut trigger_bin_install = false;
-        let mut trigger_cancel_bin_install = false;
         let mut trigger_loudness = false;
         let mut trigger_silence = false;
 
@@ -1434,47 +1242,55 @@ impl AiDialogState {
 
                         ui.separator();
 
-                        // --- Whisper Subtitles Section ---
+                        // --- Telegram TinyASR Subtitles Section ---
                         ui.strong(lang.t(
-                            "Auto Subtitles (whisper.cpp CLI)",
-                            "Автосубтитры (whisper.cpp CLI)",
+                            "Auto Subtitles (Telegram TinyASR — built-in)",
+                            "Автосубтитры (Telegram TinyASR — встроен)",
                         ));
                         ui.add_space(4.0);
                         ui.add_enabled_ui(!is_running, |ui| {
-                            egui::Grid::new("ai_whisper_grid")
+                            egui::Grid::new("ai_tinyasr_grid")
                                 .num_columns(2)
                                 .spacing([10.0, 6.0])
                                 .show(ui, |ui| {
-                                    ui.label(lang.t("Whisper Model:", "Модель Whisper:"));
+                                    ui.label(lang.t("Language Pack:", "Языковой пакет:"));
                                     ui.horizontal(|ui| {
-                                        let prev_model = self.whisper_model;
+                                        let prev_model = self.tinyasr_model;
                                         ui.add_enabled_ui(!is_downloading, |ui| {
-                                            egui::ComboBox::from_id_salt("ai_whisper_model")
-                                                .selected_text(self.whisper_model.label(lang))
-                                                .width(195.0)
+                                            egui::ComboBox::from_id_salt("ai_tinyasr_model")
+                                                .selected_text(self.tinyasr_model.label(lang))
+                                                .width(235.0)
                                                 .show_ui(ui, |ui| {
-                                                    for m in WhisperModel::ALL {
+                                                    for m in TinyAsrModel::ALL {
                                                         ui.selectable_value(
-                                                            &mut self.whisper_model,
+                                                            &mut self.tinyasr_model,
                                                             m,
                                                             m.label(lang),
                                                         );
                                                     }
                                                 });
                                         });
-                                        if self.whisper_model != prev_model {
-                                            let cached =
-                                                find_cached_whisper_model(self.whisper_model);
-                                            self.cached_model_ready = cached.is_some();
-                                            let cur_trimmed = self.whisper_model_path.trim();
-                                            let in_default_dir = !cur_trimmed.is_empty()
-                                                && Path::new(cur_trimmed)
-                                                    .starts_with(default_whisper_models_dir());
-                                            if cur_trimmed.is_empty() || in_default_dir {
-                                                self.whisper_model_path = cached
+                                        if self.tinyasr_model != prev_model {
+                                            if let TinyAsrLanguage::Code(ref code) =
+                                                self.tinyasr_lang
+                                                && !self
+                                                    .tinyasr_model
+                                                    .languages()
+                                                    .contains(&code.as_str())
+                                            {
+                                                self.tinyasr_lang = TinyAsrLanguage::Auto;
+                                            }
+                                            let found = find_tinyasr_model(self.tinyasr_model);
+                                            let cur_trimmed = self.tinyasr_model_path.trim();
+                                            let managed = !cur_trimmed.is_empty()
+                                                && is_managed_tinyasr_path(Path::new(cur_trimmed));
+                                            if cur_trimmed.is_empty() || managed {
+                                                self.tinyasr_model_path = found
+                                                    .as_ref()
                                                     .map(|p| p.to_string_lossy().into_owned())
                                                     .unwrap_or_default();
                                             }
+                                            self.refresh_tinyasr_model_status();
                                         }
                                         if is_downloading {
                                             ui.spinner();
@@ -1489,22 +1305,29 @@ impl AiDialogState {
                                             }
                                         } else {
                                             let cached_ready = self.cached_model_ready;
-                                            if ui
-                                                .button(lang.t(
-                                                    "Download Model",
-                                                    "Скачать модель",
-                                                ))
-                                                .on_hover_text(whisper_model_download_url(
-                                                    self.whisper_model,
-                                                ))
-                                                .clicked()
+                                            let bundled = self.cached_model_bundled;
+                                            if !bundled
+                                                && ui
+                                                    .button(if cached_ready {
+                                                        lang.t("Re-download", "Перескачать")
+                                                    } else {
+                                                        lang.t("Download Model", "Скачать модель")
+                                                    })
+                                                    .on_hover_text(tinyasr_model_download_url(
+                                                        self.tinyasr_model,
+                                                    ))
+                                                    .clicked()
                                             {
                                                 trigger_download = true;
                                             }
                                             if cached_ready {
                                                 ui.colored_label(
                                                     Color32::from_rgb(74, 222, 128),
-                                                    lang.t("Ready", "Готово"),
+                                                    if bundled {
+                                                        lang.t("Bundled", "Встроено")
+                                                    } else {
+                                                        lang.t("Ready", "Готово")
+                                                    },
                                                 );
                                             }
                                         }
@@ -1513,76 +1336,27 @@ impl AiDialogState {
 
                                     ui.label(lang.t("Language:", "Язык:"));
                                     ui.horizontal(|ui| {
-                                        egui::ComboBox::from_id_salt("ai_whisper_lang")
-                                            .selected_text(self.whisper_lang.label(lang))
-                                            .width(140.0)
+                                        egui::ComboBox::from_id_salt("ai_tinyasr_lang")
+                                            .selected_text(self.tinyasr_lang.label(lang))
+                                            .width(185.0)
                                             .show_ui(ui, |ui| {
-                                                for wl in WhisperLanguage::ALL {
+                                                ui.selectable_value(
+                                                    &mut self.tinyasr_lang,
+                                                    TinyAsrLanguage::Auto,
+                                                    TinyAsrLanguage::Auto.label(lang),
+                                                );
+                                                for &code in self.tinyasr_model.languages() {
                                                     ui.selectable_value(
-                                                        &mut self.whisper_lang,
-                                                        wl,
-                                                        wl.label(lang),
+                                                        &mut self.tinyasr_lang,
+                                                        TinyAsrLanguage::Code(code.to_string()),
+                                                        language_code_label(code, lang),
                                                     );
                                                 }
                                             });
-                                        ui.add_space(8.0);
-                                        ui.label(lang.t("Device:", "Устройство:"));
-                                        egui::ComboBox::from_id_salt("ai_device")
-                                            .selected_text(self.device.label(lang))
-                                            .width(84.0)
-                                            .show_ui(ui, |ui| {
-                                                for dev in AiDevice::ALL {
-                                                    ui.selectable_value(
-                                                        &mut self.device,
-                                                        dev,
-                                                        dev.label(lang),
-                                                    );
-                                                }
-                                            });
-                                    });
-                                    ui.end_row();
-
-                                    ui.label("whisper-cli:");
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.add_enabled_ui(!is_installing_bin, |ui| {
-                                            ui.add(
-                                                egui::TextEdit::singleline(
-                                                    &mut self.whisper_bin_path,
-                                                )
-                                                .desired_width(160.0)
-                                                .hint_text("whisper-cli"),
-                                            );
-                                            if ui.button(lang.t("Detect", "Найти")).clicked() {
-                                                self.whisper_bin_path = detect_whisper_binary();
-                                            }
-                                            if ui.button(lang.t("Browse...", "Обзор...")).clicked()
-                                                && let Some(p) = rfd::FileDialog::new().pick_file()
-                                            {
-                                                self.whisper_bin_path =
-                                                    p.to_string_lossy().into_owned();
-                                            }
-                                        });
-                                        if is_installing_bin {
-                                            ui.spinner();
-                                            let mb = self
-                                                .bin_install_progress_bytes
-                                                .load(Ordering::Relaxed)
-                                                as f64
-                                                / (1024.0 * 1024.0);
-                                            ui.label(format!("{mb:.1} MB"));
-                                            if ui.button(lang.t("Cancel", "Отмена")).clicked() {
-                                                trigger_cancel_bin_install = true;
-                                            }
-                                        } else if ui
-                                            .button(lang.t(
-                                                "Install whisper-cli",
-                                                "Установить whisper-cli",
-                                            ))
-                                            .on_hover_text(whisper_cli_windows_archive_url())
-                                            .clicked()
-                                        {
-                                            trigger_bin_install = true;
-                                        }
+                                        ui.weak(lang.t(
+                                            "Built-in SIMD CPU engine (~46 MB RAM)",
+                                            "Встроенный SIMD CPU движок (~46 МБ ОЗУ)",
+                                        ));
                                     });
                                     ui.end_row();
 
@@ -1590,18 +1364,33 @@ impl AiDialogState {
                                     ui.horizontal(|ui| {
                                         ui.add(
                                             egui::TextEdit::singleline(
-                                                &mut self.whisper_model_path,
+                                                &mut self.tinyasr_model_path,
                                             )
-                                            .desired_width(270.0)
-                                            .hint_text(self.whisper_model.suggested_filename()),
+                                            .desired_width(245.0)
+                                            .hint_text(self.tinyasr_model.filename()),
                                         );
+                                        if ui
+                                            .button(lang.t("Auto", "Авто"))
+                                            .on_hover_text(lang.t(
+                                                "Locate bundled or cached TinyASR model",
+                                                "Найти встроенную или скачанную модель TinyASR",
+                                            ))
+                                            .clicked()
+                                        {
+                                            self.tinyasr_model_path =
+                                                find_tinyasr_model(self.tinyasr_model)
+                                                    .map(|p| p.to_string_lossy().into_owned())
+                                                    .unwrap_or_default();
+                                            self.refresh_tinyasr_model_status();
+                                        }
                                         if ui.button(lang.t("Browse...", "Обзор...")).clicked()
                                             && let Some(p) = rfd::FileDialog::new()
-                                                .add_filter("Whisper Model", &["bin", "gguf"])
+                                                .add_filter("TinyASR Model", &["tzf", "gz"])
                                                 .pick_file()
                                         {
-                                            self.whisper_model_path =
+                                            self.tinyasr_model_path =
                                                 p.to_string_lossy().into_owned();
+                                            self.refresh_tinyasr_model_status();
                                         }
                                     });
                                     ui.end_row();
@@ -1610,21 +1399,17 @@ impl AiDialogState {
 
                         ui.add_space(4.0);
                         ui.horizontal_wrapped(|ui| {
-                            ui.weak(lang.t("Download:", "Скачать:"));
-                            const WHISPER_RELEASES_URL: &str =
-                                "https://github.com/ggml-org/whisper.cpp/releases";
-                            const WHISPER_MODELS_URL: &str =
-                                "https://huggingface.co/ggerganov/whisper.cpp/tree/main";
+                            ui.weak(lang.t("Models:", "Модели:"));
                             if ui
                                 .link(lang.t(
-                                    "whisper.cpp (GitHub Releases)",
-                                    "whisper.cpp (релизы GitHub)",
+                                    "Telegram TinyASR (GitHub)",
+                                    "Telegram TinyASR (GitHub)",
                                 ))
-                                .on_hover_text(WHISPER_RELEASES_URL)
+                                .on_hover_text(TINYASR_REPO_URL)
                                 .clicked()
-                                && let Err(e) = open_url_in_browser(WHISPER_RELEASES_URL)
+                                && let Err(e) = open_url_in_browser(TINYASR_REPO_URL)
                             {
-                                ui.ctx().copy_text(WHISPER_RELEASES_URL.to_string());
+                                ui.ctx().copy_text(TINYASR_REPO_URL.to_string());
                                 self.last_error = Some(format!(
                                     "{} ({e})",
                                     lang.t(
@@ -1636,14 +1421,14 @@ impl AiDialogState {
                             ui.weak("|");
                             if ui
                                 .link(lang.t(
-                                    "GGML Models (Hugging Face)",
-                                    "Модели GGML (Hugging Face)",
+                                    "All 75 Languages (Hugging Face)",
+                                    "Все 75 языков (Hugging Face)",
                                 ))
-                                .on_hover_text(WHISPER_MODELS_URL)
+                                .on_hover_text(TINYASR_HF_URL)
                                 .clicked()
-                                && let Err(e) = open_url_in_browser(WHISPER_MODELS_URL)
+                                && let Err(e) = open_url_in_browser(TINYASR_HF_URL)
                             {
-                                ui.ctx().copy_text(WHISPER_MODELS_URL.to_string());
+                                ui.ctx().copy_text(TINYASR_HF_URL.to_string());
                                 self.last_error = Some(format!(
                                     "{} ({e})",
                                     lang.t(
@@ -1664,15 +1449,15 @@ impl AiDialogState {
                                 }
                             } else if ui
                                 .add_enabled(
-                                    !is_downloading && !is_installing_bin,
+                                    !is_downloading,
                                     egui::Button::new(lang.t(
-                                        "Generate Subtitles (Whisper)",
-                                        "Сгенерировать субтитры (Whisper)",
+                                        "Generate Subtitles (TinyASR)",
+                                        "Сгенерировать субтитры (TinyASR)",
                                     )),
                                 )
                                 .clicked()
                             {
-                                trigger_whisper = true;
+                                trigger_tinyasr = true;
                             }
                         });
 
@@ -2087,8 +1872,8 @@ impl AiDialogState {
                         ui.add_space(4.0);
                         if project.timeline.captions.is_empty() {
                             ui.weak(lang.t(
-                                "No subtitles yet. Import an .srt/.vtt file or run Whisper above.",
-                                "Субтитров пока нет. Импортируйте .srt/.vtt или запустите Whisper выше.",
+                                "No subtitles yet. Import an .srt/.vtt file or run TinyASR above.",
+                                "Субтитров пока нет. Импортируйте .srt/.vtt или запустите TinyASR выше.",
                             ));
                         } else {
                             let fps = project.settings.fps;
@@ -2156,32 +1941,45 @@ impl AiDialogState {
                             }
                         });
                         if refresh_deps || self.help_status_cache.is_none() {
+                            let model_trimmed = self.tinyasr_model_path.trim();
+                            let extra_dir = if !model_trimmed.is_empty() {
+                                Path::new(model_trimmed).parent()
+                            } else {
+                                None
+                            };
                             self.help_status_cache = Some([
-                                command_exists_on_path(self.whisper_bin_path.trim()),
+                                !model_trimmed.is_empty() && Path::new(model_trimmed).is_file(),
+                                find_silero_vad(extra_dir).is_some(),
+                                find_tinylid(extra_dir).is_some(),
                                 command_exists_on_path("ffmpeg"),
                                 command_exists_on_path(self.vocal_cli_path.trim()),
                                 command_exists_on_path("curl"),
-                                !self.whisper_model_path.trim().is_empty()
-                                    && Path::new(self.whisper_model_path.trim()).is_file(),
                                 !self.vocal_model_path.trim().is_empty()
                                     && Path::new(self.vocal_model_path.trim()).is_file(),
                             ]);
                         }
-                        let st = self.help_status_cache.unwrap_or([false; 6]);
+                        let st = self.help_status_cache.unwrap_or([false; 7]);
                         let ok_color = egui::Color32::from_rgb(76, 175, 80);
                         let miss_color = egui::Color32::from_rgb(229, 115, 115);
-                        let checks: [(&str, bool); 6] = [
-                            ("whisper-cli", st[0]),
-                            ("ffmpeg", st[1]),
-                            ("audio-separator", st[2]),
-                            ("curl", st[3]),
-                            ("Whisper model", st[4]),
-                            ("MDX-Net model", st[5]),
-                        ];
                         egui::Grid::new("ai_help_status_grid")
                             .num_columns(2)
                             .spacing([12.0, 2.0])
                             .show(ui, |ui| {
+                                ui.label("Telegram TinyASR");
+                                ui.colored_label(
+                                    ok_color,
+                                    lang.t("Built-in", "Встроен"),
+                                );
+                                ui.end_row();
+                                let checks: [(&str, bool); 7] = [
+                                    ("TinyASR model (.tzf.gz)", st[0]),
+                                    ("Silero VAD (silero_vad.onnx.gz)", st[1]),
+                                    ("TinyLID (tinylid.bin.gz)", st[2]),
+                                    ("ffmpeg", st[3]),
+                                    ("audio-separator", st[4]),
+                                    ("curl", st[5]),
+                                    ("MDX-Net model", st[6]),
+                                ];
                                 for (name, ok) in checks {
                                     ui.label(name);
                                     ui.colored_label(
@@ -2198,45 +1996,42 @@ impl AiDialogState {
                         ui.separator();
 
                         ui.strong(lang.t(
-                            "1. whisper.cpp (Auto Subtitles)",
-                            "1. whisper.cpp (автосубтитры)",
+                            "1. Telegram TinyASR (Built-in Auto Subtitles)",
+                            "1. Telegram TinyASR (встроенные автосубтитры)",
                         ));
-                        ui.hyperlink_to(
-                            lang.t(
-                                "GitHub Releases (all platforms)",
-                                "Релизы GitHub (все платформы)",
-                            ),
-                            "https://github.com/ggml-org/whisper.cpp/releases",
-                        );
-                        ui.hyperlink_to(
-                            lang.t(
-                                "Windows x64 archive (build b5907 — latest/v1.9.6 is source-only)",
-                                "Архив Windows x64 (сборка b5907 — в latest/v1.9.6 только исходники)",
-                            ),
-                            "https://github.com/ggml-org/whisper.cpp/releases/download/b5907/whisper-bin-x64.zip",
-                        );
                         ui.small(lang.t(
-                            "macOS: brew install whisper-cpp | Linux: build from source or download from GitHub Releases",
-                            "macOS: brew install whisper-cpp | Linux: сборка из исходников или релизы GitHub",
+                            "Compiled directly into Kadr (Apache-2.0, zero external CLI required). The release .zip bundles EN/RU/UK + Silero VAD + TinyLID in models/tinyasr/.",
+                            "Встроен прямо в Kadr (Apache-2.0, внешний CLI не требуется). Релизный .zip включает EN/RU/UK + Silero VAD + TinyLID в папке models/tinyasr/.",
                         ));
+                        ui.hyperlink_to(
+                            "GitHub: dkaraush/tinyasr",
+                            TINYASR_REPO_URL,
+                        );
 
                         ui.separator();
 
                         ui.strong(lang.t(
-                            "2. Whisper GGML Models (Auto Subtitles)",
-                            "2. Модели Whisper GGML (автосубтитры)",
+                            "2. TinyASR Language Packs (75 Languages, ~30–38 MB each)",
+                            "2. Языковые пакеты TinyASR (75 языков, ~30–38 МБ каждый)",
                         ));
                         ui.hyperlink_to(
                             lang.t(
-                                "Hugging Face repository (all models)",
-                                "Репозиторий Hugging Face (все модели)",
+                                "Hugging Face repository (TelegramMessenger/TinyASR)",
+                                "Репозиторий Hugging Face (TelegramMessenger/TinyASR)",
                             ),
-                            "https://huggingface.co/ggerganov/whisper.cpp/tree/main",
+                            TINYASR_HF_URL,
                         );
-                        for model in WhisperModel::ALL {
+                        for model in [
+                            TinyAsrModel::EnRuUk,
+                            TinyAsrModel::EnEsItPt,
+                            TinyAsrModel::FrDe,
+                            TinyAsrModel::KkKy,
+                            TinyAsrModel::Uz,
+                            TinyAsrModel::TrAz,
+                        ] {
                             ui.hyperlink_to(
                                 model.label(lang),
-                                whisper_model_download_url(model),
+                                tinyasr_model_download_url(model),
                             );
                         }
 
@@ -2304,10 +2099,6 @@ impl AiDialogState {
                             ),
                             "https://curl.se/download.html",
                         );
-                        ui.small(lang.t(
-                            "Windows archive extraction uses built-in PowerShell (Expand-Archive).",
-                            "Распаковка архивов на Windows использует встроенный PowerShell (Expand-Archive).",
-                        ));
                     });
             });
             self.help_open = help_open;
@@ -2316,7 +2107,7 @@ impl AiDialogState {
         if trigger_cancel {
             self.cancel_flag.store(true, Ordering::Release);
             self.last_status = Some(
-                lang.t("Cancelling whisper-cli...", "Отмена whisper-cli...")
+                lang.t("Cancelling TinyASR...", "Отмена TinyASR...")
                     .to_string(),
             );
         }
@@ -2330,22 +2121,7 @@ impl AiDialogState {
         }
 
         if trigger_download {
-            self.start_model_download(ctx.clone(), self.whisper_model, lang);
-        }
-
-        if trigger_cancel_bin_install {
-            self.bin_install_cancel_flag.store(true, Ordering::Release);
-            self.last_status = Some(
-                lang.t(
-                    "Cancelling whisper-cli installation...",
-                    "Отмена установки whisper-cli...",
-                )
-                .to_string(),
-            );
-        }
-
-        if trigger_bin_install {
-            self.start_bin_install(ctx.clone(), lang);
+            self.start_model_download(ctx.clone(), self.tinyasr_model, lang);
         }
 
         if trigger_loudness
@@ -2404,9 +2180,9 @@ impl AiDialogState {
             }
         }
 
-        if trigger_whisper {
-            if let Some(media_path) = resolve_source_media_path(project, primary_selected) {
-                self.start_whisper(ctx.clone(), media_path, lang);
+        if trigger_tinyasr {
+            if let Some(target) = resolve_transcription_target(project, primary_selected) {
+                self.start_tinyasr(ctx.clone(), target, lang);
             } else {
                 self.last_error = Some(
                     lang.t(
@@ -2633,49 +2409,6 @@ fn resolve_source_media_path(
     project.media.assets.values().next().map(|a| a.path.clone())
 }
 
-pub fn default_whisper_models_dir() -> PathBuf {
-    if cfg!(target_os = "windows") {
-        if let Some(local) = std::env::var_os("LOCALAPPDATA")
-            && !local.is_empty()
-        {
-            return PathBuf::from(local).join("kadr").join("models");
-        }
-        if let Some(profile) = std::env::var_os("USERPROFILE")
-            && !profile.is_empty()
-        {
-            return PathBuf::from(profile).join("kadr").join("models");
-        }
-        return std::env::temp_dir().join("kadr_models");
-    }
-    if cfg!(target_os = "macos") {
-        if let Some(home) = std::env::var_os("HOME")
-            && !home.is_empty()
-        {
-            return PathBuf::from(home)
-                .join("Library")
-                .join("Application Support")
-                .join("kadr")
-                .join("models");
-        }
-        return std::env::temp_dir().join("kadr_models");
-    }
-    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME")
-        && !xdg.is_empty()
-    {
-        return PathBuf::from(xdg).join("kadr").join("models");
-    }
-    if let Some(home) = std::env::var_os("HOME")
-        && !home.is_empty()
-    {
-        return PathBuf::from(home)
-            .join(".local")
-            .join("share")
-            .join("kadr")
-            .join("models");
-    }
-    std::env::temp_dir().join("kadr_models")
-}
-
 fn open_url_in_browser(url: &str) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     let mut cmd = {
@@ -2704,143 +2437,6 @@ fn open_url_in_browser(url: &str) -> Result<(), String> {
         .spawn()
         .map(|_| ())
         .map_err(|e| e.to_string())
-}
-
-pub fn default_whisper_bin_dir() -> PathBuf {
-    if cfg!(target_os = "windows") {
-        if let Some(local) = std::env::var_os("LOCALAPPDATA")
-            && !local.is_empty()
-        {
-            return PathBuf::from(local).join("kadr").join("bin");
-        }
-        if let Some(profile) = std::env::var_os("USERPROFILE")
-            && !profile.is_empty()
-        {
-            return PathBuf::from(profile).join("kadr").join("bin");
-        }
-        return std::env::temp_dir().join("kadr_bin");
-    }
-    if cfg!(target_os = "macos") {
-        if let Some(home) = std::env::var_os("HOME")
-            && !home.is_empty()
-        {
-            return PathBuf::from(home)
-                .join("Library")
-                .join("Application Support")
-                .join("kadr")
-                .join("bin");
-        }
-        return std::env::temp_dir().join("kadr_bin");
-    }
-    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME")
-        && !xdg.is_empty()
-    {
-        return PathBuf::from(xdg).join("kadr").join("bin");
-    }
-    if let Some(home) = std::env::var_os("HOME")
-        && !home.is_empty()
-    {
-        return PathBuf::from(home)
-            .join(".local")
-            .join("share")
-            .join("kadr")
-            .join("bin");
-    }
-    std::env::temp_dir().join("kadr_bin")
-}
-
-pub fn whisper_cli_windows_archive_url() -> &'static str {
-    "https://github.com/ggml-org/whisper.cpp/releases/download/b5907/whisper-bin-x64.zip"
-}
-
-pub fn whisper_model_download_url(model: WhisperModel) -> String {
-    format!(
-        "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/{}",
-        model.suggested_filename()
-    )
-}
-
-fn find_cached_whisper_model(model: WhisperModel) -> Option<PathBuf> {
-    let path = default_whisper_models_dir().join(model.suggested_filename());
-    if path.is_file() && std::fs::metadata(&path).is_ok_and(|m| m.len() > 0) {
-        Some(path)
-    } else {
-        None
-    }
-}
-
-fn detect_whisper_binary() -> String {
-    let candidates: &[&str] = if cfg!(windows) {
-        &["whisper-cli.exe", "whisper.exe"]
-    } else {
-        &["whisper-cli", "whisper"]
-    };
-
-    // Check kadr's own local bin folder first
-    let mut local_bin_dirs: Vec<PathBuf> = vec![default_whisper_bin_dir()];
-    if cfg!(target_os = "windows") {
-        if let Some(local) = std::env::var_os("LOCALAPPDATA")
-            && !local.is_empty()
-        {
-            local_bin_dirs.push(PathBuf::from(local).join("kadr").join("bin"));
-        }
-    } else if cfg!(target_os = "macos") {
-        if let Some(home) = std::env::var_os("HOME")
-            && !home.is_empty()
-        {
-            local_bin_dirs.push(
-                PathBuf::from(&home)
-                    .join("Library")
-                    .join("Application Support")
-                    .join("kadr")
-                    .join("bin"),
-            );
-            local_bin_dirs.push(
-                PathBuf::from(home)
-                    .join(".local")
-                    .join("share")
-                    .join("kadr")
-                    .join("bin"),
-            );
-        }
-    } else {
-        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME")
-            && !xdg.is_empty()
-        {
-            local_bin_dirs.push(PathBuf::from(xdg).join("kadr").join("bin"));
-        }
-        if let Some(home) = std::env::var_os("HOME")
-            && !home.is_empty()
-        {
-            local_bin_dirs.push(
-                PathBuf::from(home)
-                    .join(".local")
-                    .join("share")
-                    .join("kadr")
-                    .join("bin"),
-            );
-        }
-    }
-    for dir in local_bin_dirs {
-        for bin in candidates {
-            let full = dir.join(bin);
-            if full.is_file() {
-                return full.to_string_lossy().into_owned();
-            }
-        }
-    }
-
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            for bin in candidates {
-                let full = dir.join(bin);
-                if full.is_file() {
-                    return full.to_string_lossy().into_owned();
-                }
-            }
-        }
-    }
-    "whisper-cli".to_string()
 }
 
 struct TempDirGuard(PathBuf);
@@ -2917,139 +2513,6 @@ fn read_stderr_tail(path: &Path) -> String {
     }
 }
 
-fn run_whisper_cli(
-    bin_path: &str,
-    model_path: &str,
-    media_path: &Path,
-    lang_code: &str,
-    device: AiDevice,
-    cancel: &AtomicBool,
-    ui_lang: Language,
-) -> Result<Vec<CaptionCue>, String> {
-    if cancel.load(Ordering::Acquire) {
-        return Err(ui_lang.t("Cancelled", "Отменено").to_string());
-    }
-
-    static RUN_SEQ: AtomicU64 = AtomicU64::new(0);
-    let seq = RUN_SEQ.fetch_add(1, Ordering::Relaxed);
-    let temp_dir = std::env::temp_dir().join(format!("kadr_whisper_{}_{seq}", std::process::id()));
-    std::fs::create_dir_all(&temp_dir).map_err(|e| {
-        format!(
-            "{}: {e}",
-            ui_lang.t(
-                "Failed to create temp directory for whisper-cli",
-                "Не удалось создать временную папку для whisper-cli"
-            )
-        )
-    })?;
-    let _temp_guard = TempDirGuard(temp_dir.clone());
-    let out_base = temp_dir.join("out");
-    let srt_path = temp_dir.join("out.srt");
-    let stderr_path = temp_dir.join("stderr.log");
-
-    let stderr_stdio = std::fs::File::create(&stderr_path)
-        .map(Stdio::from)
-        .unwrap_or_else(|_| Stdio::null());
-
-    let mut cmd = ProcessCommand::new(bin_path);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    cmd.arg("-m")
-        .arg(model_path)
-        .arg("-l")
-        .arg(lang_code)
-        .arg("-f")
-        .arg(media_path)
-        .arg("-osrt")
-        .arg("-of")
-        .arg(&out_base)
-        .stdout(Stdio::null())
-        .stderr(stderr_stdio);
-
-    if device == AiDevice::Cpu {
-        cmd.arg("-ng");
-    }
-
-    let raw_child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            return Err(format!(
-                "{} ('{bin_path}'). {}",
-                ui_lang.t("whisper-cli not found", "whisper-cli не найден"),
-                ui_lang.t(
-                    "Install whisper.cpp and add whisper-cli to PATH, or browse to its executable.",
-                    "Установите whisper.cpp и добавьте whisper-cli в PATH либо укажите путь вручную."
-                )
-            ));
-        }
-        Err(e) => {
-            return Err(format!(
-                "{}: {e}",
-                ui_lang.t(
-                    "Failed to launch whisper-cli",
-                    "Не удалось запустить whisper-cli"
-                )
-            ));
-        }
-    };
-    let mut child = ChildGuard::new(raw_child);
-
-    loop {
-        if cancel.load(Ordering::Acquire) {
-            child.kill_and_wait();
-            return Err(ui_lang
-                .t("Transcription cancelled", "Распознавание отменено")
-                .to_string());
-        }
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if !status.success() {
-                    let stderr_tail = read_stderr_tail(&stderr_path);
-                    return Err(if stderr_tail.is_empty() {
-                        format!(
-                            "{} ({status})",
-                            ui_lang.t(
-                                "whisper-cli exited with error",
-                                "whisper-cli завершился с ошибкой"
-                            )
-                        )
-                    } else {
-                        format!("whisper-cli: {stderr_tail}")
-                    });
-                }
-                break;
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-            Err(e) => {
-                child.kill_and_wait();
-                return Err(format!(
-                    "{}: {e}",
-                    ui_lang.t(
-                        "Error waiting for whisper-cli",
-                        "Ошибка ожидания whisper-cli"
-                    )
-                ));
-            }
-        }
-    }
-
-    let srt_content = std::fs::read_to_string(&srt_path).map_err(|e| {
-        format!(
-            "{}: {e}",
-            ui_lang.t(
-                "whisper-cli finished but output .srt was not found",
-                "whisper-cli завершился, но выходной .srt не найден"
-            )
-        )
-    })?;
-
-    Ok(parse_srt(&srt_content))
-}
-
 struct PartFileGuard {
     path: PathBuf,
     keep: bool,
@@ -3073,35 +2536,28 @@ impl Drop for PartFileGuard {
     }
 }
 
-fn run_model_download(
-    model: WhisperModel,
+fn download_tinyasr_file(
+    url: &str,
+    final_path: &Path,
+    base_progress: u64,
     cancel: &AtomicBool,
     progress_bytes: &AtomicU64,
     ui_lang: Language,
-) -> Result<PathBuf, String> {
+) -> Result<u64, String> {
     if cancel.load(Ordering::Acquire) {
         return Err(ui_lang
             .t("Model download cancelled", "Загрузка модели отменена")
             .to_string());
     }
 
-    let models_dir = default_whisper_models_dir();
-    std::fs::create_dir_all(&models_dir).map_err(|e| {
-        format!(
-            "{}: {e}",
-            ui_lang.t(
-                "Failed to create Whisper models directory",
-                "Не удалось создать папку для моделей Whisper"
-            )
-        )
-    })?;
-
-    let filename = model.suggested_filename();
-    let final_path = models_dir.join(filename);
-    let part_path = models_dir.join(format!("{filename}.part"));
+    let filename = final_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("model.bin");
+    let parent = final_path.parent().unwrap_or_else(|| Path::new("."));
+    let part_path = parent.join(format!("{filename}.part"));
     let _ = std::fs::remove_file(&part_path);
     let mut part_guard = PartFileGuard::new(part_path.clone());
-    let url = whisper_model_download_url(model);
 
     let mut cmd = ProcessCommand::new("curl");
     cmd.arg("-fL")
@@ -3119,7 +2575,7 @@ fn run_model_download(
         .arg("-sS")
         .arg("-o")
         .arg(&part_path)
-        .arg(&url)
+        .arg(url)
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     #[cfg(windows)]
@@ -3134,8 +2590,8 @@ fn run_model_download(
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             return Err(ui_lang
                 .t(
-                    "System 'curl' binary not found. Download the model manually via the Hugging Face link below.",
-                    "Системный 'curl' не найден. Скачайте модель вручную по ссылке Hugging Face ниже.",
+                    "System 'curl' binary not found. Download the TinyASR model manually via the Hugging Face link below.",
+                    "Системный 'curl' не найден. Скачайте модель TinyASR вручную по ссылке Hugging Face ниже.",
                 )
                 .to_string());
         }
@@ -3156,13 +2612,13 @@ fn run_model_download(
                 .to_string());
         }
         if let Ok(meta) = std::fs::metadata(&part_path) {
-            progress_bytes.store(meta.len(), Ordering::Relaxed);
+            progress_bytes.store(base_progress.saturating_add(meta.len()), Ordering::Relaxed);
         }
         match child.try_wait() {
             Ok(Some(status)) => {
                 if !status.success() {
                     return Err(format!(
-                        "{} ({status})",
+                        "{} ({filename}, {status})",
                         ui_lang.t(
                             "Model download failed (curl exited with error)",
                             "Ошибка загрузки модели (curl завершился с ошибкой)"
@@ -3191,12 +2647,12 @@ fn run_model_download(
             )
             .to_string());
     }
-    progress_bytes.store(size, Ordering::Relaxed);
+    progress_bytes.store(base_progress.saturating_add(size), Ordering::Relaxed);
 
     if final_path.exists() {
-        let _ = std::fs::remove_file(&final_path);
+        let _ = std::fs::remove_file(final_path);
     }
-    std::fs::rename(&part_path, &final_path).map_err(|e| {
+    std::fs::rename(&part_path, final_path).map_err(|e| {
         format!(
             "{}: {e}",
             ui_lang.t(
@@ -3206,365 +2662,74 @@ fn run_model_download(
         )
     })?;
     part_guard.disarm();
-    Ok(final_path)
+    Ok(size)
 }
 
-fn find_whisper_exe_recursive(root: &Path) -> Option<PathBuf> {
-    let mut stack = vec![root.to_path_buf()];
-    let mut fallback: Option<PathBuf> = None;
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_symlink() {
-                continue;
-            }
-            if path.is_dir() {
-                stack.push(path);
-            } else if path.is_file()
-                && let Some(name) = path.file_name().and_then(|n| n.to_str())
-            {
-                if name.eq_ignore_ascii_case("whisper-cli.exe") {
-                    return Some(path);
-                }
-                if fallback.is_none() && name.eq_ignore_ascii_case("whisper.exe") {
-                    fallback = Some(path);
-                }
-            }
-        }
-    }
-    fallback
-}
-
-fn run_whisper_bin_install(
+fn run_tinyasr_model_download(
+    model: TinyAsrModel,
     cancel: &AtomicBool,
     progress_bytes: &AtomicU64,
     ui_lang: Language,
 ) -> Result<PathBuf, String> {
-    if !cfg!(target_os = "windows") {
-        return Err(if cfg!(target_os = "macos") {
-            ui_lang
-                .t(
-                    "Auto-install is available on Windows. On macOS, run 'brew install whisper-cpp' or download from GitHub Releases below.",
-                    "Автоустановка доступна на Windows. На macOS выполните 'brew install whisper-cpp' или скачайте с GitHub Releases ниже.",
-                )
-                .to_string()
-        } else {
-            ui_lang
-                .t(
-                    "Auto-install is available on Windows. On Linux, build or download whisper.cpp from GitHub Releases below.",
-                    "Автоустановка доступна на Windows. На Linux соберите или скачайте whisper.cpp с GitHub Releases ниже.",
-                )
-                .to_string()
-        });
-    }
-
     if cancel.load(Ordering::Acquire) {
         return Err(ui_lang
-            .t(
-                "whisper-cli installation cancelled",
-                "Установка whisper-cli отменена",
-            )
+            .t("Model download cancelled", "Загрузка модели отменена")
             .to_string());
     }
 
-    static INSTALL_SEQ: AtomicU64 = AtomicU64::new(0);
-    let seq = INSTALL_SEQ.fetch_add(1, Ordering::Relaxed);
-    let staging_dir =
-        std::env::temp_dir().join(format!("kadr_whisper_install_{}_{seq}", std::process::id()));
-    std::fs::create_dir_all(&staging_dir).map_err(|e| {
+    let models_dir = default_tinyasr_models_dir();
+    std::fs::create_dir_all(&models_dir).map_err(|e| {
         format!(
             "{}: {e}",
             ui_lang.t(
-                "Failed to create temporary staging directory",
-                "Не удалось создать временную папку для установки"
-            )
-        )
-    })?;
-    let _staging_guard = TempDirGuard(staging_dir.clone());
-
-    let part_path = staging_dir.join("whisper-bin-x64.zip.part");
-    let zip_path = staging_dir.join("whisper-bin-x64.zip");
-    let extract_dir = staging_dir.join("extracted");
-    let curl_stderr_path = staging_dir.join("curl.stderr.log");
-    let mut part_guard = PartFileGuard::new(part_path.clone());
-    let url = whisper_cli_windows_archive_url();
-
-    let curl_stderr = std::fs::File::create(&curl_stderr_path)
-        .map(Stdio::from)
-        .unwrap_or_else(|_| Stdio::null());
-    let mut curl_cmd = ProcessCommand::new("curl");
-    curl_cmd
-        .arg("-fL")
-        .arg("--proto")
-        .arg("=https")
-        .arg("--tlsv1.2")
-        .arg("--proto-redir")
-        .arg("=https")
-        .arg("--connect-timeout")
-        .arg("20")
-        .arg("--speed-limit")
-        .arg("10240")
-        .arg("--speed-time")
-        .arg("30")
-        .arg("-sS")
-        .arg("-o")
-        .arg(&part_path)
-        .arg(url)
-        .stdout(Stdio::null())
-        .stderr(curl_stderr);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        curl_cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-
-    let raw_curl = match curl_cmd.spawn() {
-        Ok(c) => c,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            return Err(ui_lang
-                .t(
-                    "System 'curl' binary not found. Download whisper.cpp manually via GitHub Releases below.",
-                    "Системный 'curl' не найден. Скачайте whisper.cpp вручную по ссылке GitHub Releases ниже.",
-                )
-                .to_string());
-        }
-        Err(e) => {
-            return Err(format!(
-                "{}: {e}",
-                ui_lang.t("Failed to launch curl", "Не удалось запустить curl")
-            ));
-        }
-    };
-    let mut curl_child = ChildGuard::new(raw_curl);
-
-    loop {
-        if cancel.load(Ordering::Acquire) {
-            curl_child.kill_and_wait();
-            return Err(ui_lang
-                .t(
-                    "whisper-cli installation cancelled",
-                    "Установка whisper-cli отменена",
-                )
-                .to_string());
-        }
-        if let Ok(meta) = std::fs::metadata(&part_path) {
-            progress_bytes.store(meta.len(), Ordering::Relaxed);
-        }
-        match curl_child.try_wait() {
-            Ok(Some(status)) => {
-                if !status.success() {
-                    let tail = read_stderr_tail(&curl_stderr_path);
-                    let detail = if tail.is_empty() {
-                        format!("{status}")
-                    } else {
-                        format!("{status}: {tail}")
-                    };
-                    return Err(format!(
-                        "{} ({detail})",
-                        ui_lang.t(
-                            "whisper-cli archive download failed (curl exited with error)",
-                            "Ошибка загрузки архива whisper-cli (curl завершился с ошибкой)"
-                        )
-                    ));
-                }
-                break;
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(200)),
-            Err(e) => {
-                curl_child.kill_and_wait();
-                return Err(format!(
-                    "{}: {e}",
-                    ui_lang.t("Error waiting for curl", "Ошибка ожидания curl")
-                ));
-            }
-        }
-    }
-
-    let size = std::fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
-    if size == 0 {
-        return Err(ui_lang
-            .t(
-                "Downloaded whisper-cli archive is empty",
-                "Скачанный архив whisper-cli пуст",
-            )
-            .to_string());
-    }
-    progress_bytes.store(size, Ordering::Relaxed);
-
-    std::fs::rename(&part_path, &zip_path).map_err(|e| {
-        format!(
-            "{}: {e}",
-            ui_lang.t(
-                "Failed to prepare downloaded whisper-cli archive",
-                "Не удалось подготовить скачанный архив whisper-cli"
-            )
-        )
-    })?;
-    part_guard.disarm();
-
-    if cancel.load(Ordering::Acquire) {
-        return Err(ui_lang
-            .t(
-                "whisper-cli installation cancelled",
-                "Установка whisper-cli отменена",
-            )
-            .to_string());
-    }
-
-    std::fs::create_dir_all(&extract_dir).map_err(|e| {
-        format!(
-            "{}: {e}",
-            ui_lang.t(
-                "Failed to create extraction directory",
-                "Не удалось создать папку для распаковки"
+                "Failed to create TinyASR models directory",
+                "Не удалось создать папку для моделей TinyASR"
             )
         )
     })?;
 
-    let zip_ps = zip_path.to_string_lossy().replace('\'', "''");
-    let extract_ps = extract_dir.to_string_lossy().replace('\'', "''");
-    let ps_script =
-        format!("Expand-Archive -LiteralPath '{zip_ps}' -DestinationPath '{extract_ps}' -Force");
+    let mut downloaded_total: u64 = 0;
 
-    let ps_stderr_path = staging_dir.join("ps.stderr.log");
-    let ps_stderr = std::fs::File::create(&ps_stderr_path)
-        .map(Stdio::from)
-        .unwrap_or_else(|_| Stdio::null());
-    let mut ps_cmd = ProcessCommand::new("powershell");
-    ps_cmd
-        .arg("-NoProfile")
-        .arg("-NonInteractive")
-        .arg("-Command")
-        .arg(&ps_script)
-        .stdout(Stdio::null())
-        .stderr(ps_stderr);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        ps_cmd.creation_flags(CREATE_NO_WINDOW);
+    // Ensure Silero VAD (required by TinyASR) is available either bundled or in cache.
+    if find_silero_vad(Some(&models_dir)).is_none() {
+        let vad_dst = models_dir.join(SILERO_VAD_FILENAME);
+        let vad_url = tinyasr_asset_download_url(SILERO_VAD_FILENAME);
+        downloaded_total = downloaded_total.saturating_add(download_tinyasr_file(
+            &vad_url,
+            &vad_dst,
+            downloaded_total,
+            cancel,
+            progress_bytes,
+            ui_lang,
+        )?);
     }
 
-    let raw_ps = ps_cmd.spawn().map_err(|e| {
-        format!(
-            "{}: {e}",
-            ui_lang.t(
-                "Failed to launch PowerShell to extract whisper-cli archive",
-                "Не удалось запустить PowerShell для распаковки архива whisper-cli"
-            )
-        )
-    })?;
-    let mut ps_child = ChildGuard::new(raw_ps);
-
-    loop {
-        if cancel.load(Ordering::Acquire) {
-            ps_child.kill_and_wait();
-            return Err(ui_lang
-                .t(
-                    "whisper-cli installation cancelled",
-                    "Установка whisper-cli отменена",
-                )
-                .to_string());
-        }
-        match ps_child.try_wait() {
-            Ok(Some(status)) => {
-                if !status.success() {
-                    let tail = read_stderr_tail(&ps_stderr_path);
-                    let detail = if tail.is_empty() {
-                        format!("{status}")
-                    } else {
-                        format!("{status}: {tail}")
-                    };
-                    return Err(format!(
-                        "{} ({detail})",
-                        ui_lang.t(
-                            "Failed to extract whisper-cli archive",
-                            "Не удалось распаковать архив whisper-cli"
-                        )
-                    ));
-                }
-                break;
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(100)),
-            Err(e) => {
-                ps_child.kill_and_wait();
-                return Err(format!(
-                    "{}: {e}",
-                    ui_lang.t(
-                        "Error waiting for archive extraction",
-                        "Ошибка ожидания распаковки архива"
-                    )
-                ));
-            }
-        }
+    // Ensure TinyLID (used for Auto language detection) is available either bundled or in cache.
+    if find_tinylid(Some(&models_dir)).is_none() {
+        let lid_dst = models_dir.join(TINYLID_FILENAME);
+        let lid_url = tinyasr_asset_download_url(TINYLID_FILENAME);
+        downloaded_total = downloaded_total.saturating_add(download_tinyasr_file(
+            &lid_url,
+            &lid_dst,
+            downloaded_total,
+            cancel,
+            progress_bytes,
+            ui_lang,
+        )?);
     }
 
-    let exe_src = find_whisper_exe_recursive(&extract_dir).ok_or_else(|| {
-        ui_lang
-            .t(
-                "whisper-cli.exe was not found inside the downloaded archive",
-                "whisper-cli.exe не найден в скачанном архиве",
-            )
-            .to_string()
-    })?;
+    let final_path = models_dir.join(model.filename());
+    let url = tinyasr_model_download_url(model);
+    let _ = download_tinyasr_file(
+        &url,
+        &final_path,
+        downloaded_total,
+        cancel,
+        progress_bytes,
+        ui_lang,
+    )?;
 
-    let bin_dir = default_whisper_bin_dir();
-    std::fs::create_dir_all(&bin_dir).map_err(|e| {
-        format!(
-            "{}: {e}",
-            ui_lang.t(
-                "Failed to create whisper-cli bin directory",
-                "Не удалось создать папку bin для whisper-cli"
-            )
-        )
-    })?;
-
-    let exe_name = exe_src
-        .file_name()
-        .map(std::ffi::OsStr::to_os_string)
-        .unwrap_or_else(|| std::ffi::OsString::from("whisper-cli.exe"));
-    let exe_dst = bin_dir.join(&exe_name);
-
-    std::fs::copy(&exe_src, &exe_dst).map_err(|e| {
-        format!(
-            "{}: {e}",
-            ui_lang.t(
-                "Failed to copy whisper-cli executable",
-                "Не удалось скопировать исполняемый файл whisper-cli"
-            )
-        )
-    })?;
-
-    if let Some(src_parent) = exe_src.parent()
-        && let Ok(entries) = std::fs::read_dir(src_parent)
-    {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_file()
-                && path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("dll"))
-                && let Some(name) = path.file_name()
-            {
-                std::fs::copy(&path, bin_dir.join(name)).map_err(|e| {
-                    format!(
-                        "{}: {e}",
-                        ui_lang.t(
-                            "Failed to copy whisper-cli DLL",
-                            "Не удалось скопировать DLL для whisper-cli"
-                        )
-                    )
-                })?;
-            }
-        }
-    }
-
-    Ok(exe_dst)
+    Ok(final_path)
 }
 
 pub fn mdx_vocal_model_filename() -> &'static str {
@@ -3576,8 +2741,9 @@ pub fn mdx_vocal_model_download_url() -> &'static str {
 }
 
 pub fn default_vocal_models_dir() -> PathBuf {
-    default_whisper_models_dir()
+    default_tinyasr_models_dir()
         .parent()
+        .and_then(Path::parent)
         .map(|p| p.join("vocal_models"))
         .unwrap_or_else(|| PathBuf::from("vocal_models"))
 }
@@ -4152,50 +3318,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn whisper_model_download_urls_match_expected_filenames() {
-        let expected = [
-            (
-                WhisperModel::Tiny,
-                "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.bin",
-            ),
-            (
-                WhisperModel::Base,
-                "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin",
-            ),
-            (
-                WhisperModel::Small,
-                "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin",
-            ),
-            (
-                WhisperModel::Medium,
-                "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-medium.bin",
-            ),
-        ];
-        for (model, url) in expected {
-            assert_eq!(whisper_model_download_url(model), url);
-        }
+    fn default_tinyasr_model_is_en_ru_uk() {
+        assert_eq!(TinyAsrModel::default(), TinyAsrModel::EnRuUk);
+        assert_eq!(TinyAsrModel::default().filename(), "en-ru-uk.tzf.gz");
     }
 
     #[test]
-    fn default_whisper_models_dir_is_non_empty() {
-        let dir = default_whisper_models_dir();
+    fn default_vocal_models_dir_is_non_empty() {
+        let dir = default_vocal_models_dir();
         assert!(!dir.as_os_str().is_empty());
-        assert!(dir.components().next().is_some());
-    }
-
-    #[test]
-    fn default_whisper_bin_dir_is_non_empty() {
-        let dir = default_whisper_bin_dir();
-        assert!(!dir.as_os_str().is_empty());
-        assert!(dir.components().next().is_some());
-    }
-
-    #[test]
-    fn whisper_cli_windows_archive_url_uses_github_releases() {
-        let url = whisper_cli_windows_archive_url();
-        assert!(url.starts_with("https://github.com/ggml-org/whisper.cpp/releases/download/"));
-        assert!(!url.contains("/releases/latest/"));
-        assert!(url.ends_with(".zip"));
+        assert_eq!(
+            dir.file_name().and_then(|n| n.to_str()),
+            Some("vocal_models")
+        );
     }
 
     #[test]
