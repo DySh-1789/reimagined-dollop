@@ -1,6 +1,8 @@
 use egui::epaint::text::FontDefinitions;
 use egui::epaint::{Color32, ColorImage, FontId, Fonts, Galley, Pos2, Rect, TextOptions, Vec2};
-use kadr_core::{CaptionCue, CaptionStyle, Time, caption_active_word_index, caption_pop_scale};
+use kadr_core::{
+    CaptionAppearance, CaptionCue, CaptionStyle, Time, caption_active_word_index, caption_pop_scale,
+};
 use std::sync::Arc;
 
 /// CPU caption rasterizer that mirrors the preview overlay styles (`Classic`, `ShortsPop`,
@@ -22,7 +24,7 @@ impl CaptionRasterizer {
         width: u32,
         height: u32,
         cue: &CaptionCue,
-        style: CaptionStyle,
+        appearance: &CaptionAppearance,
         time: Time,
     ) {
         let trimmed = cue.text.trim();
@@ -39,6 +41,7 @@ impl CaptionRasterizer {
             return;
         }
 
+        let app = appearance.sanitized();
         let w_f = width as f32;
         let h_f = height as f32;
         let aspect = (w_f / h_f.max(1.0)).clamp(0.4, 3.0);
@@ -48,18 +51,18 @@ impl CaptionRasterizer {
             h_f
         };
 
-        match style {
+        match app.style {
             CaptionStyle::Classic => {
-                self.draw_classic(rgba, width, height, eff_h, trimmed);
+                self.draw_classic(rgba, width, height, eff_h, trimmed, &app);
             }
             CaptionStyle::ShortsPop => {
-                self.draw_shorts_pop(rgba, width, height, eff_h, cue, trimmed, time);
+                self.draw_shorts_pop(rgba, width, height, eff_h, cue, trimmed, &app, time);
             }
             CaptionStyle::KaraokeHighlight => {
-                self.draw_word_styled(rgba, width, height, eff_h, cue, trimmed, time, true);
+                self.draw_word_styled(rgba, width, height, eff_h, cue, trimmed, &app, time, true);
             }
             CaptionStyle::BoldBox => {
-                self.draw_word_styled(rgba, width, height, eff_h, cue, trimmed, time, false);
+                self.draw_word_styled(rgba, width, height, eff_h, cue, trimmed, &app, time, false);
             }
         }
     }
@@ -71,12 +74,13 @@ impl CaptionRasterizer {
         height: u32,
         eff_h: f32,
         trimmed: &str,
+        app: &CaptionAppearance,
     ) {
         let w_f = width as f32;
         let h_f = height as f32;
         let pad_x = (eff_h * 0.022).clamp(10.0, 48.0);
         let pad_y = (eff_h * 0.011).clamp(6.0, 24.0);
-        let mut font_size = (eff_h * 0.044).clamp(14.0, 120.0);
+        let mut font_size = (eff_h * 0.044 * app.font_scale).clamp(12.0, 180.0);
         let max_inner_w = (w_f - pad_x * 2.0 - 16.0).max(1.0);
         let wrap_width = (w_f * 0.85).clamp(1.0, max_inner_w);
 
@@ -104,22 +108,26 @@ impl CaptionRasterizer {
 
         let box_w = (galley.size().x + pad_x * 2.0).min(w_f);
         let box_h = galley.size().y + pad_y * 2.0;
-        let bottom_margin = (h_f * 0.06).clamp(12.0, 120.0);
-        let box_bottom = (h_f - bottom_margin).min(h_f);
-        let bg_top = (box_bottom - box_h).max(8.0);
+        let anchor_y = h_f * app.y_pos_norm;
+        let max_top = (h_f - box_h - 8.0).max(8.0);
+        let bg_top = (anchor_y - box_h * 0.5).clamp(8.0, max_top);
+        let box_bottom = (bg_top + box_h).min(h_f - 4.0);
         let bg_rect = Rect::from_min_max(
             Pos2::new((w_f - box_w) * 0.5, bg_top),
             Pos2::new((w_f + box_w) * 0.5, box_bottom.max(bg_top)),
         );
-        let radius = (eff_h * 0.012).clamp(4.0, 20.0);
-        fill_rounded_rect(
-            rgba,
-            width,
-            height,
-            bg_rect,
-            radius,
-            Color32::from_rgba_unmultiplied(10, 12, 16, 195),
-        );
+        let bg_alpha = (app.bg_opacity * 255.0).round() as u8;
+        if bg_alpha > 0 {
+            let radius = (eff_h * 0.012).clamp(4.0, 20.0);
+            fill_rounded_rect(
+                rgba,
+                width,
+                height,
+                bg_rect,
+                radius,
+                Color32::from_rgba_unmultiplied(10, 12, 16, bg_alpha),
+            );
+        }
         let atlas = self.fonts.texture_atlas().image();
         blit_galley(
             rgba,
@@ -141,6 +149,7 @@ impl CaptionRasterizer {
         eff_h: f32,
         cue: &CaptionCue,
         trimmed: &str,
+        app: &CaptionAppearance,
         time: Time,
     ) {
         let w_f = width as f32;
@@ -148,7 +157,7 @@ impl CaptionRasterizer {
         let normalized = trimmed.replace("\r\n", "\n").replace('\r', "\n");
         let upper = normalized.to_uppercase();
         let pop_scale = caption_pop_scale(cue, time);
-        let base_font_size = (eff_h * 0.060).clamp(18.0, 160.0);
+        let base_font_size = (eff_h * 0.060 * app.font_scale).clamp(16.0, 220.0);
         let font_size = base_font_size * pop_scale;
         let font = FontId::proportional(font_size);
         let outline_px = (eff_h * 0.0055).clamp(1.6, 14.0);
@@ -185,7 +194,7 @@ impl CaptionRasterizer {
         let line_gap = (font_size * 0.14).clamp(3.0, 28.0);
         let total_h: f32 = lines.iter().map(|(_, _, h)| *h).sum::<f32>()
             + line_gap * (lines.len().saturating_sub(1) as f32);
-        let anchor_y = h_f * 0.76;
+        let anchor_y = h_f * app.y_pos_norm;
         let max_top = (h_f - total_h - 12.0).max(12.0);
         let mut y = (anchor_y - total_h * 0.5).clamp(12.0, max_top);
         let center_x = w_f * 0.5;
@@ -222,6 +231,7 @@ impl CaptionRasterizer {
         eff_h: f32,
         cue: &CaptionCue,
         trimmed: &str,
+        app: &CaptionAppearance,
         time: Time,
         is_karaoke: bool,
     ) {
@@ -229,7 +239,7 @@ impl CaptionRasterizer {
         let h_f = height as f32;
         let active_idx = caption_active_word_index(cue, time);
         let pop_scale = caption_pop_scale(cue, time);
-        let base_font_size = (eff_h * 0.054).clamp(16.0, 140.0);
+        let base_font_size = (eff_h * 0.054 * app.font_scale).clamp(14.0, 200.0);
         let base_font = FontId::proportional(base_font_size);
         let active_scale = if is_karaoke {
             1.0 + (pop_scale - 1.0) * 0.75
@@ -305,13 +315,20 @@ impl CaptionRasterizer {
         let line_gap = (base_font_size * 0.24).clamp(4.0, 32.0);
         let total_h: f32 = lines.iter().map(|(_, _, h)| *h).sum::<f32>()
             + line_gap * (lines.len().saturating_sub(1) as f32);
-        let anchor_y = h_f * 0.80;
+        let anchor_y = h_f * app.y_pos_norm;
         let max_top = (h_f - total_h - 14.0).max(12.0);
         let mut y = (anchor_y - total_h * 0.5).clamp(12.0, max_top);
         let center_x = w_f * 0.5;
 
-        let highlight_yellow = Color32::from_rgb(250, 204, 21);
-        let pill_purple = Color32::from_rgb(139, 92, 246);
+        let accent = Color32::from_rgba_unmultiplied(
+            app.accent_color[0],
+            app.accent_color[1],
+            app.accent_color[2],
+            app.accent_color[3],
+        );
+        let bg_alpha = (app.bg_opacity * 255.0).round() as u8;
+        let pill_col =
+            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), bg_alpha.max(180));
         let pill_radius = (base_font_size * 0.18).clamp(4.0, 18.0);
         let atlas = self.fonts.texture_atlas().image();
 
@@ -334,7 +351,7 @@ impl CaptionRasterizer {
                             Pos2::new(ax, ay),
                             ag,
                             active_font_size,
-                            highlight_yellow,
+                            accent,
                             outline_px,
                             true,
                         );
@@ -362,7 +379,7 @@ impl CaptionRasterizer {
                                 word.base_size.y + pill_pad_y * 2.0,
                             ),
                         );
-                        fill_rounded_rect(rgba, width, height, pill_rect, pill_radius, pill_purple);
+                        fill_rounded_rect(rgba, width, height, pill_rect, pill_radius, pill_col);
                     }
                     let col = if word.is_active {
                         Color32::WHITE

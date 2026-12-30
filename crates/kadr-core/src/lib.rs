@@ -16,8 +16,9 @@ pub mod transition;
 
 pub use budget::{MemoryBudget, MemoryBudgetPreset};
 pub use captions::{
-    CaptionCue, CaptionId, CaptionStyle, CaptionWord, caption_active_word_index, caption_pop_scale,
-    format_ass, format_ass_styled, format_srt, format_vtt, is_webvtt_content, parse_srt, parse_vtt,
+    CaptionAppearance, CaptionCue, CaptionId, CaptionStyle, CaptionWord, caption_active_word_index,
+    caption_pop_scale, format_ass, format_ass_styled, format_ass_with_appearance, format_srt,
+    format_vtt, is_webvtt_content, parse_srt, parse_vtt,
 };
 pub use clip::{
     BlendMode, Clip, ClipAudio, ClipAudioDsp, ClipEffectsParams, ClipId, ColorPreset, EffectId,
@@ -26,13 +27,14 @@ pub use clip::{
 pub use command::{
     AddCaption, AddClips, AddMarker, AddTitle, AddTrack, AddTransition, ClearKeyframes,
     ClipAttributesClipboard, ClipMove, ClipPropsSnapshot, Command, CompoundCommand, EditError,
-    History, ImportMedia, InsertFreezeFrame, LinkClips, MAX_HISTORY, MoveClips,
+    History, ImportMedia, InsertFreezeFrame, LinkClips, MAX_HISTORY, MergeCaptions, MoveClips,
     PasteClipAttributes, RelocateMedia, RemoveAudioOnly, RemoveCaption, RemoveClips,
     RemoveKeyframe, RemoveMarker, RemoveTitle, RemoveTrack, RemoveTransition, ReplaceCaptions,
-    ReplaceClipAudio, RippleDelete, RippleTrim, RollingEdit, SetCaptionStyle,
+    ReplaceClipAudio, RippleDelete, RippleTrim, RollingEdit, SetCaptionAppearance, SetCaptionStyle,
     SetCaptionsTrackFlags, SetClipAudioDsp, SetClipEffects, SetClipProps, SetKeyframe,
     SetSequenceSettings, SetTrackFlags, SetTransitionDuration, SetTransitionKind, SlideClip,
-    SlipClip, SplitAt, TrimClip, TrimEdge, UnlinkClips, UpdateCaption, UpdateMarker, UpdateTitle,
+    SlipClip, SplitAt, SplitCaption, TrimClip, TrimEdge, UnlinkClips, UpdateCaption, UpdateMarker,
+    UpdateTitle,
 };
 pub use frame::{PixelFormat, Plane, VideoFrame, next_frame_id};
 pub use io::{

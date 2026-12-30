@@ -137,14 +137,18 @@ pub(super) fn handle_clip_body_drag(
                 let min_allowed_start = Time((*orig_start - min_group_start).0.max(0));
                 let min_allowed_s = min_allowed_start.as_secs_f64();
                 let raw_s = (raw_x_secs - *grab_offset_secs as f64).max(min_allowed_s);
-                let (snapped, mut snap_line) = snap_clip_move(
-                    raw_s,
-                    clip.duration.as_secs_f64(),
-                    ctx.playhead.as_secs_f64(),
-                    project,
-                    &excluded_clips,
-                    px_per_sec,
-                );
+                let (snapped, mut snap_line) = if state.snap_enabled {
+                    snap_clip_move(
+                        raw_s,
+                        clip.duration.as_secs_f64(),
+                        ctx.playhead.as_secs_f64(),
+                        project,
+                        &excluded_clips,
+                        px_per_sec,
+                    )
+                } else {
+                    (raw_s, None)
+                };
                 let clamped_start = Time(Time::from_secs_f64(snapped).0.max(min_allowed_start.0));
                 if clamped_start.as_secs_f64() > snapped + 1e-6 {
                     snap_line = None;
@@ -450,14 +454,18 @@ pub(super) fn handle_trim_drag(
         } else {
             clip.link
         };
-        let (snapped_s, snap_line) = snap_time(
-            target_s,
-            ctx.playhead.as_secs_f64(),
-            ctx.project,
-            &[clip.id],
-            exclude_link,
-            px_per_sec,
-        );
+        let (snapped_s, snap_line) = if state.snap_enabled {
+            snap_time(
+                target_s,
+                ctx.playhead.as_secs_f64(),
+                ctx.project,
+                &[clip.id],
+                exclude_link,
+                px_per_sec,
+            )
+        } else {
+            (target_s, None)
+        };
         *snap_secs = snap_line;
         let anchor = match edge {
             TrimEdge::Left => *orig_start,
@@ -535,14 +543,18 @@ pub(super) fn handle_rolling_drag(
         && let Some(ptr) = ui.ctx().pointer_interact_pos()
     {
         let target_s = ((ptr.x - ctx.canvas_left) / px_per_sec + scroll_secs).max(0.0) as f64;
-        let (snapped_s, snap_line) = snap_time(
-            target_s,
-            ctx.playhead.as_secs_f64(),
-            ctx.project,
-            &[left_clip_id, right_clip_id],
-            None,
-            px_per_sec,
-        );
+        let (snapped_s, snap_line) = if state.snap_enabled {
+            snap_time(
+                target_s,
+                ctx.playhead.as_secs_f64(),
+                ctx.project,
+                &[left_clip_id, right_clip_id],
+                None,
+                px_per_sec,
+            )
+        } else {
+            (target_s, None)
+        };
         *snap_secs = snap_line;
         *preview_delta = Time::from_secs_f64(snapped_s) - *junc;
     }
@@ -947,7 +959,7 @@ pub(super) fn handle_caption_body_drag(
         let raw_x_secs =
             ((ptr.x - ctx.canvas_left) / px_per_sec.max(1.0) + scroll_secs).max(0.0) as f64;
         let raw_start = (raw_x_secs - *grab_offset_secs as f64).max(0.0);
-        let disable_snap = ui.input(|i| i.modifiers.alt);
+        let disable_snap = !state.snap_enabled || ui.input(|i| i.modifiers.alt);
         let (snapped_start, snap_line) = if disable_snap {
             (raw_start, None)
         } else {
@@ -1064,7 +1076,7 @@ pub(super) fn handle_caption_trim_drag(
         && let Some(ptr) = ui.ctx().pointer_interact_pos()
     {
         let raw_s = ((ptr.x - ctx.canvas_left) / px_per_sec.max(1.0) + scroll_secs).max(0.0) as f64;
-        let disable_snap = ui.input(|i| i.modifiers.alt);
+        let disable_snap = !state.snap_enabled || ui.input(|i| i.modifiers.alt);
         let (snapped_s, snap_line) = if disable_snap {
             (raw_s, None)
         } else {

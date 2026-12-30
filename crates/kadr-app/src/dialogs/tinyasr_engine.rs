@@ -4,7 +4,44 @@ use kadr_core::{CaptionCue, CaptionWord, ClipId, Project, Time};
 use kadr_media::decode_audio_streaming_cancellable;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+
+/// Atomic 3-stage progress reporter for in-process TinyASR transcription:
+/// `0 = Idle`, `1 = ExtractAudio`, `2 = Vad`, `3 = Transcribe`, `4 = Done`.
+#[derive(Debug, Default)]
+pub struct TinyAsrProgress {
+    stage: AtomicU8,
+    percent: AtomicU8,
+}
+
+impl TinyAsrProgress {
+    pub const STAGE_IDLE: u8 = 0;
+    pub const STAGE_EXTRACT: u8 = 1;
+    pub const STAGE_VAD: u8 = 2;
+    pub const STAGE_TRANSCRIBE: u8 = 3;
+    pub const STAGE_DONE: u8 = 4;
+
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn reset(&self) {
+        self.stage.store(Self::STAGE_IDLE, Ordering::Release);
+        self.percent.store(0, Ordering::Release);
+    }
+
+    pub fn set(&self, stage: u8, percent: u8) {
+        self.stage.store(stage, Ordering::Release);
+        self.percent.store(percent.min(100), Ordering::Release);
+    }
+
+    pub fn snapshot(&self) -> (u8, u8) {
+        (
+            self.stage.load(Ordering::Acquire),
+            self.percent.load(Ordering::Acquire),
+        )
+    }
+}
 
 pub const TINYASR_REPO_URL: &str = "https://github.com/dkaraush/tinyasr";
 pub const TINYASR_HF_URL: &str = "https://huggingface.co/TelegramMessenger/TinyASR";
@@ -699,6 +736,7 @@ fn detect_language_with_tinylid(
 }
 
 /// Runs in-process Telegram TinyASR transcription on the resolved audio target.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn run_tinyasr_transcription(
     model_path: &Path,
     target: &TranscriptionTarget,
@@ -706,11 +744,45 @@ pub fn run_tinyasr_transcription(
     cancel: &AtomicBool,
     ui_lang: Language,
 ) -> Result<TinyAsrOutput, String> {
+    run_tinyasr_transcription_with_progress(
+        model_path,
+        target,
+        requested_lang,
+        cancel,
+        ui_lang,
+        None,
+        || {},
+    )
+}
+
+/// Runs in-process Telegram TinyASR transcription while updating a 3-stage atomic progress indicator
+/// (`ExtractAudio` -> `Vad` -> `Transcribe %`) and invoking `on_progress` on updates.
+pub fn run_tinyasr_transcription_with_progress<F>(
+    model_path: &Path,
+    target: &TranscriptionTarget,
+    requested_lang: &TinyAsrLanguage,
+    cancel: &AtomicBool,
+    ui_lang: Language,
+    progress: Option<&TinyAsrProgress>,
+    on_progress: F,
+) -> Result<TinyAsrOutput, String>
+where
+    F: Fn(),
+{
+    let report = |stage: u8, pct: u8| {
+        if let Some(p) = progress {
+            p.set(stage, pct);
+            on_progress();
+        }
+    };
+
     if cancel.load(Ordering::Acquire) {
         return Err(ui_lang
             .t("Transcription cancelled", "Распознавание отменено")
             .to_string());
     }
+
+    report(TinyAsrProgress::STAGE_EXTRACT, 5);
 
     if !model_path.is_file() {
         return Err(format!(
@@ -753,8 +825,20 @@ pub fn run_tinyasr_transcription(
     })?;
     let tinylid_path = find_tinylid(model_dir);
 
+    let mut estimated_total_frames: Option<u64> =
+        end_frame.map(|end_f| end_f.saturating_sub(start_frame).max(1));
+
     let stream_index = match target.stream_index {
-        Some(idx) => idx,
+        Some(idx) => {
+            if estimated_total_frames.is_none()
+                && let Ok(asset) = kadr_media::probe(&target.media_path)
+                && asset.duration.as_secs_f64() > 0.0
+            {
+                let total = (asset.duration.as_secs_f64() * sample_rate as f64).round() as u64;
+                estimated_total_frames = Some(total.saturating_sub(start_frame).max(1));
+            }
+            idx
+        }
         None => {
             let asset = kadr_media::probe(&target.media_path).map_err(|e| {
                 format!(
@@ -765,6 +849,10 @@ pub fn run_tinyasr_transcription(
                     )
                 )
             })?;
+            if estimated_total_frames.is_none() && asset.duration.as_secs_f64() > 0.0 {
+                let total = (asset.duration.as_secs_f64() * sample_rate as f64).round() as u64;
+                estimated_total_frames = Some(total.saturating_sub(start_frame).max(1));
+            }
             asset.audio.map(|a| a.stream_index.0).ok_or_else(|| {
                 ui_lang
                     .t(
@@ -776,11 +864,15 @@ pub fn run_tinyasr_transcription(
         }
     };
 
+    report(TinyAsrProgress::STAGE_EXTRACT, 60);
+
     let threads = std::thread::available_parallelism()
         .map(|n| n.get().clamp(1, 4))
         .unwrap_or(2);
 
+    report(TinyAsrProgress::STAGE_VAD, 15);
     let (models, mut vad_bytes) = load_tinyasr_models(model_path, &vad_path, threads, ui_lang)?;
+    report(TinyAsrProgress::STAGE_VAD, 85);
 
     if cancel.load(Ordering::Acquire) {
         return Err(ui_lang
@@ -837,12 +929,14 @@ pub fn run_tinyasr_transcription(
                 },
             )?,
         );
+        report(TinyAsrProgress::STAGE_TRANSCRIBE, 2);
     }
 
     let mut lid_probe_buf: Vec<f32> = Vec::new();
     let mut pending_mono: Vec<f32> = Vec::with_capacity(PUSH_CHUNK_SAMPLES);
     let mut all_words: Vec<tinyasr::Word> = Vec::new();
     let mut cur_frame: u64 = 0;
+    let mut last_reported_pct: u8 = 0;
     let mut init_error: Option<String> = None;
 
     decode_audio_streaming_cancellable(&target.media_path, stream_index, sample_rate, |stereo| {
@@ -886,6 +980,7 @@ pub fn run_tinyasr_transcription(
 
         // If waiting for Auto language detection and we have 60s of audio, run TinyLID now.
         if transcription.is_none() && lid_probe_buf.len() >= LID_MAX_SAMPLES {
+            report(TinyAsrProgress::STAGE_VAD, 92);
             let langs = models.langs();
             let picked = detect_language_with_tinylid(
                 &lid_probe_buf,
@@ -898,7 +993,9 @@ pub fn run_tinyasr_transcription(
             vad_bytes.shrink_to_fit();
             match tinyasr::Transcription::new(&models, &picked, tinyasr::DEFAULT_BEAM) {
                 Ok(mut tr) => {
-                    for chunk in lid_probe_buf.chunks(PUSH_CHUNK_SAMPLES) {
+                    report(TinyAsrProgress::STAGE_TRANSCRIBE, 5);
+                    let total_chunks = lid_probe_buf.len().div_ceil(PUSH_CHUNK_SAMPLES).max(1);
+                    for (idx, chunk) in lid_probe_buf.chunks(PUSH_CHUNK_SAMPLES).enumerate() {
                         if cancel.load(Ordering::Acquire) {
                             return false;
                         }
@@ -908,6 +1005,17 @@ pub fn run_tinyasr_transcription(
                             if cancel.load(Ordering::Acquire) {
                                 return false;
                             }
+                        }
+                        let pct = estimated_total_frames.map_or_else(
+                            || (5 + (idx + 1) * 35 / total_chunks).min(95) as u8,
+                            |tot| {
+                                let done = ((idx + 1) * PUSH_CHUNK_SAMPLES) as u64;
+                                ((done.saturating_mul(95)) / tot).clamp(5, 95) as u8
+                            },
+                        );
+                        if pct > last_reported_pct {
+                            last_reported_pct = pct;
+                            report(TinyAsrProgress::STAGE_TRANSCRIBE, pct);
                         }
                     }
                     lid_probe_buf.clear();
@@ -937,6 +1045,15 @@ pub fn run_tinyasr_transcription(
                     return false;
                 }
             }
+            let processed = cur_frame.saturating_sub(start_frame);
+            let pct = estimated_total_frames.map_or_else(
+                || (last_reported_pct.saturating_add(2)).min(95),
+                |tot| ((processed.saturating_mul(95)) / tot).clamp(2, 95) as u8,
+            );
+            if pct > last_reported_pct {
+                last_reported_pct = pct;
+                report(TinyAsrProgress::STAGE_TRANSCRIBE, pct);
+            }
         }
 
         cur_frame < limit_end && !cancel.load(Ordering::Acquire)
@@ -960,6 +1077,7 @@ pub fn run_tinyasr_transcription(
 
     // Audio shorter than 60s in Auto mode: run TinyLID on what we buffered and transcribe it now.
     if transcription.is_none() {
+        report(TinyAsrProgress::STAGE_VAD, 95);
         let langs = models.langs();
         let picked = detect_language_with_tinylid(
             &lid_probe_buf,
@@ -980,7 +1098,9 @@ pub fn run_tinyasr_transcription(
                     )
                 )
             })?;
-        for chunk in lid_probe_buf.chunks(PUSH_CHUNK_SAMPLES) {
+        report(TinyAsrProgress::STAGE_TRANSCRIBE, 5);
+        let total_chunks = lid_probe_buf.len().div_ceil(PUSH_CHUNK_SAMPLES).max(1);
+        for (idx, chunk) in lid_probe_buf.chunks(PUSH_CHUNK_SAMPLES).enumerate() {
             if cancel.load(Ordering::Acquire) {
                 return Err(ui_lang
                     .t("Transcription cancelled", "Распознавание отменено")
@@ -995,6 +1115,8 @@ pub fn run_tinyasr_transcription(
                         .to_string());
                 }
             }
+            let pct = (5 + ((idx + 1) * 90) / total_chunks).min(95) as u8;
+            report(TinyAsrProgress::STAGE_TRANSCRIBE, pct);
         }
         lid_probe_buf.clear();
         resolved_lang = Some(picked);
@@ -1002,6 +1124,7 @@ pub fn run_tinyasr_transcription(
     }
 
     if let Some(mut tr) = transcription {
+        report(TinyAsrProgress::STAGE_TRANSCRIBE, 97);
         if !pending_mono.is_empty() {
             tr.push(&pending_mono);
             pending_mono.clear();
@@ -1025,6 +1148,7 @@ pub fn run_tinyasr_transcription(
     };
     let cues = words_to_caption_cues(&all_words, offset_secs, speed);
     let detected_lang = resolved_lang.unwrap_or_else(|| "auto".to_string());
+    report(TinyAsrProgress::STAGE_DONE, 100);
     Ok(TinyAsrOutput {
         cues,
         detected_lang,

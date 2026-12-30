@@ -52,7 +52,11 @@ impl ExportDialogState {
         let mut settings = ExportSettings::from_project(project, default_out);
         settings.compact_vram = compact_vram;
         settings.hw_decode = hw_decode;
-        settings.export_srt_sidecar = !project.timeline.captions.is_empty();
+        let has_visible_captions =
+            !project.timeline.captions.is_empty() && !project.timeline.captions_hidden;
+        settings.export_srt_sidecar = has_visible_captions;
+        settings.burn_in_captions =
+            has_visible_captions && project.timeline.caption_appearance.burn_in_default;
         let encoders = cached_h264_encoders(&settings.encoder_preference);
         let selected_encoder = encoders
             .first()

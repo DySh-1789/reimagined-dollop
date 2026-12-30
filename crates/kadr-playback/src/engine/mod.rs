@@ -307,6 +307,7 @@ impl PlaybackEngine {
             stream_failed,
             feed_sample: CachePadded::new(AtomicU64::new(0)),
             playing_unity: AtomicBool::new(false),
+            preview_muted: AtomicBool::new(false),
             quit: AtomicBool::new(false),
             feed_lock: Mutex::new(()),
             feed_cv: Condvar::new(),
@@ -534,6 +535,16 @@ impl PlaybackEngine {
 
     pub fn audio_meter(&self) -> Arc<AudioMeterState> {
         self.sink.meter()
+    }
+
+    pub fn set_preview_muted(&self, muted: bool) {
+        self.audio_shared
+            .preview_muted
+            .store(muted, Ordering::Release);
+    }
+
+    pub fn preview_muted(&self) -> bool {
+        self.audio_shared.preview_muted.load(Ordering::Acquire)
     }
 
     pub fn set_effects_bypass(&self, bypass: bool) {

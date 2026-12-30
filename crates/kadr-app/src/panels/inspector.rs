@@ -1,37 +1,37 @@
 use super::AppAction;
+use super::captions_editor::{self, CaptionsEditorState};
+use crate::dialogs::ai::{AiDialogAction, AiDialogState};
 use crate::i18n::Language;
 use crate::theme;
 use egui::{Color32, RichText};
-use kadr_core::captions::{CaptionId, CaptionStyle};
+use kadr_core::captions::CaptionId;
 use kadr_core::lut::{CinemaLutPreset, LutGradeParams, parse_cube_lut};
 use kadr_core::{
     BlendMode, Clip, ClipAudioDsp, ClipId, ClipPropsSnapshot, ColorPreset, Easing, KeyframeParam,
-    LinkClips, Project, Rational, RemoveCaption, RemoveTransition, SetCaptionsTrackFlags,
-    SetClipProps, SetTransitionDuration, TICKS_PER_SECOND, Time, TitleAlign, TitleAnimation,
-    TitleId, TitlePreset, TrackId, TransitionId, TransitionKind, UnlinkClips, UpdateCaption,
+    LinkClips, Project, Rational, RemoveTransition, SetClipProps, SetTransitionDuration,
+    TICKS_PER_SECOND, Time, TitleAlign, TitleAnimation, TitleId, TitlePreset, TrackId,
+    TransitionId, TransitionKind, UnlinkClips,
 };
 use std::collections::BTreeSet;
 use std::ops::RangeInclusive;
 
-/// Contextual tabs in the right-hand Inspector panel.
+/// Contextual 4-segment tabs in the right-hand Inspector panel (Precision Film-Table spec).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub enum InspectorTab {
     #[default]
     Transform,
     Color,
-    Fx,
     Audio,
+    Subtitles,
 }
 
 impl InspectorTab {
-    pub const ALL: [Self; 4] = [Self::Transform, Self::Color, Self::Fx, Self::Audio];
-
     pub const fn label(self, lang: Language) -> &'static str {
         match self {
-            Self::Transform => lang.t("Transform", "Трансформ."),
+            Self::Transform => lang.t("Transform", "Трансформ"),
             Self::Color => lang.t("Color", "Цвет"),
-            Self::Fx => "FX",
             Self::Audio => lang.t("Audio", "Аудио"),
+            Self::Subtitles => lang.t("Subtitles", "Субтитры"),
         }
     }
 }
@@ -122,86 +122,7 @@ fn apply_lut_grade(clip: &Clip, grade: LutGradeParams, actions: &mut Vec<AppActi
     });
 }
 
-fn show_caption_style_card(
-    ui: &mut egui::Ui,
-    project: &Project,
-    lang: Language,
-    actions: &mut Vec<AppAction>,
-) {
-    if project.timeline.captions.is_empty() {
-        return;
-    }
-    let mut style = project.timeline.caption_style;
-    let current_lbl = lang.t_str(style.label(), style.label_ru());
-    let hidden = project.timeline.captions_hidden;
-    let locked = project.timeline.captions_locked;
-    theme::section_card(
-        ui,
-        lang.t(
-            "Caption Style (Shorts/Reels)",
-            "Стиль субтитров (Shorts/Reels)",
-        ),
-        false,
-        None,
-        |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(lang.t("Style:", "Стиль:"))
-                        .size(11.0)
-                        .color(theme::TEXT_MUTED),
-                );
-                egui::ComboBox::from_id_salt("insp_caption_style")
-                    .selected_text(current_lbl)
-                    .width(150.0)
-                    .show_ui(ui, |ui| {
-                        for &preset in CaptionStyle::ALL {
-                            let lbl = lang.t_str(preset.label(), preset.label_ru());
-                            if ui.selectable_value(&mut style, preset, lbl).changed() {
-                                actions.push(AppAction::SetCaptionStyle(style));
-                            }
-                        }
-                    });
-            });
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                if theme::pill_toggle(
-                    ui,
-                    if hidden {
-                        lang.t("Hidden", "Скрыты")
-                    } else {
-                        lang.t("Visible", "Видимы")
-                    },
-                    !hidden,
-                    theme::ACCENT_AMBER,
-                )
-                .clicked()
-                {
-                    actions.push(AppAction::ExecuteCommand(Box::new(
-                        SetCaptionsTrackFlags::new(Some(!hidden), None),
-                    )));
-                }
-                if theme::pill_toggle(
-                    ui,
-                    if locked {
-                        lang.t("Locked", "Заблок.")
-                    } else {
-                        lang.t("Unlocked", "Разблок.")
-                    },
-                    locked,
-                    theme::ACCENT_BLUE,
-                )
-                .clicked()
-                {
-                    actions.push(AppAction::ExecuteCommand(Box::new(
-                        SetCaptionsTrackFlags::new(None, Some(!locked)),
-                    )));
-                }
-            });
-        },
-    );
-}
-
-/// Slider with double-click-to-reset support.
+/// Tactile film-table scrubber bar with double-click-to-reset, Shift precision, and click-to-type.
 fn slider_f32_reset(
     ui: &mut egui::Ui,
     value: &mut f32,
@@ -210,16 +131,17 @@ fn slider_f32_reset(
     label: &str,
     decimals: Option<usize>,
 ) -> bool {
-    let mut slider = egui::Slider::new(value, range).text(label);
-    if let Some(d) = decimals {
-        slider = slider.fixed_decimals(d);
-    }
-    let resp = ui.add(slider);
-    if resp.double_clicked() && (*value - default_val).abs() > 1e-5 {
-        *value = default_val;
-        return true;
-    }
-    resp.changed()
+    theme::tactile_scrubber(
+        ui,
+        label,
+        label,
+        value,
+        range,
+        default_val,
+        decimals.unwrap_or(2),
+        "",
+    )
+    .changed
 }
 
 fn rgb_wheel_sliders(
@@ -245,22 +167,27 @@ fn rgb_wheel_sliders(
         }
     });
     for (idx, (ch_lbl, ch_col)) in [
-        ("R", Color32::from_rgb(248, 113, 113)),
-        ("G", Color32::from_rgb(74, 222, 128)),
-        ("B", Color32::from_rgb(96, 165, 250)),
+        ("R", Color32::from_rgb(220, 96, 86)),
+        ("G", theme::ACCENT_AUDIO),
+        ("B", theme::ACCENT_VIDEO),
     ]
     .into_iter()
     .enumerate()
     {
         ui.horizontal(|ui| {
-            ui.colored_label(ch_col, ch_lbl);
-            let resp = ui.add(egui::Slider::new(&mut rgb[idx], range.clone()).fixed_decimals(2));
-            if resp.double_clicked() && (rgb[idx] - neutral).abs() > 1e-5 {
-                rgb[idx] = neutral;
-                changed = true;
-            } else if resp.changed() {
-                changed = true;
-            }
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.colored_label(ch_col, RichText::new(ch_lbl).size(11.0).strong());
+            changed |= theme::tactile_scrubber(
+                ui,
+                (label, ch_lbl),
+                ch_lbl,
+                &mut rgb[idx],
+                range.clone(),
+                neutral,
+                2,
+                "",
+            )
+            .changed;
         });
     }
     changed
@@ -291,15 +218,40 @@ fn keyframed_slider_row(
     let next_kf_time = track.nearest_next(anchor_t);
 
     let mut base_prop_changed = false;
+    let mut toggle_kf = false;
 
     ui.horizontal(|ui| {
-        let slider_resp = ui.add(egui::Slider::new(value, range).text(label));
-        let mut edited = slider_resp.changed();
-        if slider_resp.double_clicked() && (*value - default_val).abs() > 1e-5 {
-            *value = default_val;
-            edited = true;
+        ui.spacing_mut().item_spacing.x = 3.0;
+        let kf_reserve = if has_keys { 48.0 } else { 18.0 };
+        let scrub_w = (ui.available_width() - kf_reserve).max(110.0);
+        let decimals = if (*range.end() - *range.start()).abs() >= 50.0 {
+            1
+        } else {
+            2
+        };
+        let resp = ui
+            .allocate_ui_with_layout(
+                egui::vec2(scrub_w, 22.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    theme::tactile_scrubber(
+                        ui,
+                        (clip.id, param),
+                        label,
+                        value,
+                        range,
+                        default_val,
+                        decimals,
+                        "",
+                    )
+                },
+            )
+            .inner;
+
+        if resp.alt_clicked {
+            toggle_kf = true;
         }
-        if edited {
+        if resp.changed {
             if has_keys {
                 let easing = active_kf.map_or(default_easing, |k| k.easing);
                 actions.push(AppAction::SetKeyframe {
@@ -327,44 +279,30 @@ fn keyframed_slider_row(
         let diamond_color = if active_kf.is_some() {
             theme::ACCENT_AMBER
         } else if has_keys {
-            Color32::from_rgb(217, 165, 32)
+            theme::ACCENT_AMBER.gamma_multiply(0.7)
         } else {
             theme::TEXT_MUTED
         };
         let kf_btn = ui
             .add(
-                egui::Button::new(RichText::new("◆").color(diamond_color))
+                egui::Button::new(RichText::new("◆").size(10.5).color(diamond_color))
                     .small()
                     .frame(false),
             )
             .on_hover_text(if active_kf.is_some() {
                 lang.t(
-                    "Remove keyframe (right-click to clear track)",
-                    "Удалить ключевой кадр (ПКМ — очистить трек)",
+                    "Remove keyframe (Alt+click scrubber, right-click to clear)",
+                    "Удалить ключ (Alt+клик по полосе, ПКМ — очистить)",
                 )
             } else {
                 lang.t(
-                    "Add keyframe at playhead (right-click to clear track)",
-                    "Добавить ключевой кадр (ПКМ — очистить трек)",
+                    "Add keyframe at playhead (Alt+click scrubber, right-click to clear)",
+                    "Добавить ключ (Alt+клик по полосе, ПКМ — очистить)",
                 )
             });
 
         if kf_btn.clicked() {
-            if let Some(kf) = active_kf {
-                actions.push(AppAction::RemoveKeyframe {
-                    clip_id: clip.id,
-                    param,
-                    time: kf.time,
-                });
-            } else {
-                actions.push(AppAction::SetKeyframe {
-                    clip_id: clip.id,
-                    param,
-                    time: local_t,
-                    value: *value,
-                    easing: default_easing,
-                });
-            }
+            toggle_kf = true;
         } else if kf_btn.secondary_clicked() && has_keys {
             actions.push(AppAction::ClearKeyframes {
                 clip_id: clip.id,
@@ -382,6 +320,24 @@ fn keyframed_slider_row(
             actions.push(AppAction::SeekTo(clip.timeline_start + next_t));
         }
     });
+
+    if toggle_kf {
+        if let Some(kf) = active_kf {
+            actions.push(AppAction::RemoveKeyframe {
+                clip_id: clip.id,
+                param,
+                time: kf.time,
+            });
+        } else {
+            actions.push(AppAction::SetKeyframe {
+                clip_id: clip.id,
+                param,
+                time: local_t,
+                value: *value,
+                easing: default_easing,
+            });
+        }
+    }
 
     base_prop_changed
 }
@@ -584,7 +540,6 @@ fn show_title_inspector(
             },
         );
         let _ = reset;
-        show_caption_style_card(ui, project, lang, actions);
     });
 
     if changed {
@@ -593,133 +548,10 @@ fn show_title_inspector(
     true
 }
 
-fn show_caption_inspector(
-    ui: &mut egui::Ui,
-    project: &Project,
-    caption_id: CaptionId,
-    lang: Language,
-    actions: &mut Vec<AppAction>,
-) -> bool {
-    let Some(cue) = project.timeline.find_caption(caption_id) else {
-        return false;
-    };
-
-    let locked = project.timeline.captions_locked;
-    let mut text = cue.text.clone();
-    let mut start_s = cue.start.as_secs_f64();
-    let mut end_s = cue.end.as_secs_f64();
-    let mut changed = false;
-
-    egui::ScrollArea::vertical().show(ui, |ui| {
-        theme::section_card(
-            ui,
-            lang.t("Caption Cue", "Субтитр"),
-            false,
-            None,
-            |ui| {
-                if locked {
-                    ui.label(
-                        RichText::new(lang.t(
-                            "Captions track is locked (unlock to edit).",
-                            "Дорожка субтитров заблокирована (разблокируйте для правки).",
-                        ))
-                        .size(11.0)
-                        .color(theme::ACCENT_AMBER),
-                    );
-                    ui.add_space(4.0);
-                }
-
-                ui.add_enabled_ui(!locked, |ui| {
-                    ui.label(
-                        RichText::new(lang.t("Text", "Текст"))
-                            .size(11.0)
-                            .color(theme::TEXT_MUTED),
-                    );
-                    changed |= ui
-                        .add(
-                            egui::TextEdit::multiline(&mut text)
-                                .desired_rows(3)
-                                .desired_width(f32::INFINITY),
-                        )
-                        .changed();
-
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        ui.label(lang.t("Start:", "Старт:"));
-                        if ui
-                            .add(
-                                egui::DragValue::new(&mut start_s)
-                                    .speed(0.05)
-                                    .range(0.0..=36_000.0)
-                                    .fixed_decimals(2)
-                                    .suffix("s"),
-                            )
-                            .changed()
-                        {
-                            start_s = start_s.max(0.0);
-                            if end_s < start_s + 0.1 {
-                                end_s = start_s + 0.1;
-                            }
-                            changed = true;
-                        }
-                        ui.label(lang.t("End:", "Конец:"));
-                        if ui
-                            .add(
-                                egui::DragValue::new(&mut end_s)
-                                    .speed(0.05)
-                                    .range(0.1..=36_000.0)
-                                    .fixed_decimals(2)
-                                    .suffix("s"),
-                            )
-                            .changed()
-                        {
-                            end_s = end_s.max(start_s + 0.1);
-                            changed = true;
-                        }
-                    });
-                });
-
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if ui.small_button(lang.t("Jump to Cue", "К началу")).clicked() {
-                        actions.push(AppAction::SeekTo(cue.start));
-                    }
-                    if !locked
-                        && ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new(lang.t("Delete Caption", "Удалить субтитр"))
-                                        .color(theme::ACCENT_RED),
-                                )
-                                .fill(Color32::from_rgba_unmultiplied(239, 68, 68, 28))
-                                .stroke(egui::Stroke::new(1.0, theme::ACCENT_RED)),
-                            )
-                            .clicked()
-                    {
-                        actions.push(AppAction::ExecuteCommand(Box::new(RemoveCaption::new(
-                            caption_id,
-                        ))));
-                        actions.push(AppAction::SelectCaption(None));
-                    }
-                });
-            },
-        );
-        show_caption_style_card(ui, project, lang, actions);
-    });
-
-    if changed && !locked {
-        let next_start = Time::from_secs_f64(start_s.max(0.0));
-        let next_end = Time::from_secs_f64(end_s.max(start_s + 0.1));
-        actions.push(AppAction::ExecuteCommand(Box::new(UpdateCaption::new(
-            caption_id, next_start, next_end, text,
-        ))));
-    }
-    true
-}
-
 #[allow(clippy::too_many_arguments)]
 pub fn show(
     ui: &mut egui::Ui,
+    ctx: &egui::Context,
     project: &Project,
     playhead: Time,
     selected_clips: &BTreeSet<ClipId>,
@@ -729,13 +561,40 @@ pub fn show(
     selected_caption: Option<CaptionId>,
     has_attr_clipboard: bool,
     active_tab: &mut InspectorTab,
+    captions_state: &mut CaptionsEditorState,
+    ai_dialog: &mut AiDialogState,
     lang: Language,
     actions: &mut Vec<AppAction>,
+    ai_actions: &mut Vec<AiDialogAction>,
 ) {
-    // Smart context: Caption Cue editor takes immediate focus when a caption is selected
-    if let Some(caption_id) = selected_caption
-        && show_caption_inspector(ui, project, caption_id, lang, actions)
-    {
+    // 4-segment contextual tab bar always pinned at the top of the right panel (Figure 1 & 2)
+    theme::segmented_control(
+        ui,
+        active_tab,
+        &[
+            (InspectorTab::Transform, InspectorTab::Transform.label(lang)),
+            (InspectorTab::Color, InspectorTab::Color.label(lang)),
+            (InspectorTab::Audio, InspectorTab::Audio.label(lang)),
+            (InspectorTab::Subtitles, InspectorTab::Subtitles.label(lang)),
+        ],
+    );
+    ui.add_space(6.0);
+
+    // Docked Subtitles & AI Workbench works independently of clip selection
+    if *active_tab == InspectorTab::Subtitles {
+        captions_editor::show(
+            ui,
+            ctx,
+            project,
+            playhead,
+            primary_selected,
+            selected_caption,
+            captions_state,
+            ai_dialog,
+            actions,
+            ai_actions,
+            lang,
+        );
         return;
     }
 
@@ -769,7 +628,7 @@ pub fn show(
                     .spacing([4.0, 4.0])
                     .show(ui, |ui| {
                         for (idx, k) in TransitionKind::ALL.iter().copied().enumerate() {
-                            if theme::pill_toggle(ui, k.name(), tr.kind == k, theme::ACCENT_BLUE)
+                            if theme::pill_toggle(ui, k.name(), tr.kind == k, theme::ACCENT_VIDEO)
                                 .clicked()
                                 && tr.kind != k
                             {
@@ -809,7 +668,7 @@ pub fn show(
                             RichText::new(lang.t("Remove Transition", "Удалить переход"))
                                 .color(theme::ACCENT_RED),
                         )
-                        .fill(Color32::from_rgba_unmultiplied(239, 68, 68, 28))
+                        .fill(Color32::from_rgba_unmultiplied(220, 74, 65, 24))
                         .stroke(egui::Stroke::new(1.0, theme::ACCENT_RED)),
                     )
                     .clicked()
@@ -826,35 +685,28 @@ pub fn show(
                 SetTransitionDuration::new(trk_id, tr_id, Time::from_secs_f64(0.5), Some(0x7777)),
             )));
         }
-        if !project.timeline.captions.is_empty() {
-            ui.add_space(6.0);
-            show_caption_style_card(ui, project, lang, actions);
-        }
         return;
     }
 
     if selected_clips.is_empty() {
-        ui.add_space(12.0);
+        ui.add_space(16.0);
         ui.vertical_centered(|ui| {
             ui.label(
-                RichText::new(lang.t("Inspector", "Инспектор"))
+                RichText::new(lang.t("No Clip Selected", "Клип не выбран"))
+                    .size(13.0)
                     .strong()
                     .color(theme::TEXT_PRIMARY),
             );
             ui.add_space(4.0);
             ui.label(
                 RichText::new(lang.t(
-                    "Select a clip, title, or transition on the timeline to inspect properties.",
-                    "Выберите клип, титр или переход на таймлайне для редактирования свойств.",
+                    "Select a clip, title, or transition on the timeline, or switch to Subtitles.",
+                    "Выберите клип, титр или переход на таймлайне, либо откройте вкладку «Субтитры».",
                 ))
-                .size(11.5)
+                .size(12.0)
                 .color(theme::TEXT_MUTED),
             );
         });
-        if !project.timeline.captions.is_empty() {
-            ui.add_space(10.0);
-            show_caption_style_card(ui, project, lang, actions);
-        }
         return;
     }
 
@@ -923,7 +775,7 @@ pub fn show(
         ui.label(
             RichText::new(asset_name)
                 .strong()
-                .size(12.5)
+                .size(12.0)
                 .color(theme::TEXT_PRIMARY),
         );
     });
@@ -934,29 +786,11 @@ pub fn show(
             clip.timeline_start.format_timecode(project.settings.fps),
             clip.duration.format_timecode(project.settings.fps)
         ))
-        .size(10.5)
+        .size(11.0)
         .monospace()
         .color(theme::TEXT_MUTED),
     );
-    ui.add_space(6.0);
-
-    // 4 compact inspector tabs: Transform | Color | FX | Audio
-    egui::Frame::NONE
-        .fill(theme::BG_CANVAS)
-        .stroke(egui::Stroke::new(1.0, theme::BORDER_SUBTLE))
-        .corner_radius(egui::CornerRadius::same(6))
-        .inner_margin(egui::Margin::same(3))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 3.0;
-                for tab in InspectorTab::ALL {
-                    if theme::tab_button(ui, tab.label(lang), *active_tab == tab).clicked() {
-                        *active_tab = tab;
-                    }
-                }
-            });
-        });
-    ui.add_space(6.0);
+    ui.add_space(4.0);
 
     let local_t = Time((playhead.0 - clip.timeline_start.0).clamp(0, clip.duration.0.max(0)));
     let easing_id = egui::Id::unique("kadr_inspector_kf_easing");
@@ -1215,47 +1049,48 @@ pub fn show(
                 }
             }
 
-            let crop_modified = effects.has_crop() || effects.flip_h || effects.flip_v;
+            let crop_modified = effects.has_crop()
+                || effects.flip_h
+                || effects.flip_v
+                || effects.blend_mode != BlendMode::Normal;
             if theme::section_card(
                 ui,
-                lang.t("Crop & Flip", "Кадрирование и отражение"),
+                lang.t("Crop, Flip & Blend", "Кадрирование и наложение"),
                 crop_modified,
-                Some(lang.t("Reset crop & flip", "Сбросить кадрирование и отражение")),
+                Some(lang.t("Reset crop, flip & blend", "Сбросить кадрирование и наложение")),
                 |ui| {
-                    egui::Grid::new("insp_crop_2x2")
-                        .num_columns(2)
-                        .spacing([6.0, 4.0])
-                        .show(ui, |ui| {
-                            let drag_crop = |ui: &mut egui::Ui, lbl: &str, val: &mut f32| -> bool {
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(lbl).size(10.5).color(theme::TEXT_MUTED),
-                                    );
-                                    let r = ui.add(
-                                        egui::DragValue::new(val)
-                                            .speed(0.005)
-                                            .range(0.0..=0.45)
-                                            .fixed_decimals(2),
-                                    );
-                                    if r.double_clicked() && val.abs() > 1e-5 {
-                                        *val = 0.0;
-                                        return true;
-                                    }
-                                    r.changed()
-                                })
-                                .inner
-                            };
-                            effects_changed |=
-                                drag_crop(ui, lang.t("L", "Л"), &mut effects.crop_left);
-                            effects_changed |=
-                                drag_crop(ui, lang.t("R", "П"), &mut effects.crop_right);
-                            ui.end_row();
-                            effects_changed |=
-                                drag_crop(ui, lang.t("T", "В"), &mut effects.crop_top);
-                            effects_changed |=
-                                drag_crop(ui, lang.t("B", "Н"), &mut effects.crop_bottom);
-                            ui.end_row();
-                        });
+                    effects_changed |= slider_f32_reset(
+                        ui,
+                        &mut effects.crop_left,
+                        0.0..=0.45,
+                        0.0,
+                        lang.t("Crop Left", "Слева"),
+                        Some(2),
+                    );
+                    effects_changed |= slider_f32_reset(
+                        ui,
+                        &mut effects.crop_right,
+                        0.0..=0.45,
+                        0.0,
+                        lang.t("Crop Right", "Справа"),
+                        Some(2),
+                    );
+                    effects_changed |= slider_f32_reset(
+                        ui,
+                        &mut effects.crop_top,
+                        0.0..=0.45,
+                        0.0,
+                        lang.t("Crop Top", "Сверху"),
+                        Some(2),
+                    );
+                    effects_changed |= slider_f32_reset(
+                        ui,
+                        &mut effects.crop_bottom,
+                        0.0..=0.45,
+                        0.0,
+                        lang.t("Crop Bottom", "Снизу"),
+                        Some(2),
+                    );
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         effects_changed |= ui
@@ -1265,6 +1100,31 @@ pub fn show(
                             .checkbox(&mut effects.flip_v, lang.t("Flip V", "Отразить V"))
                             .changed();
                     });
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(lang.t("Blend Mode:", "Наложение:"))
+                                .size(11.0)
+                                .color(theme::TEXT_MUTED),
+                        );
+                        egui::ComboBox::from_id_salt("insp_blend_mode")
+                            .width(120.0)
+                            .selected_text(effects.blend_mode.name())
+                            .show_ui(ui, |ui| {
+                                for mode in BlendMode::ALL {
+                                    if ui
+                                        .selectable_value(
+                                            &mut effects.blend_mode,
+                                            mode,
+                                            mode.name(),
+                                        )
+                                        .changed()
+                                    {
+                                        effects_changed = true;
+                                    }
+                                }
+                            });
+                    });
                 },
             ) {
                 effects.crop_left = 0.0;
@@ -1273,6 +1133,7 @@ pub fn show(
                 effects.crop_bottom = 0.0;
                 effects.flip_h = false;
                 effects.flip_v = false;
+                effects.blend_mode = BlendMode::Normal;
                 effects_changed = true;
             }
 
@@ -1636,43 +1497,14 @@ pub fn show(
                 effects.vignette = 0.0;
                 effects_changed = true;
             }
-        }
-
-        InspectorTab::Fx => {
-            let filters_modified = effects.blend_mode != BlendMode::Normal
-                || effects.blur_radius.abs() > 1e-4
-                || effects.sharpen_amount.abs() > 1e-4;
+            let filters_modified =
+                effects.blur_radius.abs() > 1e-4 || effects.sharpen_amount.abs() > 1e-4;
             if theme::section_card(
                 ui,
-                lang.t("Blend & Filters", "Наложение и фильтры"),
+                lang.t("Blur & Sharpen", "Размытие и резкость"),
                 filters_modified,
-                Some(lang.t("Reset blend, blur & sharpen", "Сбросить наложение и фильтры")),
+                Some(lang.t("Reset blur & sharpen", "Сбросить размытие и резкость")),
                 |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(lang.t("Blend Mode:", "Наложение:"))
-                                .size(11.0)
-                                .color(theme::TEXT_MUTED),
-                        );
-                        egui::ComboBox::from_id_salt("insp_blend_mode")
-                            .width(120.0)
-                            .selected_text(effects.blend_mode.name())
-                            .show_ui(ui, |ui| {
-                                for mode in BlendMode::ALL {
-                                    if ui
-                                        .selectable_value(
-                                            &mut effects.blend_mode,
-                                            mode,
-                                            mode.name(),
-                                        )
-                                        .changed()
-                                    {
-                                        effects_changed = true;
-                                    }
-                                }
-                            });
-                    });
-                    ui.add_space(4.0);
                     effects_changed |= slider_f32_reset(
                         ui,
                         &mut effects.blur_radius,
@@ -1691,7 +1523,6 @@ pub fn show(
                     );
                 },
             ) {
-                effects.blend_mode = BlendMode::Normal;
                 effects.blur_radius = 0.0;
                 effects.sharpen_amount = 0.0;
                 effects_changed = true;
@@ -1899,29 +1730,37 @@ pub fn show(
                 dsp.has_fades(),
                 Some(lang.t("Reset fades", "Сбросить фейды")),
                 |ui| {
-                    let mut fade_in_ms = (dsp.fade_in.as_secs_f64() * 1000.0).round() as i64;
-                    let r_in = ui.add(
-                        egui::Slider::new(&mut fade_in_ms, 0..=5000)
-                            .text(lang.t("Fade In", "Появление")),
-                    );
-                    if r_in.double_clicked() && fade_in_ms != 0 {
-                        dsp.fade_in = Time::ZERO;
-                        dsp_changed = true;
-                    } else if r_in.changed() {
-                        dsp.fade_in = Time::from_millis(fade_in_ms.max(0));
+                    let mut fade_in_ms = (dsp.fade_in.as_secs_f64() * 1000.0).round() as f32;
+                    if theme::tactile_scrubber(
+                        ui,
+                        "insp_fade_in",
+                        lang.t("Fade In", "Появление"),
+                        &mut fade_in_ms,
+                        0.0..=5000.0,
+                        0.0,
+                        0,
+                        " ms",
+                    )
+                    .changed
+                    {
+                        dsp.fade_in = Time::from_millis((fade_in_ms.round() as i64).max(0));
                         dsp_changed = true;
                     }
 
-                    let mut fade_out_ms = (dsp.fade_out.as_secs_f64() * 1000.0).round() as i64;
-                    let r_out = ui.add(
-                        egui::Slider::new(&mut fade_out_ms, 0..=5000)
-                            .text(lang.t("Fade Out", "Затухание")),
-                    );
-                    if r_out.double_clicked() && fade_out_ms != 0 {
-                        dsp.fade_out = Time::ZERO;
-                        dsp_changed = true;
-                    } else if r_out.changed() {
-                        dsp.fade_out = Time::from_millis(fade_out_ms.max(0));
+                    let mut fade_out_ms = (dsp.fade_out.as_secs_f64() * 1000.0).round() as f32;
+                    if theme::tactile_scrubber(
+                        ui,
+                        "insp_fade_out",
+                        lang.t("Fade Out", "Затухание"),
+                        &mut fade_out_ms,
+                        0.0..=5000.0,
+                        0.0,
+                        0,
+                        " ms",
+                    )
+                    .changed
+                    {
+                        dsp.fade_out = Time::from_millis((fade_out_ms.round() as i64).max(0));
                         dsp_changed = true;
                     }
                 },
@@ -2008,9 +1847,10 @@ pub fn show(
                 dsp_changed = true;
             }
             }
-            }
         }
-        show_caption_style_card(ui, project, lang, actions);
+
+        InspectorTab::Subtitles => {}
+        }
     });
 
     ui.ctx()

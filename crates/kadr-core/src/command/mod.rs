@@ -8,8 +8,8 @@ mod track;
 mod transition;
 
 pub use caption::{
-    AddCaption, RemoveCaption, ReplaceCaptions, SetCaptionStyle, SetCaptionsTrackFlags,
-    UpdateCaption,
+    AddCaption, MergeCaptions, RemoveCaption, ReplaceCaptions, SetCaptionAppearance,
+    SetCaptionStyle, SetCaptionsTrackFlags, SplitCaption, UpdateCaption,
 };
 pub use clip::{
     AddClips, ClipMove, ClipPropsSnapshot, ImportMedia, InsertFreezeFrame, LinkClips, MoveClips,

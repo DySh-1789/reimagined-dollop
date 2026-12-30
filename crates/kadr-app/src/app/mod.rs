@@ -238,7 +238,8 @@ impl KadrApp {
         let initial_inspector_tab = match workspace {
             WorkspacePreset::Color => InspectorTab::Color,
             WorkspacePreset::Audio => InspectorTab::Audio,
-            WorkspacePreset::Edit | WorkspacePreset::TitlesAi => InspectorTab::Transform,
+            WorkspacePreset::TitlesAi => InspectorTab::Subtitles,
+            WorkspacePreset::Edit => InspectorTab::Transform,
         };
 
         let mut app = Self {
@@ -262,6 +263,8 @@ impl KadrApp {
                 preview_dims,
                 preview_target_dims: init_dims,
                 preview_quality,
+                preview_zoom: None,
+                preview_muted: false,
                 show_gizmos,
                 show_safe_margins,
                 show_rule_of_thirds,
@@ -279,6 +282,7 @@ impl KadrApp {
             },
             ui_panels: UiPanelState {
                 inspector_tab: initial_inspector_tab,
+                captions_editor: Default::default(),
             },
             media_caches: MediaUiCaches::default(),
             dialogs: DialogState {
@@ -336,7 +340,8 @@ impl KadrApp {
                 self.ui_panels.inspector_tab = InspectorTab::Audio;
             }
             WorkspacePreset::TitlesAi => {
-                self.dialogs.ai_dialog.open = true;
+                self.ui_panels.inspector_tab = InspectorTab::Subtitles;
+                self.ui_panels.captions_editor.ai_expanded = true;
             }
         }
     }

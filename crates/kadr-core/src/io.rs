@@ -303,6 +303,14 @@ pub fn migrate_ron(input: &str) -> Result<Project, IoError> {
         }
     };
     let mut proj = apply_migrations(parsed)?;
+    if proj.timeline.caption_appearance.style == crate::captions::CaptionStyle::Classic
+        && proj.timeline.caption_style != crate::captions::CaptionStyle::Classic
+    {
+        proj.timeline.caption_appearance.style = proj.timeline.caption_style;
+    } else {
+        proj.timeline.caption_style = proj.timeline.caption_appearance.style;
+    }
+    proj.timeline.caption_appearance = proj.timeline.caption_appearance.sanitized();
     proj.timeline
         .captions
         .sort_by_key(|c| (c.start, c.end, c.id));

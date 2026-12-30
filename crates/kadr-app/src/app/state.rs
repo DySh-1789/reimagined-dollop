@@ -96,6 +96,9 @@ pub(super) struct ViewportState {
     pub(super) preview_dims: (u32, u32),
     pub(super) preview_target_dims: (u32, u32),
     pub(super) preview_quality: PreviewQuality,
+    /// Preview display zoom (`None` = Fit, `Some(0.5)` = 50%, `Some(1.0)` = 100%).
+    pub(super) preview_zoom: Option<f32>,
+    pub(super) preview_muted: bool,
     pub(super) show_gizmos: bool,
     pub(super) show_safe_margins: bool,
     pub(super) show_rule_of_thirds: bool,
@@ -107,10 +110,11 @@ pub(super) struct ViewportState {
     pub(super) screenshot: Option<ScreenshotRunner>,
 }
 
-/// Persistent UI panel selection state (Inspector active tab).
+/// Persistent UI panel state (Inspector active tab and docked Subtitles & AI workbench state).
 #[derive(Default)]
 pub(super) struct UiPanelState {
     pub(super) inspector_tab: InspectorTab,
+    pub(super) captions_editor: crate::panels::captions_editor::CaptionsEditorState,
 }
 
 /// UI-side media caches: GPU thumbnails, scrub strips, proxy statuses, waveforms, and missing set.

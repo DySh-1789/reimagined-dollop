@@ -1,3 +1,4 @@
+pub mod captions_editor;
 pub mod inspector;
 pub mod media_pool;
 pub mod preview;
@@ -5,11 +6,10 @@ pub mod scopes;
 pub mod timeline;
 pub mod vu_meter;
 
-use crate::i18n::Language;
 use kadr_core::{
-    AspectPreset, CaptionId, CaptionStyle, ClipAudioDsp, ClipEffectsParams, ClipId, ColorPreset,
-    Command, Easing, KeyframeParam, LutGradeParams, MarkerId, MediaId, Rational, Time, TitleId,
-    TitleOverlay, TitlePreset, TrackId, TransitionId, TransitionKind,
+    AspectPreset, CaptionAppearance, CaptionId, ClipAudioDsp, ClipEffectsParams, ClipId,
+    ColorPreset, Command, Easing, KeyframeParam, LutGradeParams, MarkerId, MediaId, Rational, Time,
+    TitleId, TitleOverlay, TitlePreset, TrackId, TransitionId, TransitionKind,
 };
 use kadr_media::ProxyResolution;
 
@@ -33,36 +33,6 @@ pub enum EditTool {
     Rolling,
     Slip,
     Slide,
-}
-
-impl EditTool {
-    pub const ALL: [Self; 5] = [
-        Self::Select,
-        Self::Ripple,
-        Self::Rolling,
-        Self::Slip,
-        Self::Slide,
-    ];
-
-    pub const fn short_label(self) -> &'static str {
-        match self {
-            Self::Select => "V",
-            Self::Ripple => "B",
-            Self::Rolling => "N",
-            Self::Slip => "Y",
-            Self::Slide => "U",
-        }
-    }
-
-    pub const fn tooltip(self, lang: Language) -> &'static str {
-        match self {
-            Self::Select => lang.t("Select / Move (V)", "Выделение / Перемещение (V)"),
-            Self::Ripple => lang.t("Ripple Trim (B)", "Обрезка со сдвигом — Ripple (B)"),
-            Self::Rolling => lang.t("Rolling Edit (N)", "Сдвиг стыка — Rolling (N)"),
-            Self::Slip => lang.t("Slip Clip (Y)", "Прокрутка контента — Slip (Y)"),
-            Self::Slide => lang.t("Slide Clip (U)", "Скольжение клипа — Slide (U)"),
-        }
-    }
 }
 
 #[derive(Debug)]
@@ -126,10 +96,11 @@ pub enum AppAction {
     },
     SelectTitle(Option<TitleId>),
     SelectCaption(Option<CaptionId>),
+    FocusCaptionEditor(CaptionId),
     AddTitlePreset(TitlePreset),
     UpdateTitle(TitleOverlay),
     RemoveTitle(TitleId),
-    SetCaptionStyle(CaptionStyle),
+    SetCaptionAppearance(CaptionAppearance),
     ToggleScopes,
     ToggleEffectsBypass,
     #[allow(dead_code)]

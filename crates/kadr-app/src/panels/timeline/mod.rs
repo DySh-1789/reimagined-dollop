@@ -13,7 +13,8 @@ use kadr_audio::WaveformCache;
 use kadr_core::{CaptionId, ClipId, MediaId, Project, Time, TitleId, TrackId, TransitionId};
 use kadr_playback::{PlaybackEngine, PlaybackState};
 use state::{
-    HEADER_W, HSCROLL_ROW_H, RULER_H, apply_follow_playhead_scroll, update_pointer_and_pan_state,
+    HEADER_W, HSCROLL_ROW_H, RULER_H, STATUS_BAR_H, apply_follow_playhead_scroll,
+    update_pointer_and_pan_state,
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -56,7 +57,9 @@ pub fn show(
     actions: &mut Vec<AppAction>,
 ) {
     let full_rect = ui.available_rect_before_wrap();
-    if full_rect.width() < HEADER_W + 40.0 || full_rect.height() < RULER_H + HSCROLL_ROW_H + 28.0 {
+    if full_rect.width() < HEADER_W + 40.0
+        || full_rect.height() < RULER_H + HSCROLL_ROW_H + STATUS_BAR_H + 28.0
+    {
         return;
     }
     // Lock the panel's used height to its exact allocated height so resizable Panel::bottom
@@ -216,8 +219,9 @@ pub fn show(
         state,
     );
 
-    // 5. Interactive horizontal scrollbar
+    // 5. Interactive horizontal scrollbar + compact bottom tool & zoom status bar
     tracks::show_horizontal_scrollbar(ui, &tctx, tracks_clip_rect, state);
+    ruler::show_bottom_tool_bar(ui, &tctx, state, actions);
 
     state.scroll_secs = state.scroll_secs.max(0.0);
     if state.pan_drag.is_some() {

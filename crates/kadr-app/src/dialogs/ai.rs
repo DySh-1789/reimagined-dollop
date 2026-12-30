@@ -1,18 +1,16 @@
 use crate::dialogs::tinyasr_engine::{
     SILERO_VAD_FILENAME, TINYASR_HF_URL, TINYASR_REPO_URL, TINYLID_FILENAME, TinyAsrLanguage,
-    TinyAsrModel, TinyAsrOutput, TranscriptionTarget, default_tinyasr_models_dir, find_silero_vad,
-    find_tinyasr_model, find_tinylid, is_bundled_path, is_managed_tinyasr_path,
-    language_code_label, resolve_transcription_target, run_tinyasr_transcription,
+    TinyAsrModel, TinyAsrOutput, TinyAsrProgress, TranscriptionTarget, default_tinyasr_models_dir,
+    find_silero_vad, find_tinyasr_model, find_tinylid, is_bundled_path, is_managed_tinyasr_path,
+    language_code_label, resolve_transcription_target, run_tinyasr_transcription_with_progress,
     tinyasr_asset_download_url, tinyasr_model_download_url,
 };
 use crate::i18n::Language;
+use crate::theme;
 use crossbeam_channel::{Receiver, bounded};
 use egui::Color32;
 use kadr_audio::{LoudnessStats, SilenceConfig, detect_silences, measure_loudness};
-use kadr_core::{
-    CaptionCue, CaptionId, ClipId, Project, Time, format_srt, format_vtt, is_webvtt_content,
-    parse_srt, parse_vtt,
-};
+use kadr_core::{CaptionCue, ClipId, Project, Time};
 use kadr_media::decode_audio_streaming_cancellable;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -20,32 +18,6 @@ use std::process::{Command as ProcessCommand, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
-
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub enum BgRemovalModel {
-    #[default]
-    None,
-    ModNetFast,
-    Rmbg14,
-}
-
-impl BgRemovalModel {
-    pub const ALL: [Self; 3] = [Self::None, Self::ModNetFast, Self::Rmbg14];
-
-    pub const fn label(self, lang: Language) -> &'static str {
-        match self {
-            Self::None => lang.t("None (Disabled)", "Нет (отключено)"),
-            Self::ModNetFast => lang.t(
-                "MODNet Fast (~250 MB RAM, CPU/iGPU)",
-                "MODNet Fast (~250 МБ ОЗУ, CPU/iGPU)",
-            ),
-            Self::Rmbg14 => lang.t(
-                "RMBG-1.4 (~1.2 GB RAM, High Quality)",
-                "RMBG-1.4 (~1.2 ГБ ОЗУ, высокое качество)",
-            ),
-        }
-    }
-}
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub enum LoudnessTarget {
@@ -78,7 +50,6 @@ impl LoudnessTarget {
 #[derive(Debug)]
 pub enum AiDialogAction {
     ReplaceCaptions(Vec<CaptionCue>),
-    RemoveCaption(CaptionId),
     ApplyClipGain {
         clip_id: ClipId,
         gain_db: f32,
@@ -162,6 +133,13 @@ struct ClipAudioTarget {
     sample_rate: u32,
 }
 
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum AiWorkbenchTab {
+    #[default]
+    TinyAsr,
+    SmartAudio,
+}
+
 pub struct AiDialogState {
     pub open: bool,
     pub help_open: bool,
@@ -169,14 +147,14 @@ pub struct AiDialogState {
     pub tinyasr_model: TinyAsrModel,
     pub tinyasr_lang: TinyAsrLanguage,
     pub tinyasr_model_path: String,
+    pub tinyasr_progress: Arc<TinyAsrProgress>,
+    pub show_model_path_row: bool,
     pub vocal_mode: VocalRemovalMode,
     pub vocal_stem_target: VocalStemTarget,
     pub draft_chapters_text: String,
     pub vocal_cli_path: String,
     pub vocal_model_path: String,
     pub last_vocal_output: Option<PathBuf>,
-    pub bg_model: BgRemovalModel,
-    pub bg_model_path: String,
     pub loudness_target: LoudnessTarget,
     pub last_loudness: Option<(ClipId, LoudnessStats)>,
     pub silence_cfg: SilenceConfig,
@@ -238,14 +216,14 @@ impl AiDialogState {
             tinyasr_model: default_model,
             tinyasr_lang: TinyAsrLanguage::default(),
             tinyasr_model_path: initial_model_path,
+            tinyasr_progress: Arc::new(TinyAsrProgress::new()),
+            show_model_path_row: false,
             vocal_mode: VocalRemovalMode::default(),
             vocal_stem_target: VocalStemTarget::default(),
             draft_chapters_text: String::new(),
             vocal_cli_path: detect_audio_separator_binary(),
             vocal_model_path: initial_vocal_model_path,
             last_vocal_output: None,
-            bg_model: BgRemovalModel::default(),
-            bg_model_path: String::new(),
             loudness_target: LoudnessTarget::default(),
             last_loudness: None,
             silence_cfg: SilenceConfig::default(),
@@ -350,6 +328,7 @@ impl AiDialogState {
         if let Some(handle) = self.worker_handle.take() {
             let _ = handle.join();
         }
+        self.tinyasr_progress.reset();
     }
 
     pub fn cancel_audio_and_join(&mut self) {
@@ -974,6 +953,9 @@ impl AiDialogState {
         let requested_lang = self.tinyasr_lang.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel_flag = Arc::clone(&cancel);
+        let progress = Arc::new(TinyAsrProgress::new());
+        progress.set(TinyAsrProgress::STAGE_EXTRACT, 0);
+        self.tinyasr_progress = Arc::clone(&progress);
 
         let (tx, rx) = bounded(1);
         self.result_rx = Some(rx);
@@ -986,11 +968,19 @@ impl AiDialogState {
             .to_string(),
         );
 
+        let repaint_ctx = ctx.clone();
         let spawn_res = std::thread::Builder::new()
             .name("kadr-ai-tinyasr".to_string())
             .spawn(move || {
-                let res =
-                    run_tinyasr_transcription(&model_path, &target, &requested_lang, &cancel, lang);
+                let res = run_tinyasr_transcription_with_progress(
+                    &model_path,
+                    &target,
+                    &requested_lang,
+                    &cancel,
+                    lang,
+                    Some(progress.as_ref()),
+                    || repaint_ctx.request_repaint(),
+                );
                 let _ = tx.send(res);
                 ctx.request_repaint();
             });
@@ -1123,1142 +1113,586 @@ impl AiDialogState {
         }
     }
 
-    pub fn show(
+    /// Polls all background AI/Audio/Download workers and schedules repaints while running.
+    /// Must be called every frame from the app UI loop regardless of which panel is visible.
+    pub fn poll_background(&mut self, ctx: &egui::Context, lang: Language) -> Vec<AiDialogAction> {
+        let mut actions = Vec::new();
+        self.poll_worker(lang, &mut actions);
+        if self.is_running()
+            || self.is_audio_running()
+            || self.is_downloading()
+            || self.is_downloading_vocal_model()
+        {
+            ctx.request_repaint_after(Duration::from_millis(120));
+        }
+        actions
+    }
+
+    /// Renders the docked AI Workbench inside the right Subtitles & AI panel (no blocking modal).
+    #[allow(clippy::too_many_arguments)]
+    pub fn show_docked_workbench(
         &mut self,
+        ui: &mut egui::Ui,
         ctx: &egui::Context,
         project: &Project,
         primary_selected: Option<ClipId>,
+        tab: &mut AiWorkbenchTab,
         lang: Language,
-    ) -> Vec<AiDialogAction> {
-        let mut actions = Vec::new();
-        self.poll_worker(lang, &mut actions);
-
-        let is_running = self.is_running();
-        let audio_running = self.is_audio_running();
-        let is_downloading = self.is_downloading();
-        let is_downloading_vocal = self.is_downloading_vocal_model();
-        if is_running || audio_running || is_downloading || is_downloading_vocal {
-            ctx.request_repaint_after(Duration::from_millis(250));
-        }
-
-        if !self.open {
-            self.was_open = false;
-            return actions;
-        }
+        actions: &mut Vec<AiDialogAction>,
+    ) {
         if !self.was_open {
             self.was_open = true;
             self.refresh_tinyasr_model_status();
             self.cached_vocal_model_ready = find_cached_vocal_model().is_some();
         }
 
-        let mut window_open = self.open;
+        let is_running = self.is_running();
+        let audio_running = self.is_audio_running();
+        let is_downloading = self.is_downloading();
+        let vocal_downloading = self.is_downloading_vocal_model();
+
         let mut trigger_tinyasr = false;
-        let mut trigger_vocal_remove = false;
-        let mut trigger_denoise = false;
-        let mut trigger_vocal_download = false;
-        let mut trigger_cancel_vocal_download = false;
         let mut trigger_cancel = false;
         let mut trigger_download = false;
         let mut trigger_cancel_download = false;
         let mut trigger_loudness = false;
         let mut trigger_silence = false;
+        let mut trigger_vocal_remove = false;
+        let mut trigger_denoise = false;
+        let mut trigger_vocal_download = false;
+        let mut trigger_cancel_vocal_download = false;
 
-        egui::Window::new(lang.t("AI Studio & Captions", "AI-модели и субтитры"))
-            .open(&mut window_open)
-            .collapsible(false)
-            .resizable(true)
-            .default_width(540.0)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ctx, |ui| {
-                ui.set_min_width(500.0);
-                egui::ScrollArea::vertical()
-                    .max_height(600.0)
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.weak(lang.t(
-                                "Local AI & Smart Audio tools tuned for low-spec PCs (no cloud upload).",
-                                "Локальные AI и Smart Audio инструменты для слабых ПК (без облака).",
-                            ));
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui
-                                        .selectable_label(
-                                            self.help_open,
-                                            lang.t("Help", "Справка"),
-                                        )
-                                        .on_hover_text(lang.t(
-                                            "Show all AI Studio dependencies and download links",
-                                            "Показать все зависимости AI Studio и ссылки на скачивание",
-                                        ))
-                                        .clicked()
-                                    {
-                                        self.help_open = !self.help_open;
-                                        if self.help_open {
-                                            self.help_status_cache = None;
-                                        }
+        ui.horizontal(|ui| {
+            let tab_w = (ui.available_width() - 28.0).max(140.0);
+            ui.allocate_ui_with_layout(
+                egui::vec2(tab_w, 24.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    theme::segmented_control(
+                        ui,
+                        tab,
+                        &[
+                            (AiWorkbenchTab::TinyAsr, "TinyASR"),
+                            (
+                                AiWorkbenchTab::SmartAudio,
+                                lang.t("Smart Audio", "Умный звук"),
+                            ),
+                        ],
+                    );
+                },
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add_sized(
+                        egui::vec2(22.0, 22.0),
+                        egui::Button::new(egui::RichText::new("?").size(11.0))
+                            .fill(if self.help_open {
+                                theme::BG_ELEVATED
+                            } else {
+                                Color32::TRANSPARENT
+                            })
+                            .stroke(egui::Stroke::new(1.0, theme::BORDER_HAIRLINE)),
+                    )
+                    .on_hover_text(lang.t(
+                        "Dependencies, models & download links",
+                        "Зависимости, модели и ссылки для загрузки",
+                    ))
+                    .clicked()
+                {
+                    self.help_open = !self.help_open;
+                    if self.help_open {
+                        self.help_status_cache = None;
+                    }
+                }
+            });
+        });
+
+        ui.add_space(6.0);
+
+        match *tab {
+            AiWorkbenchTab::TinyAsr => {
+                // Single-row compact Model + Language + Download/Path buttons
+                ui.add_enabled_ui(!is_running, |ui| {
+                    let avail = ui.available_width();
+                    let combo_w = ((avail - 58.0) * 0.5).clamp(72.0, 150.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let prev_model = self.tinyasr_model;
+                        ui.add_enabled_ui(!is_downloading, |ui| {
+                            egui::ComboBox::from_id_salt("docked_tinyasr_model")
+                                .selected_text(short_model_label(self.tinyasr_model))
+                                .width(combo_w)
+                                .show_ui(ui, |ui| {
+                                    for m in TinyAsrModel::ALL {
+                                        ui.selectable_value(
+                                            &mut self.tinyasr_model,
+                                            m,
+                                            m.label(lang),
+                                        );
                                     }
-                                },
-                            );
-                        });
-                        ui.add_space(6.0);
-
-                        // --- Smart Audio Tools Section (v0.6.0) ---
-                        ui.strong(lang.t(
-                            "Smart Audio Tools (Selected Clip)",
-                            "Умное аудио (выбранный клип)",
-                        ));
-                        ui.add_space(4.0);
-                        let audio_target = resolve_selected_audio_target(project, primary_selected);
-                        if audio_target.is_none() {
-                            ui.weak(lang.t(
-                                "Select a clip with audio on the timeline to run loudness normalization or silence removal.",
-                                "Выберите клип со звуком на таймлайне для нормализации громкости или удаления тишины.",
-                            ));
-                        }
-                        ui.add_enabled_ui(!audio_running && audio_target.is_some(), |ui| {
-                            egui::Grid::new("ai_smart_audio_grid")
-                                .num_columns(2)
-                                .spacing([10.0, 6.0])
-                                .show(ui, |ui| {
-                                    ui.label(lang.t("Target Loudness:", "Целевая громкость:"));
-                                    ui.horizontal(|ui| {
-                                        egui::ComboBox::from_id_salt("ai_lufs_target")
-                                            .selected_text(self.loudness_target.label(lang))
-                                            .width(200.0)
-                                            .show_ui(ui, |ui| {
-                                                for t in LoudnessTarget::ALL {
-                                                    ui.selectable_value(
-                                                        &mut self.loudness_target,
-                                                        t,
-                                                        t.label(lang),
-                                                    );
-                                                }
-                                            });
-                                        if ui
-                                            .button(lang.t(
-                                                "Auto-Normalize",
-                                                "Нормализовать",
-                                            ))
-                                            .clicked()
-                                        {
-                                            trigger_loudness = true;
-                                        }
-                                    });
-                                    ui.end_row();
-
-                                    ui.label(lang.t("Silence Threshold:", "Порог тишины:"));
-                                    ui.add(
-                                        egui::Slider::new(
-                                            &mut self.silence_cfg.threshold_db,
-                                            -60.0..=-10.0,
-                                        )
-                                        .suffix(" dB"),
-                                    );
-                                    ui.end_row();
-
-                                    ui.label(lang.t("Min Silence:", "Мин. пауза:"));
-                                    ui.add(
-                                        egui::Slider::new(
-                                            &mut self.silence_cfg.min_duration_secs,
-                                            0.1..=3.0,
-                                        )
-                                        .suffix(" s"),
-                                    );
-                                    ui.end_row();
-
-                                    ui.label(lang.t("Cut Padding:", "Отступ:"));
-                                    ui.add(
-                                        egui::Slider::new(
-                                            &mut self.silence_cfg.padding_secs,
-                                            0.0..=0.5,
-                                        )
-                                        .suffix(" s"),
-                                    );
-                                    ui.end_row();
                                 });
+                        });
+                        if self.tinyasr_model != prev_model {
+                            if let TinyAsrLanguage::Code(ref code) = self.tinyasr_lang
+                                && !self.tinyasr_model.languages().contains(&code.as_str())
+                            {
+                                self.tinyasr_lang = TinyAsrLanguage::Auto;
+                            }
+                            let found = find_tinyasr_model(self.tinyasr_model);
+                            let cur_trimmed = self.tinyasr_model_path.trim();
+                            let managed = !cur_trimmed.is_empty()
+                                && is_managed_tinyasr_path(Path::new(cur_trimmed));
+                            if cur_trimmed.is_empty() || managed {
+                                self.tinyasr_model_path = found
+                                    .as_ref()
+                                    .map(|p| p.to_string_lossy().into_owned())
+                                    .unwrap_or_default();
+                            }
+                            self.refresh_tinyasr_model_status();
+                        }
 
-                            ui.add_space(4.0);
-                            ui.horizontal_wrapped(|ui| {
-                                if audio_running {
-                                    ui.spinner();
-                                    ui.label(lang.t("Processing audio...", "Обработка аудио..."));
-                                    if ui.button(lang.t("Cancel", "Отмена")).clicked() {
-                                        self.audio_cancel_flag.store(true, Ordering::Release);
-                                    }
-                                } else {
-                                    if ui
-                                        .button(lang.t(
-                                            "Auto-Detect Silences",
-                                            "Найти паузы тишины",
-                                        ))
-                                        .clicked()
-                                    {
-                                        self.auto_cut_on_detect = false;
-                                        trigger_silence = true;
-                                    }
-                                    if ui
-                                        .button(lang.t(
-                                            "Auto-Cut Silences (1-Click)",
-                                            "Авто-вырезка пауз (1 клик)",
-                                        ))
-                                        .clicked()
-                                    {
-                                        self.auto_cut_on_detect = true;
-                                        trigger_silence = true;
-                                    }
-                                    if let Some((cid, ref intervals)) = self.detected_silences
-                                        && primary_selected == Some(cid)
-                                        && project.timeline.find_clip(cid).is_some()
-                                        && !intervals.is_empty()
-                                        && ui
-                                            .button(format!(
-                                                "{} ({})",
-                                                lang.t("Cut Silences", "Вырезать тишину"),
-                                                intervals.len()
-                                            ))
-                                            .clicked()
-                                    {
-                                        actions.push(AiDialogAction::CutSilences {
-                                            clip_id: cid,
-                                            intervals: intervals.clone(),
-                                        });
-                                        self.detected_silences = None;
-                                    }
+                        egui::ComboBox::from_id_salt("docked_tinyasr_lang")
+                            .selected_text(self.tinyasr_lang.label(lang))
+                            .width(combo_w)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut self.tinyasr_lang,
+                                    TinyAsrLanguage::Auto,
+                                    TinyAsrLanguage::Auto.label(lang),
+                                );
+                                for &code in self.tinyasr_model.languages() {
+                                    ui.selectable_value(
+                                        &mut self.tinyasr_lang,
+                                        TinyAsrLanguage::Code(code.to_string()),
+                                        language_code_label(code, lang),
+                                    );
                                 }
                             });
-                        });
 
-                        if let Some((_, stats)) = self.last_loudness {
-                            ui.small(format!(
-                                "LUFS: {:.1} | True Peak: {:.1} dBTP | Gain: {:+.1} dB",
+                        if !is_downloading && !self.cached_model_bundled {
+                            let dl_icon = if self.cached_model_ready {
+                                "↻"
+                            } else {
+                                "↓"
+                            };
+                            if ui
+                                .add_sized(
+                                    egui::vec2(22.0, 22.0),
+                                    egui::Button::new(egui::RichText::new(dl_icon).size(11.0))
+                                        .fill(theme::BG_ELEVATED)
+                                        .stroke(egui::Stroke::new(
+                                            1.0,
+                                            if self.cached_model_ready {
+                                                theme::BORDER_HAIRLINE
+                                            } else {
+                                                theme::ACCENT_AMBER
+                                            },
+                                        )),
+                                )
+                                .on_hover_text(if self.cached_model_ready {
+                                    lang.t("Re-download language pack", "Перескачать пакет модели")
+                                } else {
+                                    lang.t("Download TinyASR model", "Скачать модель TinyASR")
+                                })
+                                .clicked()
+                            {
+                                trigger_download = true;
+                            }
+                        }
+
+                        if ui
+                            .add_sized(
+                                egui::vec2(22.0, 22.0),
+                                egui::Button::new(egui::RichText::new("…").size(11.0))
+                                    .fill(if self.show_model_path_row {
+                                        theme::BG_ELEVATED
+                                    } else {
+                                        Color32::TRANSPARENT
+                                    })
+                                    .stroke(egui::Stroke::new(1.0, theme::BORDER_HAIRLINE)),
+                            )
+                            .on_hover_text(lang.t("Custom model file path", "Путь к файлу модели"))
+                            .clicked()
+                        {
+                            self.show_model_path_row = !self.show_model_path_row;
+                        }
+                    });
+
+                    if is_downloading {
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            let mb = self.download_progress_bytes.load(Ordering::Relaxed) as f64
+                                / (1024.0 * 1024.0);
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{} {mb:.1} {}",
+                                    lang.t("Downloading", "Загрузка"),
+                                    lang.t("MB", "МБ")
+                                ))
+                                .size(11.0)
+                                .color(theme::TEXT_MUTED),
+                            );
+                            if ui.small_button(lang.t("Cancel", "Отмена")).clicked() {
+                                trigger_cancel_download = true;
+                            }
+                        });
+                    } else if self.show_model_path_row || !self.cached_model_ready {
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            let path_w = (ui.available_width() - 88.0).max(80.0);
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.tinyasr_model_path)
+                                    .desired_width(path_w)
+                                    .hint_text(self.tinyasr_model.filename()),
+                            );
+                            if ui
+                                .small_button(lang.t("Auto", "Авто"))
+                                .on_hover_text(lang.t(
+                                    "Locate bundled or cached TinyASR model",
+                                    "Найти встроенную или скачанную модель TinyASR",
+                                ))
+                                .clicked()
+                            {
+                                self.tinyasr_model_path = find_tinyasr_model(self.tinyasr_model)
+                                    .map(|p| p.to_string_lossy().into_owned())
+                                    .unwrap_or_default();
+                                self.refresh_tinyasr_model_status();
+                            }
+                            if ui.small_button("...").clicked()
+                                && let Some(p) = rfd::FileDialog::new()
+                                    .add_filter("TinyASR Model", &["tzf", "gz"])
+                                    .pick_file()
+                            {
+                                self.tinyasr_model_path = p.to_string_lossy().into_owned();
+                                self.refresh_tinyasr_model_status();
+                            }
+                        });
+                    }
+                });
+
+                ui.add_space(6.0);
+
+                // Primary action button OR 3-step TinyASR pipeline progress bar (Figure 2)
+                if is_running {
+                    let (stage, pct) = self.tinyasr_progress.snapshot();
+                    draw_tinyasr_pipeline_bar(ui, stage, pct, lang);
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        let stage_lbl = match stage {
+                            TinyAsrProgress::STAGE_EXTRACT => {
+                                lang.t("Extracting audio...", "Извлечение аудио...")
+                            }
+                            TinyAsrProgress::STAGE_VAD => {
+                                lang.t("Running Silero VAD...", "Анализ речи (VAD)...")
+                            }
+                            _ => lang.t("Transcribing speech...", "Распознавание речи..."),
+                        };
+                        ui.label(
+                            egui::RichText::new(stage_lbl)
+                                .size(11.0)
+                                .color(theme::TEXT_MUTED),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new(lang.t("Cancel", "Отмена"))
+                                            .size(11.0)
+                                            .color(theme::ACCENT_VERMILION),
+                                    )
+                                    .fill(theme::BG_ELEVATED)
+                                    .stroke(egui::Stroke::new(1.0, theme::BORDER_HAIRLINE)),
+                                )
+                                .clicked()
+                            {
+                                trigger_cancel = true;
+                            }
+                        });
+                    });
+                } else {
+                    let can_run = !is_downloading;
+                    let btn = egui::Button::new(
+                        egui::RichText::new(lang.t(
+                            "Generate Subtitles (TinyASR)",
+                            "Сгенерировать субтитры (TinyASR)",
+                        ))
+                        .size(12.0)
+                        .strong()
+                        .color(if can_run {
+                            theme::BG_CANVAS
+                        } else {
+                            theme::TEXT_MUTED
+                        }),
+                    )
+                    .fill(if can_run {
+                        theme::ACCENT_AMBER
+                    } else {
+                        theme::BG_ELEVATED
+                    })
+                    .stroke(egui::Stroke::NONE)
+                    .corner_radius(egui::CornerRadius::same(3));
+
+                    if ui
+                        .add_enabled(can_run, btn)
+                        .on_hover_text(if self.cached_model_bundled {
+                            lang.t(
+                                "Built-in Telegram TinyASR (~46 MB RAM, offline SIMD CPU)",
+                                "Встроенный Telegram TinyASR (~46 МБ ОЗУ, оффлайн SIMD CPU)",
+                            )
+                        } else {
+                            lang.t(
+                                "Run local Telegram TinyASR on selected clip or earliest audio track",
+                                "Запустить локальный Telegram TinyASR для выбранного клипа или аудиодорожки",
+                            )
+                        })
+                        .clicked()
+                    {
+                        trigger_tinyasr = true;
+                    }
+                }
+            }
+
+            AiWorkbenchTab::SmartAudio => {
+                let audio_target = resolve_selected_audio_target(project, primary_selected);
+                if audio_target.is_none() {
+                    ui.label(
+                        egui::RichText::new(lang.t(
+                            "Select a clip with audio on the timeline.",
+                            "Выберите клип со звуком на таймлайне.",
+                        ))
+                        .size(11.0)
+                        .color(theme::TEXT_MUTED),
+                    );
+                    ui.add_space(4.0);
+                }
+
+                // Loudness normalization
+                ui.add_enabled_ui(!audio_running && audio_target.is_some(), |ui| {
+                    ui.horizontal(|ui| {
+                        egui::ComboBox::from_id_salt("docked_lufs_target")
+                            .selected_text(self.loudness_target.label(lang))
+                            .width((ui.available_width() - 96.0).max(100.0))
+                            .show_ui(ui, |ui| {
+                                for t in LoudnessTarget::ALL {
+                                    ui.selectable_value(
+                                        &mut self.loudness_target,
+                                        t,
+                                        t.label(lang),
+                                    );
+                                }
+                            });
+                        if ui.button(lang.t("Normalize", "Нормализ.")).clicked() {
+                            trigger_loudness = true;
+                        }
+                    });
+                    if let Some((_, stats)) = self.last_loudness {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "LUFS: {:.1} · Peak: {:.1} dBTP · {:+.1} dB",
                                 stats.integrated_lufs,
                                 stats.true_peak_dbtp,
                                 stats.suggested_gain_db
-                            ));
-                        }
+                            ))
+                            .size(11.0)
+                            .color(theme::TEXT_MUTED),
+                        );
+                    }
 
-                        ui.separator();
+                    ui.add_space(4.0);
+                    // Silence detection controls via tactile scrubbers
+                    theme::tactile_scrubber(
+                        ui,
+                        "smart_silence_thresh",
+                        lang.t("Threshold", "Порог тишины"),
+                        &mut self.silence_cfg.threshold_db,
+                        -60.0..=-10.0,
+                        -40.0,
+                        1,
+                        " dB",
+                    );
+                    theme::tactile_scrubber(
+                        ui,
+                        "smart_silence_min",
+                        lang.t("Min Silence", "Мин. пауза"),
+                        &mut self.silence_cfg.min_duration_secs,
+                        0.1..=3.0,
+                        0.5,
+                        2,
+                        " s",
+                    );
+                    theme::tactile_scrubber(
+                        ui,
+                        "smart_silence_pad",
+                        lang.t("Padding", "Отступ"),
+                        &mut self.silence_cfg.padding_secs,
+                        0.0..=0.5,
+                        0.08,
+                        2,
+                        " s",
+                    );
 
-                        // --- Telegram TinyASR Subtitles Section ---
-                        ui.strong(lang.t(
-                            "Auto Subtitles (Telegram TinyASR — built-in)",
-                            "Автосубтитры (Telegram TinyASR — встроен)",
-                        ));
-                        ui.add_space(4.0);
-                        ui.add_enabled_ui(!is_running, |ui| {
-                            egui::Grid::new("ai_tinyasr_grid")
-                                .num_columns(2)
-                                .spacing([10.0, 6.0])
-                                .show(ui, |ui| {
-                                    ui.label(lang.t("Language Pack:", "Языковой пакет:"));
-                                    ui.horizontal(|ui| {
-                                        let prev_model = self.tinyasr_model;
-                                        ui.add_enabled_ui(!is_downloading, |ui| {
-                                            egui::ComboBox::from_id_salt("ai_tinyasr_model")
-                                                .selected_text(self.tinyasr_model.label(lang))
-                                                .width(235.0)
-                                                .show_ui(ui, |ui| {
-                                                    for m in TinyAsrModel::ALL {
-                                                        ui.selectable_value(
-                                                            &mut self.tinyasr_model,
-                                                            m,
-                                                            m.label(lang),
-                                                        );
-                                                    }
-                                                });
-                                        });
-                                        if self.tinyasr_model != prev_model {
-                                            if let TinyAsrLanguage::Code(ref code) =
-                                                self.tinyasr_lang
-                                                && !self
-                                                    .tinyasr_model
-                                                    .languages()
-                                                    .contains(&code.as_str())
-                                            {
-                                                self.tinyasr_lang = TinyAsrLanguage::Auto;
-                                            }
-                                            let found = find_tinyasr_model(self.tinyasr_model);
-                                            let cur_trimmed = self.tinyasr_model_path.trim();
-                                            let managed = !cur_trimmed.is_empty()
-                                                && is_managed_tinyasr_path(Path::new(cur_trimmed));
-                                            if cur_trimmed.is_empty() || managed {
-                                                self.tinyasr_model_path = found
-                                                    .as_ref()
-                                                    .map(|p| p.to_string_lossy().into_owned())
-                                                    .unwrap_or_default();
-                                            }
-                                            self.refresh_tinyasr_model_status();
-                                        }
-                                        if is_downloading {
-                                            ui.spinner();
-                                            let mb = self
-                                                .download_progress_bytes
-                                                .load(Ordering::Relaxed)
-                                                as f64
-                                                / (1024.0 * 1024.0);
-                                            ui.label(format!(
-                                                "{mb:.1} {}",
-                                                lang.t("MB", "МБ")
-                                            ));
-                                            if ui.button(lang.t("Cancel", "Отмена")).clicked() {
-                                                trigger_cancel_download = true;
-                                            }
-                                        } else {
-                                            let cached_ready = self.cached_model_ready;
-                                            let bundled = self.cached_model_bundled;
-                                            if !bundled
-                                                && ui
-                                                    .button(if cached_ready {
-                                                        lang.t("Re-download", "Перескачать")
-                                                    } else {
-                                                        lang.t("Download Model", "Скачать модель")
-                                                    })
-                                                    .on_hover_text(tinyasr_model_download_url(
-                                                        self.tinyasr_model,
-                                                    ))
-                                                    .clicked()
-                                            {
-                                                trigger_download = true;
-                                            }
-                                            if cached_ready {
-                                                ui.colored_label(
-                                                    Color32::from_rgb(74, 222, 128),
-                                                    if bundled {
-                                                        lang.t("Bundled", "Встроено")
-                                                    } else {
-                                                        lang.t("Ready", "Готово")
-                                                    },
-                                                );
-                                            }
-                                        }
-                                    });
-                                    ui.end_row();
-
-                                    ui.label(lang.t("Language:", "Язык:"));
-                                    ui.horizontal(|ui| {
-                                        egui::ComboBox::from_id_salt("ai_tinyasr_lang")
-                                            .selected_text(self.tinyasr_lang.label(lang))
-                                            .width(185.0)
-                                            .show_ui(ui, |ui| {
-                                                ui.selectable_value(
-                                                    &mut self.tinyasr_lang,
-                                                    TinyAsrLanguage::Auto,
-                                                    TinyAsrLanguage::Auto.label(lang),
-                                                );
-                                                for &code in self.tinyasr_model.languages() {
-                                                    ui.selectable_value(
-                                                        &mut self.tinyasr_lang,
-                                                        TinyAsrLanguage::Code(code.to_string()),
-                                                        language_code_label(code, lang),
-                                                    );
-                                                }
-                                            });
-                                        ui.weak(lang.t(
-                                            "Built-in SIMD CPU engine (~46 MB RAM)",
-                                            "Встроенный SIMD CPU движок (~46 МБ ОЗУ)",
-                                        ));
-                                    });
-                                    ui.end_row();
-
-                                    ui.label(lang.t("Model File:", "Файл модели:"));
-                                    ui.add_enabled_ui(!is_downloading, |ui| {
-                                        ui.horizontal(|ui| {
-                                            ui.add(
-                                                egui::TextEdit::singleline(
-                                                    &mut self.tinyasr_model_path,
-                                                )
-                                                .desired_width(245.0)
-                                                .hint_text(self.tinyasr_model.filename()),
-                                            );
-                                            if ui
-                                                .button(lang.t("Auto", "Авто"))
-                                                .on_hover_text(lang.t(
-                                                    "Locate bundled or cached TinyASR model",
-                                                    "Найти встроенную или скачанную модель TinyASR",
-                                                ))
-                                                .clicked()
-                                            {
-                                                self.tinyasr_model_path =
-                                                    find_tinyasr_model(self.tinyasr_model)
-                                                        .map(|p| p.to_string_lossy().into_owned())
-                                                        .unwrap_or_default();
-                                                self.refresh_tinyasr_model_status();
-                                            }
-                                            if ui.button(lang.t("Browse...", "Обзор...")).clicked()
-                                                && let Some(p) = rfd::FileDialog::new()
-                                                    .add_filter("TinyASR Model", &["tzf", "gz"])
-                                                    .pick_file()
-                                            {
-                                                self.tinyasr_model_path =
-                                                    p.to_string_lossy().into_owned();
-                                                self.refresh_tinyasr_model_status();
-                                            }
-                                        });
-                                    });
-                                    ui.end_row();
-                                });
-                        });
-
-                        ui.add_space(4.0);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.weak(lang.t("Models:", "Модели:"));
-                            if ui
-                                .link(lang.t(
-                                    "Telegram TinyASR (GitHub)",
-                                    "Telegram TinyASR (GitHub)",
-                                ))
-                                .on_hover_text(TINYASR_REPO_URL)
-                                .clicked()
-                                && let Err(e) = open_url_in_browser(TINYASR_REPO_URL)
-                            {
-                                ui.ctx().copy_text(TINYASR_REPO_URL.to_string());
-                                self.last_error = Some(format!(
-                                    "{} ({e})",
-                                    lang.t(
-                                        "Could not open browser — link copied to clipboard",
-                                        "Не удалось открыть браузер — ссылка скопирована в буфер обмена"
-                                    )
-                                ));
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if audio_running {
+                            ui.spinner();
+                            ui.label(
+                                egui::RichText::new(lang.t("Processing...", "Обработка..."))
+                                    .size(11.0)
+                                    .color(theme::TEXT_MUTED),
+                            );
+                            if ui.small_button(lang.t("Cancel", "Отмена")).clicked() {
+                                self.audio_cancel_flag.store(true, Ordering::Release);
                             }
-                            ui.weak("|");
-                            if ui
-                                .link(lang.t(
-                                    "All 75 Languages (Hugging Face)",
-                                    "Все 75 языков (Hugging Face)",
-                                ))
-                                .on_hover_text(TINYASR_HF_URL)
-                                .clicked()
-                                && let Err(e) = open_url_in_browser(TINYASR_HF_URL)
-                            {
-                                ui.ctx().copy_text(TINYASR_HF_URL.to_string());
-                                self.last_error = Some(format!(
-                                    "{} ({e})",
-                                    lang.t(
-                                        "Could not open browser — link copied to clipboard",
-                                        "Не удалось открыть браузер — ссылка скопирована в буфер обмена"
-                                    )
-                                ));
-                            }
-                        });
-
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            if is_running {
-                                ui.spinner();
-                                ui.label(lang.t("Transcribing...", "Распознавание..."));
-                                if ui.button(lang.t("Cancel", "Отмена")).clicked() {
-                                    trigger_cancel = true;
-                                }
-                            } else if ui
-                                .add_enabled(
-                                    !is_downloading,
-                                    egui::Button::new(lang.t(
-                                        "Generate Subtitles (TinyASR)",
-                                        "Сгенерировать субтитры (TinyASR)",
-                                    )),
-                                )
-                                .clicked()
-                            {
-                                trigger_tinyasr = true;
-                            }
-                        });
-
-                        if let Some(err) = &self.last_error {
-                            ui.add_space(4.0);
-                            ui.colored_label(Color32::from_rgb(248, 113, 113), err);
-                        } else if let Some(st) = &self.last_status {
-                            ui.add_space(4.0);
-                            ui.colored_label(Color32::from_rgb(56, 189, 248), st);
-                        }
-
-                        ui.separator();
-
-                        // --- Background Removal Preset Section ---
-                        // --- Vocal Removal (FFmpeg Center-Cut + MDX-Net ONNX) ---
-                        ui.strong(lang.t(
-                            "Vocal Removal (Voice Remover)",
-                            "Удаление голоса из аудио",
-                        ));
-                        ui.add_space(4.0);
-                        let vocal_downloading = self.is_downloading_vocal_model();
-                        let audio_busy_now = self.is_audio_running();
-                        egui::Grid::new("ai_vocal_grid")
-                            .num_columns(2)
-                            .spacing([10.0, 6.0])
-                            .show(ui, |ui| {
-                                ui.label(lang.t("Method:", "Метод:"));
-                                egui::ComboBox::from_id_salt("ai_vocal_mode")
-                                    .selected_text(self.vocal_mode.label(lang))
-                                    .width(280.0)
-                                    .show_ui(ui, |ui| {
-                                        for m in VocalRemovalMode::ALL {
-                                            ui.selectable_value(
-                                                &mut self.vocal_mode,
-                                                m,
-                                                m.label(lang),
-                                            );
-                                        }
-                                    });
-                                ui.end_row();
-
-                                ui.label(lang.t("Output:", "Результат:"));
-                                egui::ComboBox::from_id_salt("ai_vocal_target")
-                                    .selected_text(self.vocal_stem_target.label(lang))
-                                    .width(280.0)
-                                    .show_ui(ui, |ui| {
-                                        for t in VocalStemTarget::ALL {
-                                            ui.selectable_value(
-                                                &mut self.vocal_stem_target,
-                                                t,
-                                                t.label(lang),
-                                            );
-                                        }
-                                    });
-                                ui.end_row();
-
-                                if self.vocal_mode == VocalRemovalMode::MdxNetOnnx {
-                                    ui.label("audio-separator:");
-                                    ui.horizontal(|ui| {
-                                        ui.add(
-                                            egui::TextEdit::singleline(&mut self.vocal_cli_path)
-                                                .desired_width(220.0)
-                                                .hint_text("audio-separator"),
-                                        );
-                                        if ui.button(lang.t("Auto", "Авто")).clicked() {
-                                            self.vocal_cli_path = detect_audio_separator_binary();
-                                        }
-                                        if ui.button(lang.t("Browse...", "Обзор...")).clicked()
-                                            && let Some(p) = rfd::FileDialog::new()
-                                                .add_filter("Executable", &["exe", "cmd", "bat", "bin"])
-                                                .pick_file()
-                                        {
-                                            self.vocal_cli_path =
-                                                p.to_string_lossy().into_owned();
-                                        }
-                                    });
-                                    ui.end_row();
-
-                                    ui.label(lang.t("ONNX Model:", "ONNX-модель:"));
-                                    ui.horizontal(|ui| {
-                                        ui.add_enabled_ui(!vocal_downloading, |ui| {
-                                            ui.add(
-                                                egui::TextEdit::singleline(
-                                                    &mut self.vocal_model_path,
-                                                )
-                                                .desired_width(220.0)
-                                                .hint_text(mdx_vocal_model_filename()),
-                                            );
-                                            if ui.button(lang.t("Browse...", "Обзор...")).clicked()
-                                                && let Some(p) = rfd::FileDialog::new()
-                                                    .add_filter("ONNX Model", &["onnx"])
-                                                    .pick_file()
-                                            {
-                                                self.vocal_model_path =
-                                                    p.to_string_lossy().into_owned();
-                                            }
-                                        });
-                                        if vocal_downloading {
-                                            let mb = self
-                                                .vocal_download_progress_bytes
-                                                .load(Ordering::Relaxed)
-                                                as f64
-                                                / (1024.0 * 1024.0);
-                                            ui.label(format!(
-                                                "{mb:.1} {}",
-                                                lang.t("MB", "МБ")
-                                            ));
-                                            if ui.button(lang.t("Cancel", "Отмена")).clicked() {
-                                                trigger_cancel_vocal_download = true;
-                                            }
-                                        } else if ui
-                                            .button(if self.cached_vocal_model_ready {
-                                                lang.t("Re-download", "Перескачать")
-                                            } else {
-                                                lang.t("Download", "Скачать")
-                                            })
-                                            .on_hover_text(mdx_vocal_model_download_url())
-                                            .clicked()
-                                        {
-                                            trigger_vocal_download = true;
-                                        }
-                                    });
-                                    ui.end_row();
-                                }
-                            });
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            if ui
-                                .add_enabled(
-                                    !audio_busy_now,
-                                    egui::Button::new(lang.t(
-                                        "Remove Vocals",
-                                        "Удалить голос",
-                                    )),
-                                )
-                                .clicked()
-                            {
-                                trigger_vocal_remove = true;
+                        } else {
+                            if ui.button(lang.t("Detect", "Найти паузы")).clicked() {
+                                self.auto_cut_on_detect = false;
+                                trigger_silence = true;
                             }
                             if ui
-                                .add_enabled(
-                                    !audio_busy_now,
-                                    egui::Button::new(lang.t(
-                                        "Denoise (FFmpeg)",
-                                        "Шумоподавление (FFmpeg)",
-                                    )),
-                                )
-                                .on_hover_text(
-                                    "highpass=f=80,afftdn=nf=-25 -> *_denoised.wav",
-                                )
+                                .button(lang.t("Auto-Cut (1-Click)", "Авто-вырезка"))
                                 .clicked()
                             {
-                                trigger_denoise = true;
+                                self.auto_cut_on_detect = true;
+                                trigger_silence = true;
                             }
-                            if self.vocal_mode == VocalRemovalMode::FfmpegCenterCut {
-                                ui.weak(lang.t(
-                                    "Instant stereo L-R fallback (no model needed).",
-                                    "Мгновенный стерео L-R fallback (без модели).",
-                                ));
-                            } else {
-                                ui.weak(lang.t(
-                                    "Requires audio-separator CLI + ONNX model.",
-                                    "Требуется audio-separator CLI и ONNX-модель.",
-                                ));
-                            }
-                        });
-                        if let Some(out_path) = self.last_vocal_output.clone() {
-                            ui.horizontal(|ui| {
-                                ui.small(format!(
-                                    "{}: {}",
-                                    lang.t("Saved", "Сохранено"),
-                                    out_path.display()
-                                ));
-                                if ui
-                                    .small_button(lang.t("Import", "Импортировать"))
-                                    .on_hover_text(lang.t(
-                                        "Import processed audio file into project",
-                                        "Импортировать обработанный аудиофайл в проект",
+                            if let Some((cid, ref intervals)) = self.detected_silences
+                                && primary_selected == Some(cid)
+                                && project.timeline.find_clip(cid).is_some()
+                                && !intervals.is_empty()
+                                && ui
+                                    .button(format!(
+                                        "{} ({})",
+                                        lang.t("Cut", "Вырезать"),
+                                        intervals.len()
                                     ))
                                     .clicked()
-                                {
-                                    actions.push(AiDialogAction::ImportAudioFile(out_path));
-                                }
-                            });
-                        }
-
-                        ui.separator();
-
-                        ui.strong(lang.t(
-                            "Background Removal (Preview / Coming Soon)",
-                            "Удаление фона (скоро)",
-                        ));
-                        ui.add_space(4.0);
-                        egui::Grid::new("ai_bg_grid")
-                            .num_columns(2)
-                            .spacing([10.0, 6.0])
-                            .show(ui, |ui| {
-                                ui.label(lang.t("Model Preset:", "Пресет модели:"));
-                                egui::ComboBox::from_id_salt("ai_bg_model")
-                                    .selected_text(self.bg_model.label(lang))
-                                    .width(260.0)
-                                    .show_ui(ui, |ui| {
-                                        for m in BgRemovalModel::ALL {
-                                            ui.selectable_value(
-                                                &mut self.bg_model,
-                                                m,
-                                                m.label(lang),
-                                            );
-                                        }
-                                    });
-                                ui.end_row();
-
-                                if self.bg_model != BgRemovalModel::None {
-                                    ui.label(lang.t("ONNX / CLI Path:", "Путь ONNX / CLI:"));
-                                    ui.horizontal(|ui| {
-                                        ui.add(
-                                            egui::TextEdit::singleline(&mut self.bg_model_path)
-                                                .desired_width(270.0)
-                                                .hint_text(lang.t(
-                                                    "Path to .onnx model or CLI runner",
-                                                    "Путь к .onnx модели или CLI",
-                                                )),
-                                        );
-                                        if ui.button(lang.t("Browse...", "Обзор...")).clicked()
-                                            && let Some(p) = rfd::FileDialog::new()
-                                                .add_filter(
-                                                    "ONNX / Executable",
-                                                    &["onnx", "exe", "bin"],
-                                                )
-                                                .pick_file()
-                                        {
-                                            self.bg_model_path =
-                                                p.to_string_lossy().into_owned();
-                                        }
-                                    });
-                                    ui.end_row();
-                                }
-                            });
-
-                        ui.separator();
-
-                        if !self.draft_chapters_text.is_empty() {
-                            ui.horizontal(|ui| {
-                                ui.strong(lang.t("Draft Chapters", "Черновик глав"));
-                                if ui.small_button(lang.t("Copy", "Копировать")).clicked() {
-                                    ctx.copy_text(self.draft_chapters_text.clone());
-                                }
-                                if ui.small_button("x").clicked() {
-                                    self.draft_chapters_text.clear();
-                                }
-                            });
-                            ui.add(
-                                egui::TextEdit::multiline(&mut self.draft_chapters_text)
-                                    .desired_rows(4)
-                                    .desired_width(f32::INFINITY),
-                            );
-                            ui.add_space(4.0);
-                        }
-
-                        // --- Subtitles Import / Export & List ---
-                        ui.horizontal(|ui| {
-                            ui.strong(format!(
-                                "{} ({})",
-                                lang.t("Project Subtitles", "Субтитры проекта"),
-                                project.timeline.captions.len()
-                            ));
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui
-                                        .add_enabled(
-                                            !project.timeline.captions.is_empty(),
-                                            egui::Button::new(lang.t("Chapters", "Главы")),
-                                        )
-                                        .on_hover_text(lang.t(
-                                            "Draft timestamped chapters from subtitles",
-                                            "Сформировать черновик глав из субтитров",
-                                        ))
-                                        .clicked()
-                                    {
-                                        let ch = draft_chapters_from_captions(
-                                            &project.timeline.captions,
-                                            2.0,
-                                            10.0,
-                                        );
-                                        self.draft_chapters_text = ch
-                                            .into_iter()
-                                            .map(|(t, title)| {
-                                                format!("{} {title}", format_chapter_timestamp(t))
-                                            })
-                                            .collect::<Vec<_>>()
-                                            .join("\n");
-                                    }
-                                    let captions_locked = project.timeline.captions_locked;
-                                    if ui
-                                        .add_enabled(
-                                            !project.timeline.captions.is_empty()
-                                                && !captions_locked,
-                                            egui::Button::new(lang.t("Clear", "Очистить")),
-                                        )
-                                        .on_disabled_hover_text(if captions_locked {
-                                            lang.t(
-                                                "Captions track is locked",
-                                                "Дорожка субтитров заблокирована",
-                                            )
-                                        } else {
-                                            ""
-                                        })
-                                        .clicked()
-                                    {
-                                        let msg = lang
-                                            .t("Subtitles cleared", "Субтитры очищены")
-                                            .to_string();
-                                        self.last_error = None;
-                                        self.last_status = Some(msg.clone());
-                                        actions.push(AiDialogAction::ReplaceCaptions(Vec::new()));
-                                        actions.push(AiDialogAction::Status(msg));
-                                    }
-                                    if ui
-                                        .add_enabled(
-                                            !project.timeline.captions.is_empty(),
-                                            egui::Button::new(lang.t("Export VTT", "Экспорт VTT")),
-                                        )
-                                        .clicked()
-                                        && let Some(path) = rfd::FileDialog::new()
-                                            .add_filter("WebVTT", &["vtt"])
-                                            .set_file_name("subtitles.vtt")
-                                            .save_file()
-                                    {
-                                        let vtt = format_vtt(&project.timeline.captions);
-                                        match std::fs::write(&path, vtt) {
-                                            Ok(()) => {
-                                                let msg = format!(
-                                                    "{}: {}",
-                                                    lang.t("Exported VTT", "Экспортирован VTT"),
-                                                    path.display()
-                                                );
-                                                self.last_error = None;
-                                                self.last_status = Some(msg.clone());
-                                                actions.push(AiDialogAction::Status(msg));
-                                            }
-                                            Err(e) => {
-                                                self.last_error = Some(format!(
-                                                    "{}: {e}",
-                                                    lang.t("Export failed", "Ошибка экспорта")
-                                                ));
-                                            }
-                                        }
-                                    }
-                                    if ui
-                                        .add_enabled(
-                                            !project.timeline.captions.is_empty(),
-                                            egui::Button::new(lang.t("Export SRT", "Экспорт SRT")),
-                                        )
-                                        .clicked()
-                                        && let Some(path) = rfd::FileDialog::new()
-                                            .add_filter("SubRip SRT", &["srt"])
-                                            .set_file_name("subtitles.srt")
-                                            .save_file()
-                                    {
-                                        let srt = format_srt(&project.timeline.captions);
-                                        match std::fs::write(&path, srt) {
-                                            Ok(()) => {
-                                                let msg = format!(
-                                                    "{}: {}",
-                                                    lang.t("Exported SRT", "Экспортирован SRT"),
-                                                    path.display()
-                                                );
-                                                self.last_error = None;
-                                                self.last_status = Some(msg.clone());
-                                                actions.push(AiDialogAction::Status(msg));
-                                            }
-                                            Err(e) => {
-                                                self.last_error = Some(format!(
-                                                    "{}: {e}",
-                                                    lang.t("Export failed", "Ошибка экспорта")
-                                                ));
-                                            }
-                                        }
-                                    }
-                                    if ui
-                                        .add_enabled(
-                                            !captions_locked,
-                                            egui::Button::new(
-                                                lang.t("Import SRT/VTT", "Импорт SRT/VTT"),
-                                            ),
-                                        )
-                                        .on_disabled_hover_text(lang.t(
-                                            "Captions track is locked",
-                                            "Дорожка субтитров заблокирована",
-                                        ))
-                                        .clicked()
-                                        && let Some(path) = rfd::FileDialog::new()
-                                            .add_filter("Subtitles", &["srt", "vtt"])
-                                            .pick_file()
-                                    {
-                                        match std::fs::read_to_string(&path) {
-                                            Ok(content) => {
-                                                let is_vtt = is_webvtt_content(&content)
-                                                    || path
-                                                        .extension()
-                                                        .and_then(|e| e.to_str())
-                                                        .is_some_and(|e| {
-                                                            e.eq_ignore_ascii_case("vtt")
-                                                        });
-                                                let cues = if is_vtt {
-                                                    parse_vtt(&content)
-                                                } else {
-                                                    parse_srt(&content)
-                                                };
-                                                if cues.is_empty() {
-                                                    self.last_status = None;
-                                                    self.last_error = Some(
-                                                        lang.t(
-                                                            "No valid subtitle cues found in file. Existing subtitles were kept.",
-                                                            "В файле не найдено корректных субтитров. Текущие субтитры сохранены.",
-                                                        )
-                                                        .to_string(),
-                                                    );
-                                                } else {
-                                                    let msg = format!(
-                                                        "{}: {}",
-                                                        lang.t(
-                                                            "Imported cues",
-                                                            "Импортировано реплик"
-                                                        ),
-                                                        cues.len()
-                                                    );
-                                                    self.last_error = None;
-                                                    self.last_status = Some(msg.clone());
-                                                    actions.push(AiDialogAction::ReplaceCaptions(
-                                                        cues,
-                                                    ));
-                                                    actions.push(AiDialogAction::Status(msg));
-                                                }
-                                            }
-                                            Err(e) => {
-                                                self.last_error = Some(format!(
-                                                    "{}: {e}",
-                                                    lang.t(
-                                                        "Failed to read file",
-                                                        "Не удалось прочитать файл"
-                                                    )
-                                                ));
-                                            }
-                                        }
-                                    }
-                                },
-                            );
-                        });
-
-                        ui.add_space(4.0);
-                        if project.timeline.captions.is_empty() {
-                            ui.weak(lang.t(
-                                "No subtitles yet. Import an .srt/.vtt file or run TinyASR above.",
-                                "Субтитров пока нет. Импортируйте .srt/.vtt или запустите TinyASR выше.",
-                            ));
-                        } else {
-                            let fps = project.settings.fps;
-                            let captions_locked = project.timeline.captions_locked;
-                            egui::ScrollArea::vertical()
-                                .id_salt("ai_captions_list")
-                                .max_height(140.0)
-                                .show(ui, |ui| {
-                                    for (idx, cue) in project.timeline.captions.iter().enumerate() {
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                if ui
-                                                    .add_enabled(
-                                                        !captions_locked,
-                                                        egui::Button::new("x").small(),
-                                                    )
-                                                    .on_hover_text(lang.t(
-                                                        "Remove subtitle cue",
-                                                        "Удалить субтитр",
-                                                    ))
-                                                    .clicked()
-                                                {
-                                                    actions.push(AiDialogAction::RemoveCaption(
-                                                        cue.id,
-                                                    ));
-                                                }
-                                                ui.with_layout(
-                                                    egui::Layout::left_to_right(
-                                                        egui::Align::Center,
-                                                    ),
-                                                    |ui| {
-                                                        ui.monospace(format!(
-                                                            "{:>2}. {} - {}",
-                                                            idx + 1,
-                                                            cue.start.format_timecode(fps),
-                                                            cue.end.format_timecode(fps)
-                                                        ));
-                                                        let preview_text =
-                                                            cue.text.replace('\n', " ");
-                                                        ui.add(
-                                                            egui::Label::new(preview_text)
-                                                                .truncate(),
-                                                        )
-                                                        .on_hover_text(&cue.text);
-                                                    },
-                                                );
-                                            },
-                                        );
-                                    }
+                            {
+                                actions.push(AiDialogAction::CutSilences {
+                                    clip_id: cid,
+                                    intervals: intervals.clone(),
                                 });
+                                self.detected_silences = None;
+                            }
                         }
                     });
-            });
+                });
 
-        self.open = window_open;
+                ui.add_space(4.0);
+                ui.separator();
+                ui.add_space(2.0);
 
-        if self.help_open {
-            let mut help_open = self.help_open;
-            egui::Window::new(lang.t(
-                "AI Studio — Dependencies & Downloads",
-                "AI Studio — зависимости и ссылки",
-            ))
-            .open(&mut help_open)
-            .collapsible(false)
-            .resizable(true)
-            .default_width(560.0)
-            .anchor(egui::Align2::CENTER_CENTER, [24.0, 24.0])
-            .show(ctx, |ui| {
-                ui.set_min_width(480.0);
-                egui::ScrollArea::vertical()
-                    .max_height(520.0)
-                    .show(ui, |ui| {
-                        let mut refresh_deps = false;
-                        ui.horizontal(|ui| {
-                            ui.strong(lang.t("Dependency Status", "Статус зависимостей"));
-                            if ui.small_button(lang.t("Refresh", "Обновить")).clicked() {
-                                refresh_deps = true;
+                // Vocal Removal & Denoise
+                ui.horizontal(|ui| {
+                    let half = ((ui.available_width() - 6.0) * 0.5).max(80.0);
+                    egui::ComboBox::from_id_salt("docked_vocal_mode")
+                        .selected_text(match self.vocal_mode {
+                            VocalRemovalMode::FfmpegCenterCut => "FFmpeg L-R",
+                            VocalRemovalMode::MdxNetOnnx => "MDX-Net AI",
+                        })
+                        .width(half)
+                        .show_ui(ui, |ui| {
+                            for m in VocalRemovalMode::ALL {
+                                ui.selectable_value(&mut self.vocal_mode, m, m.label(lang));
                             }
                         });
-                        if refresh_deps || self.help_status_cache.is_none() {
-                            let model_trimmed = self.tinyasr_model_path.trim();
-                            let extra_dir = if !model_trimmed.is_empty() {
-                                Path::new(model_trimmed).parent()
-                            } else {
-                                None
-                            };
-                            self.help_status_cache = Some([
-                                !model_trimmed.is_empty() && Path::new(model_trimmed).is_file(),
-                                find_silero_vad(extra_dir).is_some(),
-                                find_tinylid(extra_dir).is_some(),
-                                command_exists_on_path("ffmpeg"),
-                                command_exists_on_path(self.vocal_cli_path.trim()),
-                                command_exists_on_path("curl"),
-                                !self.vocal_model_path.trim().is_empty()
-                                    && Path::new(self.vocal_model_path.trim()).is_file(),
-                            ]);
-                        }
-                        let st = self.help_status_cache.unwrap_or([false; 7]);
-                        let ok_color = egui::Color32::from_rgb(76, 175, 80);
-                        let miss_color = egui::Color32::from_rgb(229, 115, 115);
-                        egui::Grid::new("ai_help_status_grid")
-                            .num_columns(2)
-                            .spacing([12.0, 2.0])
-                            .show(ui, |ui| {
-                                ui.label("Telegram TinyASR");
-                                ui.colored_label(
-                                    ok_color,
-                                    lang.t("Built-in", "Встроен"),
-                                );
-                                ui.end_row();
-                                let checks: [(&str, bool); 7] = [
-                                    ("TinyASR model (.tzf.gz)", st[0]),
-                                    ("Silero VAD (silero_vad.onnx.gz)", st[1]),
-                                    ("TinyLID (tinylid.bin.gz)", st[2]),
-                                    ("ffmpeg", st[3]),
-                                    ("audio-separator", st[4]),
-                                    ("curl", st[5]),
-                                    ("MDX-Net model", st[6]),
-                                ];
-                                for (name, ok) in checks {
-                                    ui.label(name);
-                                    ui.colored_label(
-                                        if ok { ok_color } else { miss_color },
-                                        if ok {
-                                            lang.t("Found", "Найден")
-                                        } else {
-                                            lang.t("Missing", "Не найден")
-                                        },
-                                    );
-                                    ui.end_row();
-                                }
-                            });
-                        ui.separator();
+                    egui::ComboBox::from_id_salt("docked_vocal_target")
+                        .selected_text(match self.vocal_stem_target {
+                            VocalStemTarget::Instrumental => lang.t("No Vocals", "Без голоса"),
+                            VocalStemTarget::VocalsOnly => lang.t("Vocals Only", "Только голос"),
+                        })
+                        .width(half)
+                        .show_ui(ui, |ui| {
+                            for t in VocalStemTarget::ALL {
+                                ui.selectable_value(&mut self.vocal_stem_target, t, t.label(lang));
+                            }
+                        });
+                });
 
-                        ui.strong(lang.t(
-                            "1. Telegram TinyASR (Built-in Auto Subtitles)",
-                            "1. Telegram TinyASR (встроенные автосубтитры)",
-                        ));
-                        ui.small(lang.t(
-                            "Compiled directly into Kadr (Apache-2.0, zero external CLI required). The release .zip bundles EN/RU/UK + Silero VAD + TinyLID in models/tinyasr/.",
-                            "Встроен прямо в Kadr (Apache-2.0, внешний CLI не требуется). Релизный .zip включает EN/RU/UK + Silero VAD + TinyLID в папке models/tinyasr/.",
-                        ));
-                        ui.hyperlink_to(
-                            "GitHub: dkaraush/tinyasr",
-                            TINYASR_REPO_URL,
-                        );
-
-                        ui.separator();
-
-                        ui.strong(lang.t(
-                            "2. TinyASR Language Packs (75 Languages, ~30–38 MB each)",
-                            "2. Языковые пакеты TinyASR (75 языков, ~30–38 МБ каждый)",
-                        ));
-                        ui.hyperlink_to(
-                            lang.t(
-                                "Hugging Face repository (TelegramMessenger/TinyASR)",
-                                "Репозиторий Hugging Face (TelegramMessenger/TinyASR)",
-                            ),
-                            TINYASR_HF_URL,
-                        );
-                        for model in [
-                            TinyAsrModel::EnRuUk,
-                            TinyAsrModel::EnEsItPt,
-                            TinyAsrModel::FrDe,
-                            TinyAsrModel::KkKy,
-                            TinyAsrModel::Uz,
-                            TinyAsrModel::TrAz,
-                        ] {
-                            ui.hyperlink_to(
-                                model.label(lang),
-                                tinyasr_model_download_url(model),
+                if self.vocal_mode == VocalRemovalMode::MdxNetOnnx {
+                    ui.add_space(3.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        ui.add_enabled_ui(!vocal_downloading, |ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.vocal_model_path)
+                                    .desired_width((ui.available_width() - 78.0).max(70.0))
+                                    .hint_text(mdx_vocal_model_filename()),
                             );
+                        });
+                        if vocal_downloading {
+                            let mb = self.vocal_download_progress_bytes.load(Ordering::Relaxed)
+                                as f64
+                                / (1024.0 * 1024.0);
+                            ui.label(format!("{mb:.0}M"));
+                            if ui.small_button("×").clicked() {
+                                trigger_cancel_vocal_download = true;
+                            }
+                        } else if ui
+                            .small_button(if self.cached_vocal_model_ready {
+                                "↻"
+                            } else {
+                                lang.t("Download", "Скачать")
+                            })
+                            .on_hover_text(mdx_vocal_model_download_url())
+                            .clicked()
+                        {
+                            trigger_vocal_download = true;
                         }
-
-                        ui.separator();
-
-                        ui.strong(lang.t(
-                            "3. FFmpeg (Audio Extraction & Center-Cut Vocal Removal)",
-                            "3. FFmpeg (извлечение аудио и удаление голоса Center-Cut)",
-                        ));
-                        ui.hyperlink_to(
-                            lang.t("Official FFmpeg downloads", "Официальный сайт FFmpeg"),
-                            "https://ffmpeg.org/download.html",
-                        );
-                        ui.hyperlink_to(
-                            lang.t(
-                                "Windows builds (Gyan.dev)",
-                                "Сборки для Windows (Gyan.dev)",
-                            ),
-                            "https://www.gyan.dev/ffmpeg/builds/",
-                        );
-
-                        ui.separator();
-
-                        ui.strong(lang.t(
-                            "4. audio-separator CLI (AI Vocal Removal)",
-                            "4. audio-separator CLI (AI-удаление голоса)",
-                        ));
-                        ui.hyperlink_to(
-                            "GitHub: nomadkaraoke/python-audio-separator",
-                            "https://github.com/nomadkaraoke/python-audio-separator",
-                        );
-                        ui.small(lang.t(
-                            "Install: pip install \"audio-separator[cpu]\" (or [dml] for DirectML on Windows)",
-                            "Установка: pip install \"audio-separator[cpu]\" (или [dml] для DirectML на Windows)",
-                        ));
-
-                        ui.separator();
-
-                        ui.strong(lang.t(
-                            "5. MDX-Net ONNX Model (~67 MB, AI Vocal Removal)",
-                            "5. Модель MDX-Net ONNX (~67 МБ, AI-удаление голоса)",
-                        ));
-                        ui.hyperlink_to(
-                            mdx_vocal_model_filename(),
-                            mdx_vocal_model_download_url(),
-                        );
-                        ui.hyperlink_to(
-                            lang.t(
-                                "Hugging Face repository (seanghay/uvr_models)",
-                                "Репозиторий Hugging Face (seanghay/uvr_models)",
-                            ),
-                            "https://huggingface.co/seanghay/uvr_models/tree/main",
-                        );
-
-                        ui.separator();
-
-                        ui.strong(lang.t(
-                            "6. System Utilities (Background Downloads)",
-                            "6. Системные утилиты (фоновые загрузки)",
-                        ));
-                        ui.hyperlink_to(
-                            lang.t(
-                                "curl (built into Windows 10/11, macOS, Linux)",
-                                "curl (встроен в Windows 10/11, macOS, Linux)",
-                            ),
-                            "https://curl.se/download.html",
-                        );
                     });
-            });
-            self.help_open = help_open;
+                }
+
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(
+                            !audio_running,
+                            egui::Button::new(lang.t("Remove Vocals", "Удалить голос")),
+                        )
+                        .clicked()
+                    {
+                        trigger_vocal_remove = true;
+                    }
+                    if ui
+                        .add_enabled(
+                            !audio_running,
+                            egui::Button::new(lang.t("Denoise", "Шумодав")),
+                        )
+                        .on_hover_text("FFmpeg highpass + afftdn")
+                        .clicked()
+                    {
+                        trigger_denoise = true;
+                    }
+                    if let Some(out_path) = self.last_vocal_output.clone()
+                        && ui
+                            .small_button(lang.t("Import", "Импорт"))
+                            .on_hover_text(out_path.display().to_string())
+                            .clicked()
+                    {
+                        actions.push(AiDialogAction::ImportAudioFile(out_path));
+                    }
+                });
+            }
+        }
+
+        if let Some(err) = &self.last_error {
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(err)
+                    .size(11.0)
+                    .color(theme::ACCENT_VERMILION),
+            );
+        } else if let Some(st) = &self.last_status
+            && !is_running
+        {
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(st)
+                    .size(11.0)
+                    .color(theme::ACCENT_AUDIO),
+            );
         }
 
         if trigger_cancel {
@@ -2349,8 +1783,210 @@ impl AiDialogState {
                 }
             }
         }
+    }
 
-        actions
+    /// Shows the optional Dependencies & Downloads help dialog when `self.help_open` is true.
+    pub fn show_help_window(&mut self, ctx: &egui::Context, lang: Language) {
+        if !self.help_open {
+            return;
+        }
+        let mut help_open = self.help_open;
+        egui::Window::new(lang.t(
+            "AI Studio — Dependencies & Downloads",
+            "AI Studio — зависимости и ссылки",
+        ))
+        .open(&mut help_open)
+        .collapsible(false)
+        .resizable(true)
+        .default_width(540.0)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            ui.set_min_width(460.0);
+            egui::ScrollArea::vertical()
+                .max_height(500.0)
+                .show(ui, |ui| {
+                    let mut refresh_deps = false;
+                    ui.horizontal(|ui| {
+                        ui.strong(lang.t("Dependency Status", "Статус зависимостей"));
+                        if ui.small_button(lang.t("Refresh", "Обновить")).clicked() {
+                            refresh_deps = true;
+                        }
+                    });
+                    if refresh_deps || self.help_status_cache.is_none() {
+                        let model_trimmed = self.tinyasr_model_path.trim();
+                        let extra_dir = if !model_trimmed.is_empty() {
+                            Path::new(model_trimmed).parent()
+                        } else {
+                            None
+                        };
+                        self.help_status_cache = Some([
+                            !model_trimmed.is_empty() && Path::new(model_trimmed).is_file(),
+                            find_silero_vad(extra_dir).is_some(),
+                            find_tinylid(extra_dir).is_some(),
+                            command_exists_on_path("ffmpeg"),
+                            command_exists_on_path(self.vocal_cli_path.trim()),
+                            command_exists_on_path("curl"),
+                            !self.vocal_model_path.trim().is_empty()
+                                && Path::new(self.vocal_model_path.trim()).is_file(),
+                        ]);
+                    }
+                    let st = self.help_status_cache.unwrap_or([false; 7]);
+                    let ok_color = theme::ACCENT_AUDIO;
+                    let miss_color = theme::ACCENT_VERMILION;
+                    egui::Grid::new("ai_help_status_grid")
+                        .num_columns(2)
+                        .spacing([12.0, 2.0])
+                        .show(ui, |ui| {
+                            ui.label("Telegram TinyASR");
+                            ui.colored_label(ok_color, lang.t("Built-in", "Встроен"));
+                            ui.end_row();
+                            let checks: [(&str, bool); 7] = [
+                                ("TinyASR model (.tzf.gz)", st[0]),
+                                ("Silero VAD (silero_vad.onnx.gz)", st[1]),
+                                ("TinyLID (tinylid.bin.gz)", st[2]),
+                                ("ffmpeg", st[3]),
+                                ("audio-separator", st[4]),
+                                ("curl", st[5]),
+                                ("MDX-Net model", st[6]),
+                            ];
+                            for (name, ok) in checks {
+                                ui.label(name);
+                                ui.colored_label(
+                                    if ok { ok_color } else { miss_color },
+                                    if ok {
+                                        lang.t("Found", "Найден")
+                                    } else {
+                                        lang.t("Missing", "Не найден")
+                                    },
+                                );
+                                ui.end_row();
+                            }
+                        });
+                    ui.separator();
+
+                    ui.strong(lang.t(
+                        "1. Telegram TinyASR (Built-in Auto Subtitles)",
+                        "1. Telegram TinyASR (встроенные автосубтитры)",
+                    ));
+                    ui.small(lang.t(
+                        "Compiled directly into Kadr (Apache-2.0, zero external CLI required). The release .zip bundles EN/RU/UK + Silero VAD + TinyLID in models/tinyasr/.",
+                        "Встроен прямо в Kadr (Apache-2.0, внешний CLI не требуется). Релизный .zip включает EN/RU/UK + Silero VAD + TinyLID в папке models/tinyasr/.",
+                    ));
+                    ui.hyperlink_to("GitHub: dkaraush/tinyasr", TINYASR_REPO_URL);
+                    ui.hyperlink_to("Hugging Face: TelegramMessenger/TinyASR", TINYASR_HF_URL);
+                    ui.separator();
+
+                    ui.strong(lang.t(
+                        "2. FFmpeg & Audio-Separator (Smart Audio)",
+                        "2. FFmpeg и Audio-Separator (Умный звук)",
+                    ));
+                    ui.hyperlink_to("FFmpeg", "https://ffmpeg.org/download.html");
+                    ui.hyperlink_to(
+                        "python-audio-separator",
+                        "https://github.com/nomadkaraoke/python-audio-separator",
+                    );
+                    ui.hyperlink_to(mdx_vocal_model_filename(), mdx_vocal_model_download_url());
+                });
+        });
+        self.help_open = help_open;
+    }
+}
+
+fn short_model_label(model: TinyAsrModel) -> &'static str {
+    match model {
+        TinyAsrModel::EnRuUk => "EN/RU/UK",
+        TinyAsrModel::EnEsItPt => "EN/ES/IT/PT",
+        TinyAsrModel::FrDe => "FR/DE",
+        TinyAsrModel::KkKy => "KK/KY",
+        TinyAsrModel::Uz => "UZ",
+        TinyAsrModel::TrAz => "TR/AZ",
+        TinyAsrModel::PlCsSk => "PL/CS/SK",
+        TinyAsrModel::BgSrHrBsSlMk => "BG/SR/HR/SL",
+        TinyAsrModel::NlSvNoDaIsAf => "NL/SV/NO/DA",
+        TinyAsrModel::Be => "BE",
+        TinyAsrModel::KaHy => "KA/HY",
+        TinyAsrModel::Zh => "ZH",
+        TinyAsrModel::Ja => "JA",
+        TinyAsrModel::Ko => "KO",
+        TinyAsrModel::Ar => "AR",
+        TinyAsrModel::HiMrUr => "HI/MR/UR",
+        TinyAsrModel::Vi => "VI",
+        TinyAsrModel::IdMs => "ID/MS",
+    }
+}
+
+/// Visual 3-stage pipeline progress bar (`Extract Audio` -> `VAD` -> `Transcribe %`) matching Figure 2.
+fn draw_tinyasr_pipeline_bar(ui: &mut egui::Ui, stage: u8, pct: u8, lang: Language) {
+    let total_w = ui.available_width().max(180.0);
+    let h = 24.0;
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(total_w, h), egui::Sense::hover());
+    let painter = ui.painter();
+
+    painter.rect(
+        rect,
+        egui::CornerRadius::same(3),
+        theme::BG_ELEVATED,
+        egui::Stroke::new(1.0, theme::BORDER_HAIRLINE),
+        egui::StrokeKind::Inside,
+    );
+
+    let step_w = rect.width() / 3.0;
+    let transcribe_lbl = format!("{} {pct}%", lang.t("Transcribe", "Распозн."));
+    let steps: [(u8, &str); 3] = [
+        (
+            TinyAsrProgress::STAGE_EXTRACT,
+            lang.t("1. Extract", "1. Аудио"),
+        ),
+        (TinyAsrProgress::STAGE_VAD, "2. VAD"),
+        (TinyAsrProgress::STAGE_TRANSCRIBE, &transcribe_lbl),
+    ];
+
+    for (idx, (step_stage, label)) in steps.iter().enumerate() {
+        let x0 = rect.left() + idx as f32 * step_w;
+        let x1 = if idx == 2 { rect.right() } else { x0 + step_w };
+        let cell =
+            egui::Rect::from_min_max(egui::pos2(x0, rect.top()), egui::pos2(x1, rect.bottom()));
+
+        let fill_frac = if stage > *step_stage {
+            1.0
+        } else if stage == *step_stage {
+            (f32::from(pct) / 100.0).clamp(0.12, 1.0)
+        } else {
+            0.0
+        };
+
+        if fill_frac > 0.0 {
+            let fill_rect = egui::Rect::from_min_max(
+                cell.min,
+                egui::pos2(cell.left() + cell.width() * fill_frac, cell.bottom()),
+            );
+            let fill_col = if stage > *step_stage {
+                theme::ACCENT_AUDIO.gamma_multiply(0.35)
+            } else {
+                theme::ACCENT_AMBER.gamma_multiply(0.32)
+            };
+            painter.rect_filled(fill_rect, egui::CornerRadius::ZERO, fill_col);
+        }
+
+        if idx > 0 {
+            painter.line_segment(
+                [egui::pos2(x0, rect.top()), egui::pos2(x0, rect.bottom())],
+                egui::Stroke::new(1.0, theme::BORDER_HAIRLINE),
+            );
+        }
+
+        let txt_col = if stage >= *step_stage {
+            theme::TEXT_PRIMARY
+        } else {
+            theme::TEXT_MUTED
+        };
+        painter.text(
+            cell.center(),
+            egui::Align2::CENTER_CENTER,
+            *label,
+            egui::FontId::proportional(11.0),
+            txt_col,
+        );
     }
 }
 
@@ -2563,36 +2199,6 @@ fn resolve_source_media_path(
         }
     }
     project.media.assets.values().next().map(|a| a.path.clone())
-}
-
-fn open_url_in_browser(url: &str) -> Result<(), String> {
-    #[cfg(target_os = "windows")]
-    let mut cmd = {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let mut c = ProcessCommand::new("cmd");
-        c.args(["/C", "start", "", url])
-            .creation_flags(CREATE_NO_WINDOW);
-        c
-    };
-    #[cfg(target_os = "macos")]
-    let mut cmd = {
-        let mut c = ProcessCommand::new("open");
-        c.arg(url);
-        c
-    };
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let mut cmd = {
-        let mut c = ProcessCommand::new("xdg-open");
-        c.arg(url);
-        c
-    };
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map(|_| ())
-        .map_err(|e| e.to_string())
 }
 
 struct TempDirGuard(PathBuf);
@@ -3063,7 +2669,7 @@ pub fn denoised_output_path_for(media_path: &Path) -> PathBuf {
     parent.join(format!("{stem}_denoised.wav"))
 }
 
-fn format_chapter_timestamp(secs: f64) -> String {
+pub fn format_chapter_timestamp(secs: f64) -> String {
     let total = secs.max(0.0).floor() as u64;
     let h = total / 3600;
     let m = (total % 3600) / 60;

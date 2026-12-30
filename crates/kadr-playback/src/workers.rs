@@ -453,6 +453,9 @@ fn run_audio_feed_loop(shared: Arc<AudioSharedState>, mut prod: rtrb::Producer<f
         {
             continue;
         }
+        if shared.preview_muted.load(Ordering::Acquire) {
+            mix_buf.fill(0.0);
+        }
         if let Ok(mut chunk) = prod.write_chunk(AUDIO_FEED_BLOCK_FRAMES * 2) {
             let (s1, s2) = chunk.as_mut_slices();
             let n1 = s1.len();

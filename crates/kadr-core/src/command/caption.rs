@@ -1,5 +1,5 @@
 use super::{Command, EditError};
-use crate::captions::{CaptionCue, CaptionId, CaptionStyle};
+use crate::captions::{CaptionAppearance, CaptionCue, CaptionId, CaptionStyle, CaptionWord};
 use crate::project::Project;
 use crate::time::Time;
 use std::collections::HashSet;
@@ -303,17 +303,343 @@ impl Command for SetCaptionStyle {
     fn apply(&mut self, project: &mut Project) -> Result<(), EditError> {
         self.prev = Some(project.timeline.caption_style);
         project.timeline.caption_style = self.style;
+        project.timeline.caption_appearance.style = self.style;
         Ok(())
     }
 
     fn revert(&mut self, project: &mut Project) {
         if let Some(prev) = self.prev.take() {
             project.timeline.caption_style = prev;
+            project.timeline.caption_appearance.style = prev;
         }
     }
 
     fn label(&self) -> &str {
         "Set Caption Style"
+    }
+
+    fn is_captions_only(&self) -> bool {
+        true
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SetCaptionAppearance
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+pub struct SetCaptionAppearance {
+    appearance: CaptionAppearance,
+    prev: Option<(CaptionAppearance, CaptionStyle)>,
+}
+
+impl SetCaptionAppearance {
+    pub fn new(appearance: CaptionAppearance) -> Self {
+        Self {
+            appearance: appearance.sanitized(),
+            prev: None,
+        }
+    }
+}
+
+impl Command for SetCaptionAppearance {
+    fn apply(&mut self, project: &mut Project) -> Result<(), EditError> {
+        if project.timeline.caption_appearance == self.appearance
+            && project.timeline.caption_style == self.appearance.style
+        {
+            return Err(EditError::InvalidEdit("caption appearance unchanged"));
+        }
+        self.prev = Some((
+            project.timeline.caption_appearance,
+            project.timeline.caption_style,
+        ));
+        project.timeline.caption_appearance = self.appearance;
+        project.timeline.caption_style = self.appearance.style;
+        Ok(())
+    }
+
+    fn revert(&mut self, project: &mut Project) {
+        if let Some((prev_app, prev_style)) = self.prev.take() {
+            project.timeline.caption_appearance = prev_app;
+            project.timeline.caption_style = prev_style;
+        }
+    }
+
+    fn label(&self) -> &str {
+        "Set Caption Appearance"
+    }
+
+    fn is_captions_only(&self) -> bool {
+        true
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SplitCaption
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+pub struct SplitCaption {
+    pub id: CaptionId,
+    pub at: Time,
+    right_id: CaptionId,
+    prev_cue: Option<CaptionCue>,
+}
+
+impl SplitCaption {
+    pub fn new(id: CaptionId, at: Time) -> Self {
+        Self {
+            id,
+            at,
+            right_id: CaptionId::new(),
+            prev_cue: None,
+        }
+    }
+
+    pub fn right_id(&self) -> CaptionId {
+        self.right_id
+    }
+}
+
+impl Command for SplitCaption {
+    fn apply(&mut self, project: &mut Project) -> Result<(), EditError> {
+        ensure_captions_unlocked(project)?;
+        let Some(pos) = project
+            .timeline
+            .captions
+            .iter()
+            .position(|c| c.id == self.id)
+        else {
+            return Err(EditError::CaptionNotFound(self.id));
+        };
+        let orig = project.timeline.captions[pos].clone();
+        if self.at <= orig.start || self.at >= orig.end {
+            return Err(EditError::InvalidEdit(
+                "split point must be strictly inside caption bounds",
+            ));
+        }
+
+        let (left_text, right_text, left_words, right_words) = split_cue_contents(&orig, self.at);
+        let left = CaptionCue {
+            id: orig.id,
+            start: orig.start,
+            end: self.at,
+            text: left_text,
+            words: left_words,
+        };
+        let right = CaptionCue {
+            id: self.right_id,
+            start: self.at,
+            end: orig.end,
+            text: right_text,
+            words: right_words,
+        };
+
+        self.prev_cue = Some(orig);
+        project.timeline.captions[pos] = left;
+        project.timeline.captions.push(right);
+        sort_captions(&mut project.timeline.captions);
+        Ok(())
+    }
+
+    fn revert(&mut self, project: &mut Project) {
+        if let Some(orig) = self.prev_cue.take() {
+            project.timeline.captions.retain(|c| c.id != self.right_id);
+            if let Some(slot) = project
+                .timeline
+                .captions
+                .iter_mut()
+                .find(|c| c.id == orig.id)
+            {
+                *slot = orig;
+            } else {
+                project.timeline.captions.push(orig);
+            }
+            sort_captions(&mut project.timeline.captions);
+        }
+    }
+
+    fn label(&self) -> &str {
+        "Split Caption"
+    }
+
+    fn is_captions_only(&self) -> bool {
+        true
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+fn split_cue_contents(
+    cue: &CaptionCue,
+    at: Time,
+) -> (String, String, Vec<CaptionWord>, Vec<CaptionWord>) {
+    if !cue.words.is_empty() {
+        let mut left_words = Vec::new();
+        let mut right_words = Vec::new();
+        for w in &cue.words {
+            let mid = Time(w.start.0.saturating_add(w.end.0) / 2);
+            if mid < at {
+                let mut lw = w.clone();
+                lw.end = lw.end.min(at).max(lw.start);
+                left_words.push(lw);
+            } else {
+                let mut rw = w.clone();
+                rw.start = rw.start.max(at).min(rw.end);
+                right_words.push(rw);
+            }
+        }
+        if left_words.is_empty() && right_words.len() > 1 {
+            let mut moved = right_words.remove(0);
+            moved.start = cue.start;
+            moved.end = at;
+            left_words.push(moved);
+        } else if right_words.is_empty()
+            && left_words.len() > 1
+            && let Some(mut moved) = left_words.pop()
+        {
+            moved.start = at;
+            moved.end = cue.end;
+            right_words.push(moved);
+        }
+        if !left_words.is_empty() && !right_words.is_empty() {
+            let lt = left_words
+                .iter()
+                .map(|w| w.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let rt = right_words
+                .iter()
+                .map(|w| w.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            return (lt, rt, left_words, right_words);
+        }
+    }
+
+    let words: Vec<&str> = cue.text.split_whitespace().collect();
+    if words.len() >= 2 {
+        let total = cue.end.0.saturating_sub(cue.start.0).max(1);
+        let rel = at.0.saturating_sub(cue.start.0).clamp(0, total);
+        let frac = rel as f64 / total as f64;
+        let split_idx = ((words.len() as f64 * frac).round() as usize).clamp(1, words.len() - 1);
+        let lt = words[..split_idx].join(" ");
+        let rt = words[split_idx..].join(" ");
+        return (lt, rt, Vec::new(), Vec::new());
+    }
+
+    (cue.text.clone(), cue.text.clone(), Vec::new(), Vec::new())
+}
+
+// ---------------------------------------------------------------------------
+// MergeCaptions
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+pub struct MergeCaptions {
+    pub first_id: CaptionId,
+    pub second_id: CaptionId,
+    prev: Option<(CaptionCue, CaptionCue)>,
+}
+
+impl MergeCaptions {
+    pub fn new(first_id: CaptionId, second_id: CaptionId) -> Self {
+        Self {
+            first_id,
+            second_id,
+            prev: None,
+        }
+    }
+}
+
+impl Command for MergeCaptions {
+    fn apply(&mut self, project: &mut Project) -> Result<(), EditError> {
+        ensure_captions_unlocked(project)?;
+        if self.first_id == self.second_id {
+            return Err(EditError::InvalidEdit("cannot merge a caption with itself"));
+        }
+        let Some(p1) = project
+            .timeline
+            .captions
+            .iter()
+            .position(|c| c.id == self.first_id)
+        else {
+            return Err(EditError::CaptionNotFound(self.first_id));
+        };
+        let Some(p2) = project
+            .timeline
+            .captions
+            .iter()
+            .position(|c| c.id == self.second_id)
+        else {
+            return Err(EditError::CaptionNotFound(self.second_id));
+        };
+
+        let c1 = project.timeline.captions[p1].clone();
+        let c2 = project.timeline.captions[p2].clone();
+        let (earlier, later) = if (c1.start, c1.end) <= (c2.start, c2.end) {
+            (&c1, &c2)
+        } else {
+            (&c2, &c1)
+        };
+        let merged_text = match (earlier.text.trim(), later.text.trim()) {
+            ("", b) => b.to_string(),
+            (a, "") => a.to_string(),
+            (a, b) => format!("{a} {b}"),
+        };
+        let merged_words = if !earlier.words.is_empty() && !later.words.is_empty() {
+            let mut w = earlier.words.clone();
+            w.extend(later.words.iter().cloned());
+            w
+        } else {
+            Vec::new()
+        };
+        let merged = CaptionCue {
+            id: self.first_id,
+            start: earlier.start.min(later.start),
+            end: earlier.end.max(later.end),
+            text: merged_text,
+            words: merged_words,
+        };
+
+        self.prev = Some((c1, c2));
+        project.timeline.captions.retain(|c| c.id != self.second_id);
+        if let Some(slot) = project
+            .timeline
+            .captions
+            .iter_mut()
+            .find(|c| c.id == self.first_id)
+        {
+            *slot = merged;
+        }
+        sort_captions(&mut project.timeline.captions);
+        Ok(())
+    }
+
+    fn revert(&mut self, project: &mut Project) {
+        if let Some((c1, c2)) = self.prev.take() {
+            project
+                .timeline
+                .captions
+                .retain(|c| c.id != c1.id && c.id != c2.id);
+            project.timeline.captions.push(c1);
+            project.timeline.captions.push(c2);
+            sort_captions(&mut project.timeline.captions);
+        }
+    }
+
+    fn label(&self) -> &str {
+        "Merge Captions"
     }
 
     fn is_captions_only(&self) -> bool {

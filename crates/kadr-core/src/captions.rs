@@ -120,6 +120,57 @@ impl CaptionStyle {
     }
 }
 
+/// Visual styling parameters shared between preview overlay rendering, ASS export, and video burn-in.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CaptionAppearance {
+    pub style: CaptionStyle,
+    /// Vertical anchor position as a normalized fraction of frame height (`0.10..=0.95`).
+    pub y_pos_norm: f32,
+    /// Relative font size multiplier (`0.50..=2.00`).
+    pub font_scale: f32,
+    /// Background box opacity (`0.0..=1.0`, used by Classic and boxed presets).
+    pub bg_opacity: f32,
+    /// Active word accent RGBA color (used by KaraokeHighlight / BoldBox).
+    pub accent_color: [u8; 4],
+    /// Default state for the Export dialog's burn-in toggle.
+    pub burn_in_default: bool,
+}
+
+impl Default for CaptionAppearance {
+    fn default() -> Self {
+        Self {
+            style: CaptionStyle::Classic,
+            y_pos_norm: 0.84,
+            font_scale: 1.0,
+            bg_opacity: 0.76,
+            accent_color: [217, 155, 38, 255],
+            burn_in_default: false,
+        }
+    }
+}
+
+impl CaptionAppearance {
+    pub fn sanitized(mut self) -> Self {
+        self.y_pos_norm = if self.y_pos_norm.is_finite() {
+            self.y_pos_norm.clamp(0.10, 0.95)
+        } else {
+            0.84
+        };
+        self.font_scale = if self.font_scale.is_finite() {
+            self.font_scale.clamp(0.50, 2.00)
+        } else {
+            1.0
+        };
+        self.bg_opacity = if self.bg_opacity.is_finite() {
+            self.bg_opacity.clamp(0.0, 1.0)
+        } else {
+            0.76
+        };
+        self
+    }
+}
+
 #[inline]
 fn is_latin_vowel(ch: char) -> bool {
     matches!(
@@ -621,55 +672,78 @@ pub fn format_ass_styled(
     height: u32,
     style: CaptionStyle,
 ) -> String {
+    let appearance = CaptionAppearance {
+        style,
+        ..CaptionAppearance::default()
+    };
+    format_ass_with_appearance(cues, width, height, &appearance)
+}
+
+/// Formats `CaptionCue` entries as SubStation Alpha v4+ (`.ass`) subtitle text honoring full `CaptionAppearance`.
+pub fn format_ass_with_appearance(
+    cues: &[CaptionCue],
+    width: u32,
+    height: u32,
+    appearance: &CaptionAppearance,
+) -> String {
+    let app = appearance.sanitized();
     let play_res_x = width.max(2);
     let play_res_y = height.max(2);
     let ref_dim = play_res_y.min(play_res_x);
-    let base_font = ((play_res_y as f32 * 0.048).min(ref_dim as f32 * 0.085)).round() as u32;
-    let margin_v = (play_res_y / 14).max(16);
+    let base_font = ((play_res_y as f32 * 0.048).min(ref_dim as f32 * 0.085) * app.font_scale)
+        .round()
+        .max(12.0) as u32;
+    let margin_v = (((1.0 - app.y_pos_norm) * play_res_y as f32).round() as u32)
+        .clamp(12, play_res_y.saturating_sub(24).max(12));
     let margin_lr = (play_res_x / 20).max(16);
+
+    let bg_alpha_ass = ((1.0 - app.bg_opacity) * 255.0).round().clamp(0.0, 255.0) as u8;
+    let classic_back = format!("&H{bg_alpha_ass:02X}100C0A");
+    let [ar, ag, ab, _] = app.accent_color;
+    let accent_ass = format!("&H00{ab:02X}{ag:02X}{ar:02X}");
 
     // ASS colors are &HAABBGGRR.
     let (font_size, primary, secondary, outline_col, back_col, bold, border_style, outline, shadow) =
-        match style {
+        match app.style {
             CaptionStyle::Classic => (
-                base_font.max(18),
-                "&H00FFFFFF",
+                base_font.max(14),
+                "&H00FFFFFF".to_string(),
                 "&H00FFFFFF",
                 "&H00000000",
-                "&H40100C0A",
+                classic_back,
                 0,
                 3,
                 4,
                 0,
             ),
             CaptionStyle::ShortsPop => (
-                ((base_font as f32 * 1.25).round() as u32).max(22),
-                "&H00FFFFFF",
+                ((base_font as f32 * 1.25).round() as u32).max(18),
+                "&H00FFFFFF".to_string(),
                 "&H00FFFFFF",
                 "&H00000000",
-                "&H80000000",
+                "&H80000000".to_string(),
                 -1,
                 1,
                 4,
                 1,
             ),
             CaptionStyle::KaraokeHighlight => (
-                ((base_font as f32 * 1.15).round() as u32).max(20),
-                "&H0015CCFA", // RGB(250, 204, 21) active yellow
-                "&H00FFFFFF", // RGB(255, 255, 255) unhighlighted white
+                ((base_font as f32 * 1.15).round() as u32).max(16),
+                accent_ass,
+                "&H00FFFFFF",
                 "&H00000000",
-                "&H80000000",
+                "&H80000000".to_string(),
                 -1,
                 1,
                 3,
                 1,
             ),
             CaptionStyle::BoldBox => (
-                ((base_font as f32 * 1.15).round() as u32).max(20),
-                "&H00F65C8B", // RGB(139, 92, 246) active purple highlight
+                ((base_font as f32 * 1.15).round() as u32).max(16),
+                accent_ass,
                 "&H00FFFFFF",
                 "&H00000000",
-                "&H60100C0A",
+                classic_back,
                 -1,
                 1,
                 3,
@@ -712,7 +786,7 @@ pub fn format_ass_styled(
         }
         let start = format_ass_timestamp(cue.start);
         let end = format_ass_timestamp(cue.end);
-        let formatted = match style {
+        let formatted = match app.style {
             CaptionStyle::Classic => escape_ass_text(&body),
             CaptionStyle::ShortsPop => {
                 format!(

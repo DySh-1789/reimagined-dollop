@@ -1,13 +1,15 @@
 use super::KadrApp;
 use crate::dialogs::ai::AiDialogAction;
 use crate::dialogs::export::{self, ExportDialogEvent};
+use crate::panels::inspector::InspectorTab;
 use crate::panels::{self, AppAction};
 use crate::theme;
 use crate::workspace::WorkspacePreset;
-use egui::{Color32, CornerRadius, Margin, Pos2, RichText, Stroke, Vec2};
+use egui::{Color32, CornerRadius, Margin, Pos2, Rect, RichText, Stroke, Vec2};
 use kadr_core::{
-    AspectPreset, MarkerColor, MemoryBudgetPreset, Project, RemoveCaption, ReplaceCaptions, Time,
-    UpdateMarker, load_project, remove_autosave,
+    AddCaption, AddTrack, AspectPreset, CaptionCue, MarkerColor, MemoryBudgetPreset, Project,
+    ReplaceCaptions, SetCaptionsTrackFlags, Time, TrackKind, UpdateMarker, load_project,
+    remove_autosave,
 };
 use kadr_media::ProxyStatus;
 use std::time::Duration;
@@ -27,7 +29,7 @@ impl KadrApp {
             .frame(
                 egui::Frame::NONE
                     .fill(theme::BG_PANEL)
-                    .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+                    .stroke(Stroke::new(1.0, theme::BORDER_HAIRLINE))
                     .inner_margin(Margin::symmetric(10, 4)),
             )
             .show(ui, |ui| {
@@ -37,14 +39,25 @@ impl KadrApp {
                     let mut redo_steps = 0usize;
 
                     ui.horizontal_centered(|ui| {
-                        // Left: Brand + File / Edit menus + project name + dirty dot + format badge
-                        ui.label(
-                            RichText::new("KADR")
-                                .strong()
-                                .size(12.5)
-                                .color(theme::ACCENT_BLUE),
+                        ui.spacing_mut().item_spacing.x = 6.0;
+
+                        // Brand emblem 'K' (Precision Film-Table vermilion square mark)
+                        let (mark_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(20.0, 20.0), egui::Sense::hover());
+                        ui.painter().rect_filled(
+                            mark_rect,
+                            CornerRadius::same(3),
+                            theme::ACCENT_VERMILION,
+                        );
+                        ui.painter().text(
+                            mark_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "K",
+                            egui::FontId::proportional(12.5),
+                            Color32::WHITE,
                         );
 
+                        // 1. File menu
                         ui.menu_button(lang.t("File", "Файл"), |ui| {
                             ui.set_min_width(210.0);
                             if ui.button(lang.t("New Project", "Новый проект")).clicked()
@@ -103,79 +116,11 @@ impl KadrApp {
                                 self.open_export_dialog();
                                 ui.close();
                             }
-                            ui.separator();
-                            ui.menu_button(
-                                lang.t("Performance & Engine", "Производительность"),
-                                |ui| {
-                                    ui.set_min_width(220.0);
-                                    let mut chosen_preset = self.perf.memory_preset;
-                                    ui.label(
-                                        RichText::new(lang.t("RAM Budget", "Лимит ОЗУ"))
-                                            .small()
-                                            .color(theme::TEXT_MUTED),
-                                    );
-                                    for p in MemoryBudgetPreset::all() {
-                                        ui.selectable_value(&mut chosen_preset, p, p.label());
-                                    }
-                                    if chosen_preset != self.perf.memory_preset {
-                                        self.apply_memory_preset(ctx, chosen_preset);
-                                    }
-                                    ui.separator();
-                                    let mut vram_8bit = self.perf.compact_vram;
-                                    let supports_16f =
-                                        self.compositor.context().supports_rgba16float;
-                                    if ui
-                                        .add_enabled(
-                                            supports_16f,
-                                            egui::Checkbox::new(
-                                                &mut vram_8bit,
-                                                lang.t(
-                                                    "8-bit VRAM (Compact)",
-                                                    "8-бит VRAM (экономный)",
-                                                ),
-                                            ),
-                                        )
-                                        .changed()
-                                    {
-                                        self.set_compact_vram(ctx, vram_8bit);
-                                    }
-                                    let mut proxies = self.perf.use_proxies;
-                                    if ui
-                                        .checkbox(
-                                            &mut proxies,
-                                            lang.t("Use Editing Proxies", "Использовать прокси"),
-                                        )
-                                        .changed()
-                                    {
-                                        self.set_use_proxies(proxies);
-                                    }
-                                    let mut hw_dec = self.perf.hw_decode_enabled;
-                                    let hw_label = format!(
-                                        "{} ({})",
-                                        lang.t("HW Decode", "HW декодер"),
-                                        self.playback.active_hw_backend().label()
-                                    );
-                                    if ui.checkbox(&mut hw_dec, hw_label).changed() {
-                                        self.set_hw_decode(hw_dec);
-                                    }
-                                },
-                            );
-                            if ui
-                                .button(format!(
-                                    "{}: {} -> {}",
-                                    lang.t("Language", "Язык"),
-                                    lang.short_label(),
-                                    lang.toggle().short_label()
-                                ))
-                                .clicked()
-                            {
-                                self.lang = self.lang.toggle();
-                                ui.close();
-                            }
                         });
 
+                        // 2. Edit menu (includes Undo / Redo / History)
                         ui.menu_button(lang.t("Edit", "Правка"), |ui| {
-                            ui.set_min_width(210.0);
+                            ui.set_min_width(220.0);
                             if ui
                                 .add_enabled(
                                     self.history.can_undo(),
@@ -204,16 +149,63 @@ impl KadrApp {
                                 }
                                 ui.close();
                             }
+                            ui.menu_button(lang.t("History", "История"), |ui| {
+                                ui.set_min_width(210.0);
+                                let undo_list: Vec<String> = self
+                                    .history
+                                    .undo_labels()
+                                    .into_iter()
+                                    .map(str::to_string)
+                                    .collect();
+                                let redo_list: Vec<String> = self
+                                    .history
+                                    .redo_labels()
+                                    .into_iter()
+                                    .map(str::to_string)
+                                    .collect();
+                                ui.strong(format!(
+                                    "{} ({})",
+                                    lang.t("Undo", "Отмена"),
+                                    undo_list.len()
+                                ));
+                                if undo_list.is_empty() {
+                                    ui.weak(lang.t("Empty", "Пусто"));
+                                } else {
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("menu_history_undo")
+                                        .max_height(130.0)
+                                        .show(ui, |ui| {
+                                            for (idx, lbl) in undo_list.iter().rev().enumerate() {
+                                                if ui.button(format!("← {lbl}")).clicked() {
+                                                    undo_steps = idx + 1;
+                                                    ui.close();
+                                                }
+                                            }
+                                        });
+                                }
+                                ui.separator();
+                                ui.strong(format!(
+                                    "{} ({})",
+                                    lang.t("Redo", "Повтор"),
+                                    redo_list.len()
+                                ));
+                                if redo_list.is_empty() {
+                                    ui.weak(lang.t("Empty", "Пусто"));
+                                } else {
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("menu_history_redo")
+                                        .max_height(100.0)
+                                        .show(ui, |ui| {
+                                            for (idx, lbl) in redo_list.iter().rev().enumerate() {
+                                                if ui.button(format!("→ {lbl}")).clicked() {
+                                                    redo_steps = idx + 1;
+                                                    ui.close();
+                                                }
+                                            }
+                                        });
+                                }
+                            });
                             ui.separator();
-                            if ui
-                                .button(
-                                    lang.t("Split at Playhead  (S)", "Разрезать под курсором  (S)"),
-                                )
-                                .clicked()
-                            {
-                                self.split_selected_or_under_playhead();
-                                ui.close();
-                            }
                             if ui
                                 .button(lang.t("Copy  (Ctrl+C)", "Копировать  (Ctrl+C)"))
                                 .clicked()
@@ -226,6 +218,34 @@ impl KadrApp {
                                 .clicked()
                             {
                                 actions.push(AppAction::PasteAt(None));
+                                ui.close();
+                            }
+                            if ui
+                                .button(lang.t("Delete  (Del)", "Удалить  (Del)"))
+                                .clicked()
+                            {
+                                actions.push(AppAction::DeleteSelected);
+                                ui.close();
+                            }
+                            if ui
+                                .button(lang.t("Ripple Delete  (Shift+Del)", "Удалить со сдвигом"))
+                                .clicked()
+                            {
+                                actions.push(AppAction::RippleDeleteSelected);
+                                ui.close();
+                            }
+                        });
+
+                        // 3. Clip menu
+                        ui.menu_button(lang.t("Clip", "Клип"), |ui| {
+                            ui.set_min_width(210.0);
+                            if ui
+                                .button(
+                                    lang.t("Split at Playhead  (S)", "Разрезать под курсором  (S)"),
+                                )
+                                .clicked()
+                            {
+                                self.split_selected_or_under_playhead();
                                 ui.close();
                             }
                             if ui
@@ -254,126 +274,196 @@ impl KadrApp {
                                 ui.close();
                             }
                             ui.separator();
-                            if ui
-                                .button(lang.t("Delete  (Del)", "Удалить  (Del)"))
-                                .clicked()
+                            if ui.button(lang.t("Detach Audio", "Отделить звук")).clicked()
                             {
-                                actions.push(AppAction::DeleteSelected);
+                                self.detach_audio(None);
                                 ui.close();
                             }
                             if ui
-                                .button(lang.t("Ripple Delete  (Shift+Del)", "Удалить со сдвигом"))
+                                .button(lang.t("Remove Audio Only", "Удалить только звук"))
                                 .clicked()
                             {
-                                actions.push(AppAction::RippleDeleteSelected);
+                                self.remove_audio_only(None);
+                                ui.close();
+                            }
+                            if ui
+                                .button(lang.t("Insert Freeze Frame", "Вставить стоп-кадр"))
+                                .clicked()
+                            {
+                                self.insert_freeze_frame_at(
+                                    None,
+                                    None,
+                                    None,
+                                    Time::from_secs_f64(2.0),
+                                );
+                                ui.close();
+                            }
+                        });
+
+                        // 4. Timeline menu
+                        ui.menu_button(lang.t("Timeline", "Таймлайн"), |ui| {
+                            ui.set_min_width(200.0);
+                            if ui
+                                .button(lang.t("Add Video Track (+V)", "Добавить видеодорожку"))
+                                .clicked()
+                            {
+                                let n = self.project.timeline.video_tracks.len() + 1;
+                                actions.push(AppAction::ExecuteCommand(Box::new(AddTrack::new(
+                                    TrackKind::Video,
+                                    format!("V{n}"),
+                                ))));
+                                ui.close();
+                            }
+                            if ui
+                                .button(lang.t("Add Audio Track (+A)", "Добавить аудиодорожку"))
+                                .clicked()
+                            {
+                                let n = self.project.timeline.audio_tracks.len() + 1;
+                                actions.push(AppAction::ExecuteCommand(Box::new(AddTrack::new(
+                                    TrackKind::Audio,
+                                    format!("A{n}"),
+                                ))));
+                                ui.close();
+                            }
+                            if ui
+                                .button(lang.t("Add Marker  (M)", "Добавить маркер  (M)"))
+                                .clicked()
+                            {
+                                actions.push(AppAction::AddMarkerAt {
+                                    time: self.playback.playhead(),
+                                    clip_id: None,
+                                });
                                 ui.close();
                             }
                             ui.separator();
+                            let mut snap = self.timeline_state.snap_enabled;
                             if ui
-                                .button(
-                                    lang.t(
-                                        "AI Studio & Smart Audio...",
-                                        "AI-студия и умное аудио...",
-                                    ),
+                                .checkbox(
+                                    &mut snap,
+                                    lang.t("Magnetic Snapping", "Магнитная привязка"),
                                 )
+                                .changed()
+                            {
+                                self.timeline_state.snap_enabled = snap;
+                            }
+                            let mut follow = self.timeline_state.follow_playhead;
+                            if ui
+                                .checkbox(
+                                    &mut follow,
+                                    lang.t("Follow Playhead", "Следовать за playhead"),
+                                )
+                                .changed()
+                            {
+                                self.timeline_state.follow_playhead = follow;
+                            }
+                        });
+
+                        // 5. Subtitles menu
+                        ui.menu_button(lang.t("Subtitles", "Субтитры"), |ui| {
+                            ui.set_min_width(215.0);
+                            if ui
+                                .button(lang.t(
+                                    "Open Subtitles & AI Panel",
+                                    "Открыть панель субтитров и AI",
+                                ))
                                 .clicked()
                             {
                                 actions.push(AppAction::OpenAiDialog);
                                 ui.close();
                             }
+                            if ui
+                                .add_enabled(
+                                    !self.project.timeline.captions_locked,
+                                    egui::Button::new(lang.t(
+                                        "Add Subtitle at Playhead",
+                                        "Добавить субтитр под курсором",
+                                    )),
+                                )
+                                .clicked()
+                            {
+                                let ph = self.playback.playhead();
+                                let cue = CaptionCue::new(
+                                    ph,
+                                    ph + Time::from_secs_f64(2.5),
+                                    lang.t("New subtitle", "Новый субтитр"),
+                                );
+                                let cid = cue.id;
+                                actions.push(AppAction::ExecuteCommand(Box::new(AddCaption::new(
+                                    cue,
+                                ))));
+                                actions.push(AppAction::FocusCaptionEditor(cid));
+                                ui.close();
+                            }
+                            let mut visible = !self.project.timeline.captions_hidden;
+                            if ui
+                                .checkbox(
+                                    &mut visible,
+                                    lang.t("Show Subtitles in Preview", "Показывать субтитры"),
+                                )
+                                .changed()
+                            {
+                                actions.push(AppAction::ExecuteCommand(Box::new(
+                                    SetCaptionsTrackFlags::new(Some(!visible), None),
+                                )));
+                            }
+                            let mut locked = self.project.timeline.captions_locked;
+                            if ui
+                                .checkbox(
+                                    &mut locked,
+                                    lang.t("Lock Subtitles Track", "Заблокировать дорожку CC"),
+                                )
+                                .changed()
+                            {
+                                actions.push(AppAction::ExecuteCommand(Box::new(
+                                    SetCaptionsTrackFlags::new(None, Some(locked)),
+                                )));
+                            }
                         });
 
-                        ui.separator();
-
-                        // Project name (truncated so it never collides with center tabs) + amber dirty dot
-                        ui.add_sized(
-                            Vec2::new(120.0_f32.min(full_rect.width() * 0.14).max(60.0), 20.0),
-                            egui::Label::new(
-                                RichText::new(&self.project.name)
-                                    .size(12.0)
-                                    .color(theme::TEXT_PRIMARY),
-                            )
-                            .truncate(),
-                        );
-                        if self.session.unsaved_changes {
-                            ui.label(
-                                RichText::new("•")
-                                    .strong()
-                                    .size(14.0)
-                                    .color(theme::ACCENT_AMBER),
-                            )
-                            .on_hover_text(
-                                lang.t("Unsaved changes", "Есть несохранённые изменения"),
+                        // 6. View menu
+                        ui.menu_button(lang.t("View", "Вид"), |ui| {
+                            ui.set_min_width(190.0);
+                            ui.checkbox(
+                                &mut self.viewport.show_gizmos,
+                                lang.t("Transform Gizmos", "Гизмо трансформации"),
                             );
-                        }
-
-                        // Clickable aspect/resolution badge (e.g. 16:9 · 1080p)
-                        let cur_dims = (self.project.settings.width, self.project.settings.height);
-                        let badge_text = format_aspect_badge(cur_dims.0, cur_dims.1);
-                        ui.menu_button(
-                            RichText::new(badge_text)
-                                .size(11.0)
-                                .color(theme::TEXT_MUTED),
-                            |ui| {
-                                ui.set_min_width(180.0);
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{}x{} · {:.0} fps",
-                                        cur_dims.0,
-                                        cur_dims.1,
-                                        self.project.settings.fps.as_f64()
-                                    ))
-                                    .small()
-                                    .color(theme::TEXT_MUTED),
-                                );
-                                ui.separator();
-                                for preset in AspectPreset::ALL {
-                                    let is_cur = preset.dimensions() == cur_dims;
-                                    if ui.selectable_label(is_cur, preset.name()).clicked() {
-                                        actions.push(AppAction::ApplyAspectPreset(preset));
-                                        ui.close();
-                                    }
-                                }
-                            },
-                        );
-
-                        // Inline workspace switcher fallback on narrow windows (< 960px)
-                        if full_rect.width() < 960.0 {
-                            ui.separator();
-                            let mut inline_ws: Option<WorkspacePreset> = None;
-                            egui::ComboBox::from_id_salt("narrow_workspace_combo")
-                                .width(92.0)
-                                .selected_text(self.workspace.label(lang))
-                                .show_ui(ui, |ui| {
-                                    for preset in WorkspacePreset::ALL {
-                                        if ui
-                                            .selectable_label(
-                                                self.workspace == preset,
-                                                preset.label(lang),
-                                            )
-                                            .clicked()
-                                        {
-                                            inline_ws = Some(preset);
-                                        }
-                                    }
-                                });
-                            if let Some(preset) = inline_ws {
-                                self.set_workspace(preset);
+                            ui.checkbox(
+                                &mut self.viewport.show_safe_margins,
+                                lang.t("Safe Margins", "Безопасные поля"),
+                            );
+                            ui.checkbox(
+                                &mut self.viewport.show_rule_of_thirds,
+                                lang.t("Rule of Thirds", "Правило третей"),
+                            );
+                            let mut bypass = self.playback.effects_bypass();
+                            if ui
+                                .checkbox(&mut bypass, lang.t("Bypass FX", "Обход эффектов (FX)"))
+                                .changed()
+                            {
+                                actions.push(AppAction::ToggleEffectsBypass);
                             }
-                        }
+                            ui.separator();
+                            let mut scopes_open = self.viewport.scopes.open;
+                            if ui
+                                .checkbox(&mut scopes_open, lang.t("Video Scopes", "Видеоскопы"))
+                                .changed()
+                            {
+                                actions.push(AppAction::ToggleScopes);
+                            }
+                        });
 
-                        // Right section: Export CTA + Undo/Redo + History + Ctrl+K pill
+                        // Right section: Export CTA (Vermilion #E85D3F) + Command Palette Ctrl+K
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let export_btn = egui::Button::new(
                                 RichText::new(lang.t("Export", "Экспорт"))
                                     .strong()
-                                    .size(11.5)
+                                    .size(12.0)
                                     .color(Color32::WHITE),
                             )
-                            .fill(theme::ACCENT_BLUE)
-                            .stroke(Stroke::new(1.0, theme::ACCENT_BLUE))
-                            .corner_radius(CornerRadius::same(4))
-                            .min_size(Vec2::new(66.0, 24.0));
+                            .fill(theme::ACCENT_VERMILION)
+                            .stroke(Stroke::NONE)
+                            .corner_radius(CornerRadius::same(3))
+                            .min_size(Vec2::new(72.0, 24.0));
                             if ui
                                 .add_enabled(!export_running, export_btn)
                                 .on_hover_text(lang.t(
@@ -385,200 +475,34 @@ impl KadrApp {
                                 self.open_export_dialog();
                             }
 
-                            // History dropdown
-                            ui.menu_button(
-                                RichText::new(lang.t("History", "История"))
-                                    .size(11.0)
-                                    .color(theme::TEXT_MUTED),
-                                |ui| {
-                                    ui.set_min_width(220.0);
-                                    let undo_list: Vec<String> = self
-                                        .history
-                                        .undo_labels()
-                                        .into_iter()
-                                        .map(str::to_string)
-                                        .collect();
-                                    let redo_list: Vec<String> = self
-                                        .history
-                                        .redo_labels()
-                                        .into_iter()
-                                        .map(str::to_string)
-                                        .collect();
-
-                                    ui.strong(format!(
-                                        "{} ({})",
-                                        lang.t("Undo Stack", "Стек отмены"),
-                                        undo_list.len()
-                                    ));
-                                    if undo_list.is_empty() {
-                                        ui.weak(lang.t("Empty", "Пусто"));
+                            let palette_btn =
+                                egui::Button::new(RichText::new("⌘  Ctrl+K").size(11.0).color(
+                                    if self.dialogs.command_palette.open {
+                                        theme::TEXT_PRIMARY
                                     } else {
-                                        egui::ScrollArea::vertical()
-                                            .id_salt("history_undo_scroll")
-                                            .max_height(150.0)
-                                            .show(ui, |ui| {
-                                                for (idx, lbl) in undo_list.iter().rev().enumerate()
-                                                {
-                                                    if ui.button(format!("<- {lbl}")).clicked() {
-                                                        undo_steps = idx + 1;
-                                                        ui.close();
-                                                    }
-                                                }
-                                            });
-                                    }
-
-                                    ui.separator();
-                                    ui.strong(format!(
-                                        "{} ({})",
-                                        lang.t("Redo Stack", "Стек повтора"),
-                                        redo_list.len()
-                                    ));
-                                    if redo_list.is_empty() {
-                                        ui.weak(lang.t("Empty", "Пусто"));
-                                    } else {
-                                        egui::ScrollArea::vertical()
-                                            .id_salt("history_redo_scroll")
-                                            .max_height(120.0)
-                                            .show(ui, |ui| {
-                                                for (idx, lbl) in redo_list.iter().rev().enumerate()
-                                                {
-                                                    if ui.button(format!("-> {lbl}")).clicked() {
-                                                        redo_steps = idx + 1;
-                                                        ui.close();
-                                                    }
-                                                }
-                                            });
-                                    }
-                                },
-                            );
-
-                            let redo_enabled = self.history.can_redo();
-                            let redo_resp = ui
-                                .add_enabled(
-                                    redo_enabled,
-                                    egui::Button::new("").min_size(Vec2::new(24.0, 24.0)),
-                                )
+                                        theme::TEXT_MUTED
+                                    },
+                                ))
+                                .fill(theme::BG_ELEVATED)
+                                .stroke(Stroke::new(1.0, theme::BORDER_HAIRLINE))
+                                .corner_radius(CornerRadius::same(3))
+                                .min_size(Vec2::new(72.0, 24.0));
+                            if ui
+                                .add(palette_btn)
                                 .on_hover_text(
-                                    self.history
-                                        .redo_label()
-                                        .unwrap_or(lang.t("Nothing to redo", "Нечего повторять")),
-                                );
-                            {
-                                let c = redo_resp.rect.center();
-                                let col = if redo_enabled {
-                                    theme::TEXT_PRIMARY
-                                } else {
-                                    theme::TEXT_MUTED
-                                };
-                                let s = Stroke::new(1.5, col);
-                                ui.painter().line_segment(
-                                    [
-                                        Pos2::new(c.x - 4.5, c.y + 3.0),
-                                        Pos2::new(c.x - 4.5, c.y - 1.5),
-                                    ],
-                                    s,
-                                );
-                                ui.painter().line_segment(
-                                    [
-                                        Pos2::new(c.x - 4.5, c.y - 1.5),
-                                        Pos2::new(c.x + 4.5, c.y - 1.5),
-                                    ],
-                                    s,
-                                );
-                                ui.painter().line_segment(
-                                    [
-                                        Pos2::new(c.x + 1.5, c.y - 4.5),
-                                        Pos2::new(c.x + 4.5, c.y - 1.5),
-                                    ],
-                                    s,
-                                );
-                                ui.painter().line_segment(
-                                    [
-                                        Pos2::new(c.x + 1.5, c.y + 1.5),
-                                        Pos2::new(c.x + 4.5, c.y - 1.5),
-                                    ],
-                                    s,
-                                );
-                            }
-                            if redo_resp.clicked()
-                                && let Ok(true) = self.history.redo(&mut self.project)
-                            {
-                                self.sync_after_project_change();
-                            }
-
-                            let undo_enabled = self.history.can_undo();
-                            let undo_resp = ui
-                                .add_enabled(
-                                    undo_enabled,
-                                    egui::Button::new("").min_size(Vec2::new(24.0, 24.0)),
+                                    lang.t("Command Palette (Ctrl+K)", "Палитра команд (Ctrl+K)"),
                                 )
-                                .on_hover_text(
-                                    self.history
-                                        .undo_label()
-                                        .unwrap_or(lang.t("Nothing to undo", "Нечего отменять")),
-                                );
-                            {
-                                let c = undo_resp.rect.center();
-                                let col = if undo_enabled {
-                                    theme::TEXT_PRIMARY
-                                } else {
-                                    theme::TEXT_MUTED
-                                };
-                                let s = Stroke::new(1.5, col);
-                                ui.painter().line_segment(
-                                    [
-                                        Pos2::new(c.x + 4.5, c.y + 3.0),
-                                        Pos2::new(c.x + 4.5, c.y - 1.5),
-                                    ],
-                                    s,
-                                );
-                                ui.painter().line_segment(
-                                    [
-                                        Pos2::new(c.x + 4.5, c.y - 1.5),
-                                        Pos2::new(c.x - 4.5, c.y - 1.5),
-                                    ],
-                                    s,
-                                );
-                                ui.painter().line_segment(
-                                    [
-                                        Pos2::new(c.x - 1.5, c.y - 4.5),
-                                        Pos2::new(c.x - 4.5, c.y - 1.5),
-                                    ],
-                                    s,
-                                );
-                                ui.painter().line_segment(
-                                    [
-                                        Pos2::new(c.x - 1.5, c.y + 1.5),
-                                        Pos2::new(c.x - 4.5, c.y - 1.5),
-                                    ],
-                                    s,
-                                );
-                            }
-                            if undo_resp.clicked() && self.history.undo(&mut self.project) {
-                                self.sync_after_project_change();
-                            }
-
-                            if theme::pill_toggle(
-                                ui,
-                                "Ctrl+K",
-                                self.dialogs.command_palette.open,
-                                theme::ACCENT_BLUE,
-                            )
-                            .on_hover_text(
-                                lang.t("Command Palette (Ctrl+K)", "Палитра команд (Ctrl+K)"),
-                            )
-                            .clicked()
+                                .clicked()
                             {
                                 self.dialogs.command_palette.open_fresh();
                             }
                         });
                     });
 
-                    // Center: 4 segmented workspace tabs (Edit | Color | Audio | Titles & AI)
-                    let mut chosen_ws: Option<WorkspacePreset> = None;
-                    if full_rect.width() >= 960.0 {
-                        let center_w = 360.0_f32.min((full_rect.width() * 0.38).max(240.0));
-                        let center_rect = egui::Rect::from_center_size(
+                    // Center: Project filename (*.kdr + dirty dot) + joined Format & FPS popover pill
+                    if full_rect.width() >= 760.0 {
+                        let center_w = 340.0_f32.min((full_rect.width() * 0.36).max(200.0));
+                        let center_rect = Rect::from_center_size(
                             full_rect.center(),
                             Vec2::new(center_w, full_rect.height()),
                         );
@@ -586,33 +510,87 @@ impl KadrApp {
                             ui.with_layout(
                                 egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
                                 |ui| {
-                                    egui::Frame::NONE
-                                        .fill(theme::BG_CARD)
-                                        .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
-                                        .corner_radius(CornerRadius::same(6))
-                                        .inner_margin(Margin::same(2))
-                                        .show(ui, |ui| {
-                                            ui.spacing_mut().item_spacing.x = 2.0;
-                                            ui.horizontal(|ui| {
-                                                for preset in WorkspacePreset::ALL {
-                                                    if theme::tab_button(
-                                                        ui,
-                                                        preset.label(lang),
-                                                        self.workspace == preset,
-                                                    )
-                                                    .clicked()
-                                                    {
-                                                        chosen_ws = Some(preset);
-                                                    }
-                                                }
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        let display_name = if self.project.name.ends_with(".kdr") {
+                                            self.project.name.clone()
+                                        } else {
+                                            format!("{}.kdr", self.project.name)
+                                        };
+                                        ui.label(
+                                            RichText::new(display_name)
+                                                .size(12.0)
+                                                .color(theme::TEXT_PRIMARY),
+                                        );
+                                        if self.session.unsaved_changes {
+                                            ui.label(
+                                                RichText::new("•")
+                                                    .strong()
+                                                    .size(14.0)
+                                                    .color(theme::ACCENT_AMBER),
+                                            )
+                                            .on_hover_text(lang.t(
+                                                "Unsaved changes",
+                                                "Есть несохранённые изменения",
+                                            ));
+                                        }
+
+                                        let cur_dims = (
+                                            self.project.settings.width,
+                                            self.project.settings.height,
+                                        );
+                                        let fps_val = self.project.settings.fps.as_f64();
+                                        let pill_text = format!(
+                                            "{} · {:.0} fps",
+                                            format_aspect_badge(cur_dims.0, cur_dims.1),
+                                            fps_val
+                                        );
+                                        egui::Frame::NONE
+                                            .fill(theme::BG_ELEVATED)
+                                            .stroke(Stroke::new(1.0, theme::BORDER_HAIRLINE))
+                                            .corner_radius(CornerRadius::same(3))
+                                            .inner_margin(Margin::symmetric(6, 2))
+                                            .show(ui, |ui| {
+                                                ui.menu_button(
+                                                    RichText::new(pill_text)
+                                                        .size(11.0)
+                                                        .color(theme::TEXT_MUTED),
+                                                    |ui| {
+                                                        ui.set_min_width(185.0);
+                                                        ui.label(
+                                                            RichText::new(format!(
+                                                                "{}×{} · {:.2} fps",
+                                                                cur_dims.0, cur_dims.1, fps_val
+                                                            ))
+                                                            .size(11.0)
+                                                            .color(theme::TEXT_MUTED),
+                                                        );
+                                                        ui.separator();
+                                                        for preset in AspectPreset::ALL {
+                                                            let is_cur =
+                                                                preset.dimensions() == cur_dims;
+                                                            if ui
+                                                                .selectable_label(
+                                                                    is_cur,
+                                                                    preset.name(),
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                actions.push(
+                                                                    AppAction::ApplyAspectPreset(
+                                                                        preset,
+                                                                    ),
+                                                                );
+                                                                ui.close();
+                                                            }
+                                                        }
+                                                    },
+                                                );
                                             });
-                                        });
+                                    });
                                 },
                             );
                         });
-                    }
-                    if let Some(preset) = chosen_ws {
-                        self.set_workspace(preset);
                     }
 
                     if undo_steps > 0 {
@@ -644,6 +622,187 @@ impl KadrApp {
             });
     }
 
+    fn show_workspace_rail(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, ui_locked: bool) {
+        let lang = self.lang;
+        egui::Panel::left("workspace_rail")
+            .resizable(false)
+            .exact_size(48.0)
+            .show_separator_line(false)
+            .frame(
+                egui::Frame::NONE
+                    .fill(theme::BG_PANEL)
+                    .stroke(Stroke::new(1.0, theme::BORDER_HAIRLINE))
+                    .inner_margin(Margin::symmetric(0, 6)),
+            )
+            .show(ui, |ui| {
+                ui.add_enabled_ui(!ui_locked, |ui| {
+                    let mut chosen_ws: Option<WorkspacePreset> = None;
+                    ui.vertical_centered(|ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        for preset in WorkspacePreset::ALL {
+                            let active = self.workspace == preset;
+                            let (rect, resp) =
+                                ui.allocate_exact_size(Vec2::new(46.0, 44.0), egui::Sense::click());
+                            if resp.clicked() {
+                                chosen_ws = Some(preset);
+                            }
+
+                            let painter = ui.painter();
+                            if active {
+                                painter.rect_filled(rect, CornerRadius::ZERO, theme::BG_ELEVATED);
+                                // 3px left vermilion active bar (Precision Film-Table spec)
+                                let bar = Rect::from_min_max(
+                                    rect.min,
+                                    Pos2::new(rect.left() + 3.0, rect.bottom()),
+                                );
+                                painter.rect_filled(
+                                    bar,
+                                    CornerRadius::ZERO,
+                                    theme::ACCENT_VERMILION,
+                                );
+                            } else if resp.hovered() {
+                                painter.rect_filled(
+                                    rect,
+                                    CornerRadius::ZERO,
+                                    theme::BG_ELEVATED.gamma_multiply(0.55),
+                                );
+                            }
+
+                            let icon_col = if active {
+                                theme::TEXT_PRIMARY
+                            } else if resp.hovered() {
+                                theme::TEXT_PRIMARY.gamma_multiply(0.85)
+                            } else {
+                                theme::TEXT_MUTED
+                            };
+                            draw_rail_icon(
+                                painter,
+                                Pos2::new(rect.center().x, rect.top() + 16.0),
+                                preset,
+                                icon_col,
+                            );
+                            painter.text(
+                                Pos2::new(rect.center().x, rect.bottom() - 9.0),
+                                egui::Align2::CENTER_CENTER,
+                                preset.rail_label(lang),
+                                egui::FontId::proportional(10.0),
+                                if active {
+                                    theme::TEXT_PRIMARY
+                                } else {
+                                    theme::TEXT_MUTED
+                                },
+                            );
+
+                            resp.on_hover_text(preset.label(lang));
+                        }
+                    });
+
+                    if let Some(preset) = chosen_ws {
+                        self.set_workspace(preset);
+                    }
+
+                    // Bottom of left rail: Settings gear menu + subtle live RAM/HW status dot
+                    ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
+                        ui.add_space(4.0);
+
+                        // Mini status dot with hover diagnostics
+                        let hw_lbl = self.playback.active_hw_backend().label();
+                        let ram_lbl = self.perf.memory_preset.label();
+                        let img_mb = self.playback.image_cache_bytes() as f64 / (1024.0 * 1024.0);
+                        let aud_mb = self.playback.audio_cache_bytes() as f64 / (1024.0 * 1024.0);
+                        let (dot_rect, dot_resp) =
+                            ui.allocate_exact_size(Vec2::new(24.0, 14.0), egui::Sense::hover());
+                        let dot_col = if self.dialogs.ai_dialog.is_running() {
+                            theme::ACCENT_AMBER
+                        } else {
+                            theme::ACCENT_AUDIO
+                        };
+                        ui.painter().circle_filled(dot_rect.center(), 3.5, dot_col);
+                        dot_resp.on_hover_text(format!(
+                            "RAM: {ram_lbl}\nCache: {:.1} MB img / {:.1} MB audio\nHW: {hw_lbl}",
+                            img_mb, aud_mb
+                        ));
+
+                        ui.add_space(2.0);
+
+                        // Settings menu button (Language, RAM, VRAM, Proxies, HW Decode)
+                        ui.menu_button(
+                            RichText::new("⚙").size(16.0).color(theme::TEXT_MUTED),
+                            |ui| {
+                                ui.set_min_width(220.0);
+                                ui.label(
+                                    RichText::new(lang.t("Settings & Engine", "Настройки движка"))
+                                        .size(12.0)
+                                        .strong()
+                                        .color(theme::TEXT_PRIMARY),
+                                );
+                                ui.separator();
+                                if ui
+                                    .button(format!(
+                                        "{}: {} → {}",
+                                        lang.t("Language", "Язык"),
+                                        lang.short_label(),
+                                        lang.toggle().short_label()
+                                    ))
+                                    .clicked()
+                                {
+                                    self.lang = self.lang.toggle();
+                                    ui.close();
+                                }
+                                ui.separator();
+                                let mut chosen_preset = self.perf.memory_preset;
+                                ui.label(
+                                    RichText::new(lang.t("RAM Budget", "Лимит ОЗУ"))
+                                        .size(11.0)
+                                        .color(theme::TEXT_MUTED),
+                                );
+                                for p in MemoryBudgetPreset::all() {
+                                    ui.selectable_value(&mut chosen_preset, p, p.label());
+                                }
+                                if chosen_preset != self.perf.memory_preset {
+                                    self.apply_memory_preset(ctx, chosen_preset);
+                                }
+                                ui.separator();
+                                let mut vram_8bit = self.perf.compact_vram;
+                                let supports_16f = self.compositor.context().supports_rgba16float;
+                                if ui
+                                    .add_enabled(
+                                        supports_16f,
+                                        egui::Checkbox::new(
+                                            &mut vram_8bit,
+                                            lang.t(
+                                                "8-bit VRAM (Compact)",
+                                                "8-бит VRAM (экономный)",
+                                            ),
+                                        ),
+                                    )
+                                    .changed()
+                                {
+                                    self.set_compact_vram(ctx, vram_8bit);
+                                }
+                                let mut proxies = self.perf.use_proxies;
+                                if ui
+                                    .checkbox(
+                                        &mut proxies,
+                                        lang.t("Use Editing Proxies", "Использовать прокси"),
+                                    )
+                                    .changed()
+                                {
+                                    self.set_use_proxies(proxies);
+                                }
+                                let mut hw_dec = self.perf.hw_decode_enabled;
+                                let hw_label =
+                                    format!("{} ({hw_lbl})", lang.t("HW Decode", "HW декодер"));
+                                if ui.checkbox(&mut hw_dec, hw_label).changed() {
+                                    self.set_hw_decode(hw_dec);
+                                }
+                            },
+                        );
+                    });
+                });
+            });
+    }
+
     pub(super) fn show_workspace_panels(
         &mut self,
         ui: &mut egui::Ui,
@@ -651,6 +810,9 @@ impl KadrApp {
         ui_locked: bool,
         actions: &mut Vec<AppAction>,
     ) {
+        // 48px Left vertical mode rail spanning full height below the 36px header (Figure 1)
+        self.show_workspace_rail(ui, ctx, ui_locked);
+
         // Bottom timeline
         let timeline_min_h = 140.0;
         let timeline_max_h = (ui.available_rect_before_wrap().height() * 0.75).max(timeline_min_h);
@@ -695,12 +857,12 @@ impl KadrApp {
         let tl_resize_hovered =
             tl_resize_cursor && !tl_resize_active && self.dialogs.export_dialog.is_none();
 
-        // Left Media Pool / Transitions (shown per workspace preset)
+        // Left Media Pool / Transitions (shown in Cut workspace)
         if self.workspace.show_media_pool() {
             egui::Panel::left("media_pool_panel")
                 .resizable(true)
-                .default_size(270.0)
-                .min_size(200.0)
+                .default_size(256.0)
+                .min_size(190.0)
                 .frame(egui::Frame::side_top_panel(&ctx.global_style()).fill(theme::BG_PANEL))
                 .show(ui, |ui| {
                     ui.add_enabled_ui(!ui_locked, |ui| {
@@ -720,18 +882,25 @@ impl KadrApp {
         }
 
         let primary_selected = self.primary_selected_clip();
+        let mut docked_ai_actions = Vec::new();
 
-        // Right Inspector (shown per workspace preset)
+        // Right Contextual Inspector + Docked Subtitles & AI Panel
         if self.workspace.show_inspector() {
+            let default_w = if self.ui_panels.inspector_tab == InspectorTab::Subtitles {
+                320.0
+            } else {
+                290.0
+            };
             egui::Panel::right("inspector_panel")
                 .resizable(true)
-                .default_size(275.0)
-                .min_size(210.0)
+                .default_size(default_w)
+                .min_size(240.0)
                 .frame(egui::Frame::side_top_panel(&ctx.global_style()).fill(theme::BG_PANEL))
                 .show(ui, |ui| {
                     ui.add_enabled_ui(!ui_locked, |ui| {
                         panels::inspector::show(
                             ui,
+                            ctx,
                             &self.project,
                             self.playback.playhead(),
                             &self.selected_clips,
@@ -741,61 +910,68 @@ impl KadrApp {
                             self.selected_caption,
                             self.attr_clipboard.is_some(),
                             &mut self.ui_panels.inspector_tab,
+                            &mut self.ui_panels.captions_editor,
+                            &mut self.dialogs.ai_dialog,
                             self.lang,
                             actions,
+                            &mut docked_ai_actions,
                         );
                     });
                 });
         }
+        if !docked_ai_actions.is_empty() {
+            self.apply_ai_actions(ctx, docked_ai_actions, false);
+        }
 
-        // Real-Time Stereo VU / Peak Meter panel next to the preview
+        // Expanded VU Meter panel in Audio workspace (in other modes, inline horizontal VU sits in transport bar)
         if self.workspace.show_vu_meter() {
-            let meter_w = if self.workspace.wide_vu_meter() {
-                88.0
-            } else {
-                52.0
-            };
             let meter = self.playback.audio_meter();
             egui::Panel::right("vu_meter_panel")
                 .resizable(false)
-                .exact_size(meter_w)
+                .exact_size(76.0)
                 .frame(
                     egui::Frame::side_top_panel(&ctx.global_style())
                         .fill(theme::BG_PANEL)
-                        .inner_margin(egui::Margin::symmetric(4, 6)),
+                        .inner_margin(Margin::symmetric(4, 6)),
                 )
                 .show(ui, |ui| {
-                    panels::vu_meter::show(ui, &meter, self.workspace.wide_vu_meter(), self.lang);
+                    panels::vu_meter::show(ui, &meter, true, self.lang);
                 });
         }
 
-        // Center GPU Preview (with Transform Gizmos, Safe Margins, Rule of Thirds, Titles & Bypass)
+        // Center GPU Preview + Single-Row Transport Bar
         let mut desired_preview_dims = self.viewport.preview_target_dims;
         let prev_preview_quality = self.viewport.preview_quality;
+        let prev_muted = self.viewport.preview_muted;
         egui::CentralPanel::default()
             .frame(egui::Frame::central_panel(&ctx.global_style()).fill(theme::BG_CANVAS))
             .show(ui, |ui| {
                 ui.add_enabled_ui(!ui_locked, |ui| {
                     let playhead = self.playback.playhead();
-                    let active_caption = self.project.timeline.caption_at(playhead);
+                    let active_cue = self.project.timeline.caption_at(playhead);
                     desired_preview_dims = panels::preview::show(
                         ui,
                         &self.project,
                         &mut self.playback,
                         self.viewport.preview_tex_id,
                         &mut self.viewport.preview_quality,
+                        &mut self.viewport.preview_zoom,
+                        &mut self.viewport.preview_muted,
                         primary_selected,
                         &mut self.viewport.show_gizmos,
                         &mut self.viewport.show_safe_margins,
                         &mut self.viewport.show_rule_of_thirds,
                         self.viewport.scopes.open,
                         &mut self.viewport.gizmo_state,
-                        active_caption,
+                        active_cue,
                         self.lang,
                         actions,
                     );
                 });
             });
+        if self.viewport.preview_muted != prev_muted {
+            self.playback.set_preview_muted(self.viewport.preview_muted);
+        }
         if self.viewport.preview_quality != prev_preview_quality {
             self.playback
                 .set_decode_scale_div(self.viewport.preview_quality.decode_scale_div());
@@ -815,35 +991,70 @@ impl KadrApp {
             ctx.request_repaint();
         }
 
-        // Highlight the top resize handle of timeline_panel so it stands out cleanly on hover/drag
+        // Precision 1px hairline top resize highlight for timeline_panel
         let tl_rect = timeline_resp.response.rect;
         let divider_y = tl_rect.top();
         if tl_resize_active {
             ui.painter().hline(
                 tl_rect.x_range(),
                 divider_y,
-                egui::Stroke::new(3.0, theme::ACCENT_BLUE),
+                Stroke::new(2.0, theme::ACCENT_VERMILION),
             );
         } else if tl_resize_hovered {
             ui.painter().hline(
                 tl_rect.x_range(),
                 divider_y,
-                egui::Stroke::new(2.5, Color32::from_rgb(96, 165, 250)),
+                Stroke::new(1.5, theme::ACCENT_VIDEO),
             );
         }
         let pill_col = if tl_resize_active {
-            theme::ACCENT_BLUE
+            theme::ACCENT_VERMILION
         } else if tl_resize_hovered {
-            Color32::from_rgb(147, 197, 253)
+            theme::ACCENT_VIDEO
         } else {
-            Color32::from_rgb(76, 84, 102)
+            theme::BORDER_HAIRLINE
         };
-        let pill_rect = egui::Rect::from_center_size(
-            egui::pos2(tl_rect.center().x, divider_y),
-            egui::vec2(44.0, 3.0),
+        let pill_rect = Rect::from_center_size(
+            Pos2::new(tl_rect.center().x, divider_y),
+            Vec2::new(40.0, 2.5),
         );
         ui.painter()
-            .rect_filled(pill_rect, egui::CornerRadius::same(2), pill_col);
+            .rect_filled(pill_rect, CornerRadius::same(1), pill_col);
+    }
+
+    fn apply_ai_actions(
+        &mut self,
+        ctx: &egui::Context,
+        ai_actions: Vec<AiDialogAction>,
+        from_background_worker: bool,
+    ) {
+        let had_actions = !ai_actions.is_empty();
+        for act in ai_actions {
+            match act {
+                AiDialogAction::ReplaceCaptions(cues) => {
+                    let non_empty = !cues.is_empty();
+                    self.execute_command(Box::new(ReplaceCaptions::new(cues)));
+                    // Per spec Section 2.4: auto-collapse TinyASR workbench on completion
+                    // so the subtitle cue table immediately takes center stage.
+                    if from_background_worker && non_empty {
+                        self.ui_panels.captions_editor.ai_expanded = false;
+                    }
+                }
+                AiDialogAction::ApplyClipGain { clip_id, gain_db } => {
+                    self.apply_clip_gain(clip_id, gain_db);
+                }
+                AiDialogAction::CutSilences { clip_id, intervals } => {
+                    self.cut_clip_silences(clip_id, intervals);
+                }
+                AiDialogAction::ImportAudioFile(path) => {
+                    self.import_paths(ctx, &[path]);
+                }
+                AiDialogAction::Status(msg) => self.set_status(msg),
+            }
+        }
+        if had_actions {
+            ctx.request_repaint();
+        }
     }
 
     pub(super) fn show_modals(&mut self, ctx: &egui::Context, ui_locked: bool) {
@@ -917,37 +1128,13 @@ impl KadrApp {
             }
         }
 
-        // AI Studio, Smart Audio & Subtitles modal
+        // Always poll background AI / Smart Audio / Download workers even when Subtitles tab isn't open
         if !ui_locked {
-            let primary_selected = self.primary_selected_clip();
-            let ai_actions =
-                self.dialogs
-                    .ai_dialog
-                    .show(ctx, &self.project, primary_selected, self.lang);
-            let had_ai_actions = !ai_actions.is_empty();
-            for act in ai_actions {
-                match act {
-                    AiDialogAction::ReplaceCaptions(cues) => {
-                        self.execute_command(Box::new(ReplaceCaptions::new(cues)));
-                    }
-                    AiDialogAction::RemoveCaption(id) => {
-                        self.execute_command(Box::new(RemoveCaption::new(id)));
-                    }
-                    AiDialogAction::ApplyClipGain { clip_id, gain_db } => {
-                        self.apply_clip_gain(clip_id, gain_db);
-                    }
-                    AiDialogAction::CutSilences { clip_id, intervals } => {
-                        self.cut_clip_silences(clip_id, intervals);
-                    }
-                    AiDialogAction::ImportAudioFile(path) => {
-                        self.import_paths(ctx, &[path]);
-                    }
-                    AiDialogAction::Status(msg) => self.set_status(msg),
-                }
+            let bg_ai_actions = self.dialogs.ai_dialog.poll_background(ctx, self.lang);
+            if !bg_ai_actions.is_empty() {
+                self.apply_ai_actions(ctx, bg_ai_actions, true);
             }
-            if had_ai_actions {
-                ctx.request_repaint();
-            }
+            self.dialogs.ai_dialog.show_help_window(ctx, self.lang);
         }
 
         // Marker edit modal (label & color; blocked while export/recovery lock is active)
@@ -1174,5 +1361,77 @@ fn format_aspect_badge(w: u32, h: u32) -> String {
         (1440, 1080) => "4:3 · 1080p".to_string(),
         (2560, 1080) => "21:9 · 1080p".to_string(),
         _ => format!("{w}×{h}"),
+    }
+}
+
+/// Crisp vector-painted icons for the 48px left workspace rail (Precision Film-Table).
+fn draw_rail_icon(painter: &egui::Painter, center: Pos2, preset: WorkspacePreset, color: Color32) {
+    let s = Stroke::new(1.4, color);
+    match preset {
+        WorkspacePreset::Edit => {
+            // Filmstrip frame with sprocket ticks
+            let r = Rect::from_center_size(center, Vec2::new(15.0, 12.0));
+            painter.rect_stroke(r, CornerRadius::same(1), s, egui::StrokeKind::Inside);
+            painter.line_segment(
+                [
+                    Pos2::new(r.left() + 3.5, r.top()),
+                    Pos2::new(r.left() + 3.5, r.bottom()),
+                ],
+                Stroke::new(1.0, color),
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(r.right() - 3.5, r.top()),
+                    Pos2::new(r.right() - 3.5, r.bottom()),
+                ],
+                Stroke::new(1.0, color),
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(r.left() + 3.5, center.y),
+                    Pos2::new(r.right() - 3.5, center.y),
+                ],
+                Stroke::new(1.0, color),
+            );
+        }
+        WorkspacePreset::Color => {
+            // 3 interlocking color-grading wheels
+            painter.circle_stroke(Pos2::new(center.x, center.y - 3.0), 4.0, s);
+            painter.circle_stroke(Pos2::new(center.x - 3.5, center.y + 2.5), 4.0, s);
+            painter.circle_stroke(Pos2::new(center.x + 3.5, center.y + 2.5), 4.0, s);
+        }
+        WorkspacePreset::Audio => {
+            // 4-bar audio level / equalizer meter
+            let heights = [6.0_f32, 12.0, 9.0, 5.0];
+            for (i, h) in heights.iter().enumerate() {
+                let x = center.x - 5.25 + i as f32 * 3.5;
+                painter.line_segment(
+                    [
+                        Pos2::new(x, center.y + 6.0),
+                        Pos2::new(x, center.y + 6.0 - *h),
+                    ],
+                    Stroke::new(1.8, color),
+                );
+            }
+        }
+        WorkspacePreset::TitlesAi => {
+            // Rounded subtitle frame with two horizontal text lines
+            let r = Rect::from_center_size(center, Vec2::new(16.0, 12.0));
+            painter.rect_stroke(r, CornerRadius::same(2), s, egui::StrokeKind::Inside);
+            painter.line_segment(
+                [
+                    Pos2::new(r.left() + 3.0, center.y - 1.5),
+                    Pos2::new(r.right() - 3.0, center.y - 1.5),
+                ],
+                Stroke::new(1.3, color),
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(r.left() + 3.0, center.y + 2.5),
+                    Pos2::new(r.right() - 6.0, center.y + 2.5),
+                ],
+                Stroke::new(1.3, color),
+            );
+        }
     }
 }

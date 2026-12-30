@@ -3,9 +3,9 @@ mod caption_burnin;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use kadr_audio::render_timeline_audio_block_streaming;
 use kadr_core::{
-    ActiveVideoSource, BlendMode, CaptionCue, CaptionStyle, ClipEffectsParams, ClipId, MediaId,
-    Project, Rational, SequenceSettings, TICKS_PER_SECOND, Time, TransitionKind, VideoFrame,
-    caption_active_word_index, caption_pop_scale, is_opaque_fullscreen_geometry,
+    ActiveVideoSource, BlendMode, CaptionAppearance, CaptionCue, CaptionStyle, ClipEffectsParams,
+    ClipId, MediaId, Project, Rational, SequenceSettings, TICKS_PER_SECOND, Time, TransitionKind,
+    VideoFrame, caption_active_word_index, caption_pop_scale, is_opaque_fullscreen_geometry,
 };
 use kadr_media::{
     ExportCodecConfig, MediaError, Mp4Encoder, PtsIndex, StreamingAudioDecoder, VideoDecoder,
@@ -1456,9 +1456,17 @@ fn hash_effects<H: Hasher>(fx: &ClipEffectsParams, state: &mut H) {
     fx.blend_mode.hash(state);
 }
 
+fn effective_caption_appearance(project: &Project) -> CaptionAppearance {
+    let mut app = project.timeline.caption_appearance.sanitized();
+    if project.timeline.caption_style != app.style {
+        app.style = project.timeline.caption_style;
+    }
+    app
+}
+
 fn compute_frame_fingerprint(
     owned_layers: &[DecodedLayerMeta],
-    caption_overlay: Option<(&CaptionCue, CaptionStyle, Time)>,
+    caption_overlay: Option<(&CaptionCue, &CaptionAppearance, Time)>,
 ) -> (FrameFingerprint, u64) {
     let mut hasher = DefaultHasher::new();
     let mut clip_set_hasher = DefaultHasher::new();
@@ -1533,12 +1541,16 @@ fn compute_frame_fingerprint(
         }
     }
 
-    if let Some((cue, style, t)) = caption_overlay {
+    if let Some((cue, appearance, t)) = caption_overlay {
         1u8.hash(&mut hasher);
         cue.id.hash(&mut hasher);
         cue.text.hash(&mut hasher);
-        std::mem::discriminant(&style).hash(&mut hasher);
-        match style {
+        std::mem::discriminant(&appearance.style).hash(&mut hasher);
+        hash_f32(appearance.y_pos_norm, &mut hasher);
+        hash_f32(appearance.font_scale, &mut hasher);
+        hash_f32(appearance.bg_opacity, &mut hasher);
+        appearance.accent_color.hash(&mut hasher);
+        match appearance.style {
             CaptionStyle::Classic => {}
             CaptionStyle::ShortsPop => {
                 let pop_q = (caption_pop_scale(cue, t) * 1000.0).round() as i32;
@@ -1839,11 +1851,12 @@ fn stage_caption_sidecars(
     }
     if settings.export_ass_sidecar {
         let ass_path = settings.output_path.with_extension("ass");
-        let ass_text = kadr_core::format_ass_styled(
+        let appearance = effective_caption_appearance(project);
+        let ass_text = kadr_core::format_ass_with_appearance(
             &project.timeline.captions,
             settings.width,
             settings.height,
-            project.timeline.caption_style,
+            &appearance,
         );
         match stage_temp_file_synced(&ass_path, ass_text.as_bytes()) {
             Ok((tmp, guard)) => entries.push(("ASS", ass_path, tmp, guard)),
@@ -2162,6 +2175,7 @@ fn export_project_sync_inner(
     );
     emitter.send_progress(0, 0.0, 0.0, false);
 
+    let eff_caption_appearance = effective_caption_appearance(project);
     let mut yuv_planes = Yuv420pPlanes::default();
     let mut owned_layers: Vec<DecodedLayerMeta> = Vec::with_capacity(8);
     let mut render_layers_storage: Vec<RenderLayer<'static>> = Vec::with_capacity(8);
@@ -2197,7 +2211,7 @@ fn export_project_sync_inner(
         } else {
             None
         };
-        let caption_overlay = active_caption.map(|c| (c, project.timeline.caption_style, t));
+        let caption_overlay = active_caption.map(|c| (c, &eff_caption_appearance, t));
         let (fp, clip_set_sig) = compute_frame_fingerprint(&owned_layers, caption_overlay);
 
         let mut reused_cached = false;
@@ -2247,7 +2261,7 @@ fn export_project_sync_inner(
                         settings.width,
                         settings.height,
                         cue,
-                        project.timeline.caption_style,
+                        &eff_caption_appearance,
                         t,
                     );
                 }
@@ -2530,13 +2544,17 @@ mod tests {
 
         let (w, h) = (640u32, 360u32);
         for &style in CaptionStyle::ALL {
+            let appearance = CaptionAppearance {
+                style,
+                ..CaptionAppearance::default()
+            };
             let mut frame_t0 = vec![0u8; (w * h * 4) as usize];
             rasterizer.draw_caption_on_rgba(
                 &mut frame_t0,
                 w,
                 h,
                 &cue,
-                style,
+                &appearance,
                 Time::from_secs_f64(0.1),
             );
             assert!(
@@ -2554,7 +2572,7 @@ mod tests {
                     w,
                     h,
                     &cue,
-                    style,
+                    &appearance,
                     Time::from_secs_f64(1.0),
                 );
                 assert_ne!(

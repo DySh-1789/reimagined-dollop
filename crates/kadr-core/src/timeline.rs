@@ -429,6 +429,9 @@ pub struct Timeline {
     /// Active visual style preset for rendered captions. Defaults to `Classic` for backward compatibility.
     #[serde(default)]
     pub caption_style: crate::captions::CaptionStyle,
+    /// Full appearance parameters for subtitles (position, font scale, background opacity, accent color).
+    #[serde(default)]
+    pub caption_appearance: crate::captions::CaptionAppearance,
     /// When `true`, hides rendered captions in preview and timeline CC lane (`M` toggle).
     #[serde(default)]
     pub captions_hidden: bool,

@@ -7,8 +7,9 @@ pub(super) const TRACK_H: f32 = 54.0;
 pub(super) const TRACK_GAP: f32 = 4.0;
 pub(super) const DIVIDER_H: f32 = 6.0;
 pub(super) const TRIM_HANDLE_PX: f32 = 9.0;
-pub(super) const HSCROLL_H: f32 = 14.0;
-pub(super) const HSCROLL_ROW_H: f32 = HSCROLL_H + 4.0;
+pub(super) const HSCROLL_H: f32 = 12.0;
+pub(super) const STATUS_BAR_H: f32 = 26.0;
+pub(super) const HSCROLL_ROW_H: f32 = HSCROLL_H + STATUS_BAR_H + 6.0;
 pub(super) const HSCROLL_MIN_THUMB_W: f32 = 28.0;
 pub(super) const AUDIO_GAIN_MIN_DB: f32 = -48.0;
 pub(super) const AUDIO_GAIN_MAX_DB: f32 = 12.0;
@@ -126,6 +127,8 @@ pub struct TimelineViewState {
     pub scroll_secs: f32,
     /// When `true`, automatically scrolls the timeline viewport to keep the playhead in view during playback.
     pub follow_playhead: bool,
+    /// When `true`, magnetic snapping to clip edges, markers, and subtitles is enabled.
+    pub snap_enabled: bool,
     pub(super) active_drag: Option<ActiveTimelineDrag>,
     pub(super) pan_drag: Option<(f32, f32)>,
     pub(super) hscroll_drag: Option<HScrollDrag>,
@@ -139,6 +142,7 @@ impl Default for TimelineViewState {
             px_per_sec: 90.0,
             scroll_secs: 0.0,
             follow_playhead: true,
+            snap_enabled: true,
             active_drag: None,
             pan_drag: None,
             hscroll_drag: None,

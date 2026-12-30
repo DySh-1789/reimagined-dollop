@@ -7,8 +7,8 @@ use super::drag::{
     handle_caption_trim_drag, handle_clip_body_drag, handle_rolling_drag, handle_trim_drag,
 };
 use super::state::{
-    ActiveTimelineDrag, DIVIDER_H, HEADER_W, HSCROLL_H, HSCROLL_ROW_H, HScrollDrag, TRACK_GAP,
-    TRACK_H, TRIM_HANDLE_PX, TimelineViewState, TrackSlot, audio_gain_db_to_y,
+    ActiveTimelineDrag, DIVIDER_H, HEADER_W, HSCROLL_H, HSCROLL_ROW_H, HScrollDrag, STATUS_BAR_H,
+    TRACK_GAP, TRACK_H, TRIM_HANDLE_PX, TimelineViewState, TrackSlot, audio_gain_db_to_y,
     compute_hscroll_metrics, compute_hscroll_metrics_for_total, scroll_secs_from_thumb_left,
 };
 use crate::i18n::Language;
@@ -191,7 +191,7 @@ pub(super) fn build_track_rows(
         ui.add_space(TRACK_GAP);
     }
 
-    let tracks_max_h = (ui.available_height() - HSCROLL_ROW_H - 2.0).max(16.0);
+    let tracks_max_h = (ui.available_height() - HSCROLL_ROW_H - STATUS_BAR_H - 2.0).max(16.0);
     let tracks_area = egui::ScrollArea::vertical()
         .min_scrolled_height(16.0)
         .max_height(tracks_max_h)
@@ -452,13 +452,13 @@ fn paint_clip_visuals(
     let waveforms = ctx.waveforms;
     let lang = ctx.lang;
     let fill = if is_missing {
-        Color32::from_rgb(122, 34, 38)
+        Color32::from_rgb(112, 38, 40)
     } else if trk_kind == TrackKind::Video {
-        Color32::from_rgb(38, 71, 117)
+        Color32::from_rgb(44, 70, 102)
     } else {
-        Color32::from_rgb(28, 92, 78)
+        Color32::from_rgb(32, 76, 63)
     };
-    painter.rect_filled(clip_rect, CornerRadius::same(4), fill);
+    painter.rect_filled(clip_rect, CornerRadius::same(3), fill);
 
     // Paint thumbnail strip or waveform inside visible clip bounds only
     let clip_painter = painter.with_clip_rect(clip_visible);
@@ -509,7 +509,7 @@ fn paint_clip_visuals(
             let half_h = (clip_rect.height() - 18.0).max(6.0) * 0.45;
             let dx = vis_w / bins.max(1) as f32;
             let bar_half_w = 0.75_f32;
-            let col = Color32::from_rgb(134, 239, 172);
+            let col = Color32::from_rgb(92, 184, 154);
             let mut mesh = egui::Mesh::default();
             mesh.vertices.reserve(state.wave_scratch.len() * 4);
             mesh.indices.reserve(state.wave_scratch.len() * 6);
@@ -1549,7 +1549,9 @@ pub(super) fn paint_and_interact_tracks(
                         );
                         resp.clone().on_hover_text(tip);
                     }
-                    if resp.clicked_by(PointerButton::Primary) {
+                    if resp.double_clicked() {
+                        actions.push(AppAction::FocusCaptionEditor(cue.id));
+                    } else if resp.clicked_by(PointerButton::Primary) {
                         actions.push(AppAction::SelectCaption(Some(cue.id)));
                     }
                     if !cap_locked {
@@ -1562,10 +1564,10 @@ pub(super) fn paint_and_interact_tracks(
                     let lang = ctx.lang;
                     resp.context_menu(|ui| {
                         if ui
-                            .button(lang.t("Edit in Inspector", "Редактировать в инспекторе"))
+                            .button(lang.t("Edit in Subtitles Panel", "Редактировать текст"))
                             .clicked()
                         {
-                            actions.push(AppAction::SelectCaption(Some(cue_id)));
+                            actions.push(AppAction::FocusCaptionEditor(cue_id));
                             ui.close();
                         }
                         if !cap_locked {
@@ -1795,7 +1797,7 @@ pub(super) fn paint_canvas_overlays(
                 Pos2::new(ph_x, tracks_clip_rect.top()),
                 Pos2::new(ph_x, tracks_clip_rect.bottom()),
             ],
-            Stroke::new(1.8, Color32::from_rgb(248, 113, 113)),
+            Stroke::new(1.8, theme::ACCENT_VERMILION),
         );
     }
 }
@@ -1812,13 +1814,13 @@ pub(super) fn show_horizontal_scrollbar(
     let canvas_w = ctx.canvas_w;
     let enabled = ctx.enabled;
     let project = ctx.project;
-    let track_bottom = full_rect.bottom() - 1.0;
+    let track_bottom = full_rect.bottom() - STATUS_BAR_H - 2.0;
     let track_top = (track_bottom - HSCROLL_H).max(tracks_clip_rect.bottom() + 2.0);
     let track_rect = Rect::from_min_max(
         Pos2::new(canvas_left, track_top),
         Pos2::new(canvas_right, track_bottom),
     );
-    if track_rect.width() < 12.0 || track_rect.height() < 8.0 {
+    if track_rect.width() < 12.0 || track_rect.height() < 6.0 {
         return;
     }
 
@@ -1935,23 +1937,19 @@ pub(super) fn show_horizontal_scrollbar(
     }
 
     let sb_painter = ui.painter();
-    sb_painter.rect_filled(
-        track_rect,
-        CornerRadius::same(4),
-        Color32::from_rgb(16, 18, 24),
-    );
+    sb_painter.rect_filled(track_rect, CornerRadius::same(2), theme::BG_CANVAS);
     sb_painter.rect_stroke(
         track_rect,
-        CornerRadius::same(4),
-        Stroke::new(1.0, Color32::from_rgb(42, 47, 58)),
+        CornerRadius::same(2),
+        Stroke::new(1.0, theme::BORDER_HAIRLINE),
         egui::StrokeKind::Inside,
     );
     let thumb_col = if state.hscroll_drag.is_some() {
-        Color32::from_rgb(56, 189, 248)
+        theme::ACCENT_VIDEO
     } else if thumb_hovered {
-        Color32::from_rgb(110, 124, 148)
+        theme::TEXT_MUTED
     } else {
-        Color32::from_rgb(72, 82, 102)
+        Color32::from_rgb(64, 68, 78)
     };
-    sb_painter.rect_filled(thumb_rect, CornerRadius::same(4), thumb_col);
+    sb_painter.rect_filled(thumb_rect, CornerRadius::same(2), thumb_col);
 }

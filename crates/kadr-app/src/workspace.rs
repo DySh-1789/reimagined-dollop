@@ -35,15 +35,24 @@ impl WorkspacePreset {
 
     pub const fn label(self, lang: Language) -> &'static str {
         match self {
-            Self::Edit => lang.t("Edit", "Монтаж"),
+            Self::Edit => lang.t("Cut", "Монтаж"),
             Self::Color => lang.t("Color", "Цвет"),
-            Self::Audio => lang.t("Audio", "Аудио"),
-            Self::TitlesAi => lang.t("Titles & AI", "Титры и AI"),
+            Self::Audio => lang.t("Audio", "Звук"),
+            Self::TitlesAi => lang.t("Subtitles & AI", "Субтитры и AI"),
+        }
+    }
+
+    pub const fn rail_label(self, lang: Language) -> &'static str {
+        match self {
+            Self::Edit => lang.t("Cut", "Монтаж"),
+            Self::Color => lang.t("Color", "Цвет"),
+            Self::Audio => lang.t("Audio", "Звук"),
+            Self::TitlesAi => lang.t("CC / AI", "CC / AI"),
         }
     }
 
     pub const fn show_media_pool(self) -> bool {
-        matches!(self, Self::Edit | Self::TitlesAi)
+        matches!(self, Self::Edit)
     }
 
     pub const fn show_inspector(self) -> bool {
@@ -54,10 +63,6 @@ impl WorkspacePreset {
     }
 
     pub const fn show_vu_meter(self) -> bool {
-        matches!(self, Self::Edit | Self::Audio)
-    }
-
-    pub const fn wide_vu_meter(self) -> bool {
         matches!(self, Self::Audio)
     }
 }
@@ -73,8 +78,9 @@ mod tests {
         }
         assert!(WorkspacePreset::Edit.show_media_pool());
         assert!(!WorkspacePreset::Color.show_media_pool());
-        assert!(WorkspacePreset::Audio.wide_vu_meter());
-        assert!(WorkspacePreset::TitlesAi.show_media_pool());
+        assert!(!WorkspacePreset::TitlesAi.show_media_pool());
+        assert!(WorkspacePreset::Audio.show_vu_meter());
+        assert!(!WorkspacePreset::Edit.show_vu_meter());
         assert!(WorkspacePreset::TitlesAi.show_inspector());
     }
 }

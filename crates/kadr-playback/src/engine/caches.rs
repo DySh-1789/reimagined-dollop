@@ -365,6 +365,7 @@ pub(crate) struct AudioSharedState {
     pub(crate) stream_failed: Option<Arc<AtomicBool>>,
     pub(crate) feed_sample: CachePadded<AtomicU64>,
     pub(crate) playing_unity: AtomicBool,
+    pub(crate) preview_muted: AtomicBool,
     pub(crate) quit: AtomicBool,
     /// Condvar pair so `kadr-audio-feed` sleeps with 0% CPU while paused instead of polling.
     pub(crate) feed_lock: Mutex<()>,

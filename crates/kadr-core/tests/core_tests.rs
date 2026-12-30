@@ -3776,3 +3776,191 @@ fn v095_captions_lock_duplicate_ids_style_flags_and_styled_ass() {
     let active_overlap = proj.timeline.active_captions_at(Time::from_millis(2500));
     assert_eq!(active_overlap.len(), 2);
 }
+
+#[test]
+fn caption_appearance_sanitization_and_ass_formatting() {
+    let dirty = CaptionAppearance {
+        style: CaptionStyle::KaraokeHighlight,
+        y_pos_norm: f32::NAN,
+        font_scale: 9.0,
+        bg_opacity: -2.0,
+        accent_color: [0xE8, 0x5D, 0x3F, 0xFF], // Vermilion RGB -> ASS BGR 3F5DE8
+        burn_in_default: true,
+    };
+    let clean = dirty.sanitized();
+    assert!((clean.y_pos_norm - 0.84).abs() < 1e-5);
+    assert!((clean.font_scale - 2.0).abs() < 1e-5);
+    assert!((clean.bg_opacity - 0.0).abs() < 1e-5);
+    assert_eq!(clean.accent_color, [0xE8, 0x5D, 0x3F, 0xFF]);
+    assert!(clean.burn_in_default);
+
+    let clamped_low = CaptionAppearance {
+        style: CaptionStyle::Classic,
+        y_pos_norm: -1.0,
+        font_scale: 0.01,
+        bg_opacity: 4.5,
+        accent_color: [255, 255, 255, 255],
+        burn_in_default: false,
+    }
+    .sanitized();
+    assert!((clamped_low.y_pos_norm - 0.10).abs() < 1e-5);
+    assert!((clamped_low.font_scale - 0.50).abs() < 1e-5);
+    assert!((clamped_low.bg_opacity - 1.0).abs() < 1e-5);
+
+    let cue = CaptionCue::new(
+        Time::from_secs_f64(0.0),
+        Time::from_secs_f64(2.0),
+        "Precision Film Table",
+    );
+    let custom_app = CaptionAppearance {
+        style: CaptionStyle::KaraokeHighlight,
+        y_pos_norm: 0.70,
+        font_scale: 1.5,
+        bg_opacity: 0.5,
+        accent_color: [0xE8, 0x5D, 0x3F, 0xFF],
+        burn_in_default: true,
+    };
+    let ass = format_ass_with_appearance(&[cue], 1920, 1080, &custom_app);
+    assert!(
+        ass.contains("&H003F5DE8"),
+        "expected BGR vermilion accent color in ASS style: {ass}"
+    );
+    assert!(ass.contains("\\kf"), "expected karaoke timing tags: {ass}");
+
+    // Round-trip save/load preserves CaptionAppearance and keeps caption_style synced.
+    let dir = std::env::temp_dir().join(format!("kadr_cap_app_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("proj.kdr");
+    let mut proj = Project::new("cap_app");
+    proj.timeline.caption_appearance = custom_app;
+    proj.timeline.caption_style = custom_app.style;
+    save_project(&proj, &path).unwrap();
+    let loaded = load_project(&path).unwrap();
+    assert_eq!(loaded.timeline.caption_appearance, custom_app);
+    assert_eq!(
+        loaded.timeline.caption_style,
+        CaptionStyle::KaraokeHighlight
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn set_caption_appearance_split_and_merge_commands_undo_redo() {
+    let mut proj = Project::new("CaptionCmds");
+    let mut hist = History::new();
+
+    // 1. SetCaptionAppearance syncs legacy caption_style, rejects no-op, and supports undo/redo.
+    let default_app = proj.timeline.caption_appearance;
+    let noop = SetCaptionAppearance::new(default_app);
+    assert!(noop.is_captions_only());
+    assert!(hist.execute(&mut proj, Box::new(noop)).is_err());
+
+    let next_app = CaptionAppearance {
+        style: CaptionStyle::BoldBox,
+        y_pos_norm: 0.78,
+        font_scale: 1.25,
+        bg_opacity: 0.90,
+        accent_color: [217, 155, 38, 255],
+        burn_in_default: true,
+    };
+    hist.execute(&mut proj, Box::new(SetCaptionAppearance::new(next_app)))
+        .unwrap();
+    assert_eq!(proj.timeline.caption_appearance, next_app);
+    assert_eq!(proj.timeline.caption_style, CaptionStyle::BoldBox);
+    assert!(hist.undo(&mut proj));
+    assert_eq!(proj.timeline.caption_appearance, default_app);
+    assert_eq!(proj.timeline.caption_style, CaptionStyle::Classic);
+    assert!(hist.redo(&mut proj).unwrap());
+    assert_eq!(proj.timeline.caption_appearance, next_app);
+
+    // 2. SplitCaption with word timestamps + bounds checks + undo/redo.
+    let word_cue = CaptionCue::with_words(
+        Time::from_secs_f64(1.0),
+        Time::from_secs_f64(4.0),
+        "One two three four",
+        vec![
+            CaptionWord {
+                text: "One".into(),
+                start: Time::from_secs_f64(1.0),
+                end: Time::from_secs_f64(1.6),
+            },
+            CaptionWord {
+                text: "two".into(),
+                start: Time::from_secs_f64(1.6),
+                end: Time::from_secs_f64(2.4),
+            },
+            CaptionWord {
+                text: "three".into(),
+                start: Time::from_secs_f64(2.4),
+                end: Time::from_secs_f64(3.2),
+            },
+            CaptionWord {
+                text: "four".into(),
+                start: Time::from_secs_f64(3.2),
+                end: Time::from_secs_f64(4.0),
+            },
+        ],
+    );
+    let cue_id = word_cue.id;
+    hist.execute(&mut proj, Box::new(ReplaceCaptions::new(vec![word_cue])))
+        .unwrap();
+
+    // Reject split outside interior bounds.
+    let bad_split = SplitCaption::new(cue_id, Time::from_secs_f64(1.0));
+    assert!(bad_split.is_captions_only());
+    assert!(hist.execute(&mut proj, Box::new(bad_split)).is_err());
+
+    let before_split = proj.clone();
+    hist.execute(
+        &mut proj,
+        Box::new(SplitCaption::new(cue_id, Time::from_secs_f64(2.4))),
+    )
+    .unwrap();
+    assert_eq!(proj.timeline.captions.len(), 2);
+    assert_eq!(proj.timeline.captions[0].text, "One two");
+    assert_eq!(proj.timeline.captions[0].end, Time::from_secs_f64(2.4));
+    assert_eq!(proj.timeline.captions[1].text, "three four");
+    assert_eq!(proj.timeline.captions[1].start, Time::from_secs_f64(2.4));
+
+    // 3. MergeCaptions joins the two cues back together and undoes cleanly.
+    let first_id = proj.timeline.captions[0].id;
+    let second_id = proj.timeline.captions[1].id;
+    let merge_cmd = MergeCaptions::new(first_id, second_id);
+    assert!(merge_cmd.is_captions_only());
+    let before_merge = proj.clone();
+    hist.execute(&mut proj, Box::new(merge_cmd)).unwrap();
+    assert_eq!(proj.timeline.captions.len(), 1);
+    assert_eq!(proj.timeline.captions[0].text, "One two three four");
+    assert_eq!(proj.timeline.captions[0].start, Time::from_secs_f64(1.0));
+    assert_eq!(proj.timeline.captions[0].end, Time::from_secs_f64(4.0));
+    assert_eq!(proj.timeline.captions[0].words.len(), 4);
+
+    assert!(hist.undo(&mut proj));
+    assert_eq!(proj, before_merge);
+    assert!(hist.undo(&mut proj));
+    assert_eq!(proj, before_split);
+
+    // 4. SplitCaption proportional text fallback when words vec is empty.
+    let plain_cue = CaptionCue::new(
+        Time::from_secs_f64(5.0),
+        Time::from_secs_f64(9.0),
+        "Alpha beta gamma delta",
+    );
+    let plain_id = plain_cue.id;
+    hist.execute(&mut proj, Box::new(AddCaption::new(plain_cue)))
+        .unwrap();
+    hist.execute(
+        &mut proj,
+        Box::new(SplitCaption::new(plain_id, Time::from_secs_f64(7.0))),
+    )
+    .unwrap();
+    let split_parts: Vec<&CaptionCue> = proj
+        .timeline
+        .captions
+        .iter()
+        .filter(|c| c.start >= Time::from_secs_f64(5.0))
+        .collect();
+    assert_eq!(split_parts.len(), 2);
+    assert_eq!(split_parts[0].text, "Alpha beta");
+    assert_eq!(split_parts[1].text, "gamma delta");
+}

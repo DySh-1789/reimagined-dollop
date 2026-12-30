@@ -1,8 +1,13 @@
 use super::TimelineCtx;
-use super::state::{HEADER_W, RULER_H, TimelineViewState, WheelAction, apply_timeline_wheel};
+use super::state::{
+    HEADER_W, RULER_H, STATUS_BAR_H, TimelineViewState, WheelAction, apply_timeline_wheel,
+};
 use crate::i18n::Language;
 use crate::panels::{AppAction, EditTool};
-use egui::{Color32, FontId, PointerButton, Pos2, Rect, Sense, Stroke, Vec2};
+use crate::theme;
+use egui::{
+    Color32, CornerRadius, FontId, PointerButton, Pos2, Rect, RichText, Sense, Stroke, Vec2,
+};
 use kadr_core::{AddTrack, MarkerColor, Project, RemoveMarker, Time, TrackKind, UpdateMarker};
 use kadr_playback::PlaybackEngine;
 
@@ -15,7 +20,6 @@ pub(super) fn show_top_toolbar_and_ruler(
 ) {
     let project = ctx.project;
     let lang = ctx.lang;
-    let edit_tool = ctx.edit_tool;
     let enabled = ctx.enabled;
     let canvas_left = ctx.canvas_left;
     let canvas_w = ctx.canvas_w;
@@ -30,61 +34,48 @@ pub(super) fn show_top_toolbar_and_ruler(
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
         |ui| {
             ui.set_clip_rect(toolbar_rect);
-            ui.spacing_mut().item_spacing.x = 2.0;
-            ui.spacing_mut().button_padding = Vec2::new(4.0, 2.0);
-            if ui
-                .small_button("+V")
-                .on_hover_text(lang.t("Add Video Track", "Добавить видеодорожку"))
-                .clicked()
-            {
-                let n = project.timeline.video_tracks.len() + 1;
-                actions.push(AppAction::ExecuteCommand(Box::new(AddTrack::new(
-                    TrackKind::Video,
-                    format!("V{n}"),
-                ))));
-            }
-            if ui
-                .small_button("+A")
-                .on_hover_text(lang.t("Add Audio Track", "Добавить аудиодорожку"))
-                .clicked()
-            {
-                let n = project.timeline.audio_tracks.len() + 1;
-                actions.push(AppAction::ExecuteCommand(Box::new(AddTrack::new(
-                    TrackKind::Audio,
-                    format!("A{n}"),
-                ))));
-            }
-            if ui
-                .small_button("+M")
-                .on_hover_text(lang.t("Add Marker at Playhead (M)", "Добавить маркер (M)"))
-                .clicked()
-            {
-                actions.push(AppAction::AddMarkerAt {
-                    time: playback.playhead(),
-                    clip_id: None,
-                });
-            }
-            ui.separator();
-            for tool in EditTool::ALL {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.spacing_mut().button_padding = Vec2::new(5.0, 2.0);
+            ui.label(
+                RichText::new(lang.t("Tracks", "Дорожки"))
+                    .size(11.0)
+                    .color(theme::TEXT_MUTED),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 3.0;
                 if ui
-                    .selectable_label(edit_tool == tool, tool.short_label())
-                    .on_hover_text(tool.tooltip(lang))
+                    .small_button("+M")
+                    .on_hover_text(lang.t("Add Marker at Playhead (M)", "Добавить маркер (M)"))
                     .clicked()
                 {
-                    actions.push(AppAction::SetEditTool(tool));
+                    actions.push(AppAction::AddMarkerAt {
+                        time: playback.playhead(),
+                        clip_id: None,
+                    });
                 }
-            }
-            ui.separator();
-            if ui
-                .selectable_label(state.follow_playhead, ">>")
-                .on_hover_text(lang.t(
-                    "Auto-scroll timeline with playhead",
-                    "Автоскролл таймлайна за воспроизведением",
-                ))
-                .clicked()
-            {
-                state.follow_playhead = !state.follow_playhead;
-            }
+                if ui
+                    .small_button("+A")
+                    .on_hover_text(lang.t("Add Audio Track", "Добавить аудиодорожку"))
+                    .clicked()
+                {
+                    let n = project.timeline.audio_tracks.len() + 1;
+                    actions.push(AppAction::ExecuteCommand(Box::new(AddTrack::new(
+                        TrackKind::Audio,
+                        format!("A{n}"),
+                    ))));
+                }
+                if ui
+                    .small_button("+V")
+                    .on_hover_text(lang.t("Add Video Track", "Добавить видеодорожку"))
+                    .clicked()
+                {
+                    let n = project.timeline.video_tracks.len() + 1;
+                    actions.push(AppAction::ExecuteCommand(Box::new(AddTrack::new(
+                        TrackKind::Video,
+                        format!("V{n}"),
+                    ))));
+                }
+            });
         },
     );
 
@@ -141,12 +132,24 @@ pub(super) fn show_top_toolbar_and_ruler(
     draw_ruler(ui, ruler_rect, project, playback, state, lang, actions);
 
     let snap_ruler = |raw_s: f64| -> Time {
-        if ui.input(|i| i.modifiers.alt) {
+        if !state.snap_enabled || ui.input(|i| i.modifiers.alt) {
             return Time::from_secs_f64(raw_s);
         }
         let thresh = (8.0 / state.px_per_sec.max(1.0)) as f64;
         let mut best = raw_s;
         let mut best_d = thresh;
+        for trk in project.timeline.all_tracks() {
+            for clip in &trk.clips {
+                for edge in [clip.timeline_start, clip.timeline_end()] {
+                    let es = edge.as_secs_f64();
+                    let d = (raw_s - es).abs();
+                    if d < best_d {
+                        best_d = d;
+                        best = es;
+                    }
+                }
+            }
+        }
         for (mt, _) in project.timeline.resolved_markers() {
             let ms = mt.as_secs_f64();
             let d = (raw_s - ms).abs();
@@ -189,6 +192,136 @@ pub(super) fn show_top_toolbar_and_ruler(
     }
 }
 
+/// Compact bottom timeline tool & zoom status bar matching Figure 1 (Section 2.5).
+pub(super) fn show_bottom_tool_bar(
+    ui: &mut egui::Ui,
+    ctx: &TimelineCtx<'_>,
+    state: &mut TimelineViewState,
+    actions: &mut Vec<AppAction>,
+) {
+    let full_rect = ctx.full_rect;
+    let lang = ctx.lang;
+    let bar_rect = Rect::from_min_max(
+        Pos2::new(
+            full_rect.left(),
+            (full_rect.bottom() - STATUS_BAR_H).max(full_rect.top()),
+        ),
+        full_rect.max,
+    );
+    ui.painter()
+        .rect_filled(bar_rect, CornerRadius::ZERO, theme::BG_PANEL);
+    ui.painter().line_segment(
+        [bar_rect.left_top(), bar_rect.right_top()],
+        Stroke::new(1.0, theme::BORDER_HAIRLINE),
+    );
+
+    let mut bar_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(bar_rect.shrink2(Vec2::new(6.0, 1.0)))
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    bar_ui.set_clip_rect(bar_rect);
+    {
+        let ui = &mut bar_ui;
+        ui.spacing_mut().item_spacing.x = 6.0;
+
+        // Joined EditTool segmented switcher: V | B | N | Y | U
+        let mut tool = ctx.edit_tool;
+        ui.allocate_ui_with_layout(
+            Vec2::new(136.0, 20.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                if theme::segmented_control(
+                    ui,
+                    &mut tool,
+                    &[
+                        (EditTool::Select, "V"),
+                        (EditTool::Ripple, "B"),
+                        (EditTool::Rolling, "N"),
+                        (EditTool::Slip, "Y"),
+                        (EditTool::Slide, "U"),
+                    ],
+                ) {
+                    actions.push(AppAction::SetEditTool(tool));
+                }
+            },
+        );
+
+        // Magnetic Snap toggle
+        if theme::pill_toggle(
+            ui,
+            lang.t("Snap", "Магнит"),
+            state.snap_enabled,
+            theme::ACCENT_VIDEO,
+        )
+        .on_hover_text(lang.t(
+            "Magnetic snapping to clips, markers & subtitles (hold Alt to temporarily bypass)",
+            "Магнитная привязка к клипам, маркерам и субтитрам (Alt — временно отключить)",
+        ))
+        .clicked()
+        {
+            state.snap_enabled = !state.snap_enabled;
+        }
+
+        // Follow Playhead auto-scroll toggle (Amber when active)
+        if theme::pill_toggle(
+            ui,
+            lang.t("Follow >>", "Автоскролл >>"),
+            state.follow_playhead,
+            theme::ACCENT_AMBER,
+        )
+        .on_hover_text(lang.t(
+            "Auto-scroll timeline viewport to follow playhead during playback",
+            "Автоскролл таймлайна вслед за курсором при воспроизведении",
+        ))
+        .clicked()
+        {
+            state.follow_playhead = !state.follow_playhead;
+        }
+
+        // Right side: compact Timeline Zoom scrubber (- / bar / + / Fit)
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if ui
+                .small_button(lang.t("Fit", "Всё"))
+                .on_hover_text(lang.t(
+                    "Fit entire timeline duration into viewport",
+                    "Вписать весь таймлайн в окно",
+                ))
+                .clicked()
+            {
+                let dur_s = ctx.project.timeline.duration().as_secs_f64().max(5.0) as f32;
+                state.px_per_sec = ((ctx.canvas_w * 0.92) / dur_s).clamp(12.0, 400.0);
+                state.scroll_secs = 0.0;
+            }
+            if ui
+                .small_button("+")
+                .on_hover_text(lang.t("Zoom in", "Приблизить"))
+                .clicked()
+            {
+                state.px_per_sec = (state.px_per_sec * 1.25).clamp(12.0, 400.0);
+            }
+            ui.add(
+                egui::Slider::new(&mut state.px_per_sec, 12.0..=400.0)
+                    .logarithmic(true)
+                    .show_value(false),
+            );
+            if ui
+                .small_button("−")
+                .on_hover_text(lang.t("Zoom out", "Отдалить"))
+                .clicked()
+            {
+                state.px_per_sec = (state.px_per_sec / 1.25).clamp(12.0, 400.0);
+            }
+            ui.label(
+                RichText::new(lang.t("Zoom", "Масштаб"))
+                    .size(11.0)
+                    .color(theme::TEXT_MUTED),
+            );
+        });
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_ruler(
     ui: &mut egui::Ui,
@@ -200,10 +333,10 @@ fn draw_ruler(
     actions: &mut Vec<AppAction>,
 ) {
     let painter = ui.painter().with_clip_rect(rect);
-    painter.rect_filled(rect, 0.0, Color32::from_rgb(20, 22, 28));
+    painter.rect_filled(rect, 0.0, theme::BG_CANVAS);
     painter.line_segment(
         [rect.left_bottom(), rect.right_bottom()],
-        Stroke::new(1.0, Color32::from_rgb(55, 62, 76)),
+        Stroke::new(1.0, theme::BORDER_HAIRLINE),
     );
 
     let step_secs = choose_tick_step(state.px_per_sec);
@@ -215,10 +348,10 @@ fn draw_ruler(
         let x = state.time_to_x(Time::from_secs_f64(t), rect.left());
         painter.line_segment(
             [
-                Pos2::new(x, rect.bottom() - 10.0),
+                Pos2::new(x, rect.bottom() - 9.0),
                 Pos2::new(x, rect.bottom()),
             ],
-            Stroke::new(1.0, Color32::from_rgb(130, 140, 158)),
+            Stroke::new(1.0, theme::TEXT_MUTED.gamma_multiply(0.55)),
         );
         let label = Time::from_secs_f64(t).format_timecode(project.settings.fps);
         painter.text(
@@ -226,7 +359,7 @@ fn draw_ruler(
             egui::Align2::LEFT_TOP,
             label,
             FontId::monospace(10.0),
-            Color32::from_rgb(165, 175, 192),
+            theme::TEXT_MUTED,
         );
         t += step_secs;
     }
@@ -327,7 +460,7 @@ fn draw_ruler(
         ];
         painter.add(egui::Shape::convex_polygon(
             head.to_vec(),
-            Color32::from_rgb(248, 113, 113),
+            theme::ACCENT_VERMILION,
             Stroke::NONE,
         ));
     }

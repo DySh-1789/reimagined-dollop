@@ -1,6 +1,8 @@
 use super::KadrApp;
 use super::state::MarkerEditPrompt;
+use crate::dialogs::ai::AiWorkbenchTab;
 use crate::dialogs::command_palette::PaletteCommand;
+use crate::panels::inspector::InspectorTab;
 use crate::panels::{AppAction, EditTool};
 use crate::shortcuts::{self, ShortcutAction};
 use crate::workspace::WorkspacePreset;
@@ -9,10 +11,10 @@ use kadr_core::{
     ClearKeyframes, Clip, ClipAttributesClipboard, ClipId, ClipPropsSnapshot, ColorPreset, Command,
     CompoundCommand, EditError, InsertFreezeFrame, LinkId, LutGradeParams, Marker, MarkerColor,
     MediaId, PasteClipAttributes, Project, Rational, RemoveAudioOnly, RemoveCaption, RemoveClips,
-    RemoveKeyframe, RemoveTitle, RemoveTransition, ReplaceClipAudio, RippleDelete, SetCaptionStyle,
-    SetCaptionsTrackFlags, SetClipAudioDsp, SetClipEffects, SetClipProps, SetKeyframe,
-    SetSequenceSettings, SetTransitionKind, SplitAt, Time, TitlePreset, Track, TrackId, TrackKind,
-    UnlinkClips, UpdateTitle, format_youtube_chapters, remove_autosave,
+    RemoveKeyframe, RemoveTitle, RemoveTransition, ReplaceClipAudio, RippleDelete,
+    SetCaptionAppearance, SetCaptionStyle, SetCaptionsTrackFlags, SetClipAudioDsp, SetClipEffects,
+    SetClipProps, SetKeyframe, SetSequenceSettings, SetTransitionKind, SplitAt, Time, TitlePreset,
+    Track, TrackId, TrackKind, UnlinkClips, UpdateTitle, format_youtube_chapters, remove_autosave,
 };
 use kadr_playback::PlaybackState;
 use std::any::Any;
@@ -554,7 +556,7 @@ impl KadrApp {
         ));
     }
 
-    fn insert_freeze_frame_at(
+    pub(super) fn insert_freeze_frame_at(
         &mut self,
         track_id: Option<TrackId>,
         clip_id: Option<ClipId>,
@@ -1132,7 +1134,8 @@ impl KadrApp {
             }
             ShortcutAction::Import => self.open_import_dialog(ctx),
             ShortcutAction::OpenAiStudio => {
-                self.dialogs.ai_dialog.open = true;
+                self.ui_panels.inspector_tab = InspectorTab::Subtitles;
+                self.ui_panels.captions_editor.ai_expanded = true;
             }
         }
     }
@@ -1156,10 +1159,13 @@ impl KadrApp {
                 }
             }
             PaletteCommand::OpenAiDialog => {
-                self.dialogs.ai_dialog.open = true;
+                self.ui_panels.inspector_tab = InspectorTab::Subtitles;
+                self.ui_panels.captions_editor.ai_expanded = true;
             }
             PaletteCommand::AutoCutSilence => {
-                self.dialogs.ai_dialog.open = true;
+                self.ui_panels.inspector_tab = InspectorTab::Subtitles;
+                self.ui_panels.captions_editor.ai_expanded = true;
+                self.ui_panels.captions_editor.ai_sub_tab = AiWorkbenchTab::SmartAudio;
                 let primary = self.primary_selected_clip();
                 self.dialogs.ai_dialog.trigger_auto_cut_silence(
                     ctx,
@@ -1340,7 +1346,6 @@ impl KadrApp {
         // active; Command Palette itself still accepts Ctrl+K to toggle closed).
         if !ui_locked
             && self.dialogs.export_dialog.is_none()
-            && !self.dialogs.ai_dialog.open
             && !self.dialogs.close_confirm_open
             && self.dialogs.marker_edit.is_none()
             && let Some(act) =
@@ -1356,7 +1361,8 @@ impl KadrApp {
             match action {
                 AppAction::OpenImportDialog => self.open_import_dialog(ctx),
                 AppAction::OpenAiDialog => {
-                    self.dialogs.ai_dialog.open = true;
+                    self.ui_panels.inspector_tab = InspectorTab::Subtitles;
+                    self.ui_panels.captions_editor.ai_expanded = true;
                 }
                 AppAction::RelocateAsset(media_id) => self.relocate_asset(ctx, media_id),
                 AppAction::GenerateProxy(media_id, res) => {
@@ -1452,7 +1458,17 @@ impl KadrApp {
                         self.primary_selected = None;
                         self.selected_transition = None;
                         self.selected_title = None;
+                        self.ui_panels.inspector_tab = InspectorTab::Subtitles;
                     }
+                }
+                AppAction::FocusCaptionEditor(cid) => {
+                    self.selected_caption = Some(cid);
+                    self.selected_clips.clear();
+                    self.primary_selected = None;
+                    self.selected_transition = None;
+                    self.selected_title = None;
+                    self.ui_panels.inspector_tab = InspectorTab::Subtitles;
+                    self.ui_panels.captions_editor.focus_cue = Some(cid);
                 }
                 AppAction::AddTitlePreset(preset) => {
                     self.add_title_preset(preset, None);
@@ -1467,15 +1483,10 @@ impl KadrApp {
                         self.selected_title = None;
                     }
                 }
-                AppAction::SetCaptionStyle(style) => {
+                AppAction::SetCaptionAppearance(appearance) => {
                     let before_rev = self.history.revision();
-                    self.execute_command(Box::new(SetCaptionStyle::new(style)));
+                    self.execute_command(Box::new(SetCaptionAppearance::new(appearance)));
                     if self.history.revision() != before_rev {
-                        self.set_status(format!(
-                            "{}: {}",
-                            self.lang.t("Caption style", "Стиль субтитров"),
-                            self.lang.t(style.label(), style.label_ru())
-                        ));
                         ctx.request_repaint();
                     }
                 }
