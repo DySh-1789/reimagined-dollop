@@ -1,6 +1,7 @@
 use super::KadrApp;
 use crate::dialogs::ai::AiDialogAction;
 use crate::dialogs::export::{self, ExportDialogEvent};
+use crate::icons;
 use crate::panels::inspector::InspectorTab;
 use crate::panels::{self, AppAction};
 use crate::theme;
@@ -475,20 +476,29 @@ impl KadrApp {
                                 self.open_export_dialog();
                             }
 
-                            let palette_btn =
-                                egui::Button::new(RichText::new("⌘  Ctrl+K").size(11.0).color(
-                                    if self.dialogs.command_palette.open {
-                                        theme::TEXT_PRIMARY
-                                    } else {
-                                        theme::TEXT_MUTED
-                                    },
-                                ))
-                                .fill(theme::BG_ELEVATED)
-                                .stroke(Stroke::new(1.0, theme::BORDER_HAIRLINE))
-                                .corner_radius(CornerRadius::same(3))
-                                .min_size(Vec2::new(72.0, 24.0));
-                            if ui
-                                .add(palette_btn)
+                            let palette_col = if self.dialogs.command_palette.open {
+                                theme::TEXT_PRIMARY
+                            } else {
+                                theme::TEXT_MUTED
+                            };
+                            let palette_btn = egui::Button::new(
+                                RichText::new("    Ctrl+K").size(11.0).color(palette_col),
+                            )
+                            .fill(theme::BG_ELEVATED)
+                            .stroke(Stroke::new(1.0, theme::BORDER_HAIRLINE))
+                            .corner_radius(CornerRadius::same(3))
+                            .min_size(Vec2::new(70.0, 24.0));
+                            let palette_resp = ui.add(palette_btn);
+                            icons::draw_search(
+                                ui.painter(),
+                                Pos2::new(
+                                    palette_resp.rect.left() + 13.0,
+                                    palette_resp.rect.center().y,
+                                ),
+                                10.5,
+                                palette_col,
+                            );
+                            if palette_resp
                                 .on_hover_text(
                                     lang.t("Command Palette (Ctrl+K)", "Палитра команд (Ctrl+K)"),
                                 )
@@ -523,16 +533,11 @@ impl KadrApp {
                                                 .color(theme::TEXT_PRIMARY),
                                         );
                                         if self.session.unsaved_changes {
-                                            ui.label(
-                                                RichText::new("•")
-                                                    .strong()
-                                                    .size(14.0)
-                                                    .color(theme::ACCENT_AMBER),
-                                            )
-                                            .on_hover_text(lang.t(
-                                                "Unsaved changes",
-                                                "Есть несохранённые изменения",
-                                            ));
+                                            icons::inline_dot(ui, 6.0, theme::ACCENT_AMBER)
+                                                .on_hover_text(lang.t(
+                                                    "Unsaved changes",
+                                                    "Есть несохранённые изменения",
+                                                ));
                                         }
 
                                         let cur_dims = (
@@ -726,8 +731,17 @@ impl KadrApp {
                         ui.add_space(2.0);
 
                         // Settings menu button (Language, RAM, VRAM, Proxies, HW Decode)
-                        ui.menu_button(
-                            RichText::new("⚙").size(16.0).color(theme::TEXT_MUTED),
+                        let gear_btn = egui::Button::new("")
+                            .fill(Color32::TRANSPARENT)
+                            .stroke(Stroke::NONE)
+                            .min_size(Vec2::new(30.0, 28.0));
+                        icons::icon_menu_button(
+                            ui,
+                            gear_btn,
+                            theme::TEXT_MUTED,
+                            |painter, center, col| {
+                                icons::draw_gear(painter, center, 15.0, col);
+                            },
                             |ui| {
                                 ui.set_min_width(220.0);
                                 ui.label(
@@ -1170,10 +1184,20 @@ impl KadrApp {
                             let [r, g, b] = color.rgb();
                             let swatch = Color32::from_rgb(r, g, b);
                             let selected = prompt.color == color;
-                            let btn = egui::Button::new(if selected { "●" } else { " " })
+                            let btn = egui::Button::new("")
                                 .fill(swatch)
                                 .min_size(egui::vec2(22.0, 20.0));
-                            if ui.add(btn).on_hover_text(color.name()).clicked() {
+                            let resp = ui.add(btn).on_hover_text(color.name());
+                            if selected {
+                                let lum = 0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32;
+                                let dot_col = if lum > 165.0 {
+                                    Color32::from_rgb(20, 22, 26)
+                                } else {
+                                    Color32::WHITE
+                                };
+                                icons::draw_dot(ui.painter(), resp.rect.center(), 3.2, dot_col);
+                            }
+                            if resp.clicked() {
                                 prompt.color = color;
                             }
                         }

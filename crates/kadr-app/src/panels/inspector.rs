@@ -283,23 +283,28 @@ fn keyframed_slider_row(
         } else {
             theme::TEXT_MUTED
         };
-        let kf_btn = ui
-            .add(
-                egui::Button::new(RichText::new("◆").size(10.5).color(diamond_color))
-                    .small()
-                    .frame(false),
+        let kf_btn = crate::icons::icon_button(
+            ui,
+            egui::Vec2::new(16.0, 16.0),
+            Color32::TRANSPARENT,
+            egui::Stroke::NONE,
+            egui::CornerRadius::same(2),
+            diamond_color,
+            |painter, center, col| {
+                crate::icons::draw_diamond(painter, center, 7.5, col);
+            },
+        )
+        .on_hover_text(if active_kf.is_some() {
+            lang.t(
+                "Remove keyframe (Alt+click scrubber, right-click to clear)",
+                "Удалить ключ (Alt+клик по полосе, ПКМ — очистить)",
             )
-            .on_hover_text(if active_kf.is_some() {
-                lang.t(
-                    "Remove keyframe (Alt+click scrubber, right-click to clear)",
-                    "Удалить ключ (Alt+клик по полосе, ПКМ — очистить)",
-                )
-            } else {
-                lang.t(
-                    "Add keyframe at playhead (Alt+click scrubber, right-click to clear)",
-                    "Добавить ключ (Alt+клик по полосе, ПКМ — очистить)",
-                )
-            });
+        } else {
+            lang.t(
+                "Add keyframe at playhead (Alt+click scrubber, right-click to clear)",
+                "Добавить ключ (Alt+клик по полосе, ПКМ — очистить)",
+            )
+        });
 
         if kf_btn.clicked() {
             toggle_kf = true;

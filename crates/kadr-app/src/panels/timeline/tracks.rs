@@ -604,34 +604,54 @@ fn paint_clip_visuals(
         let mut badge_right = clip_rect.right() - 3.0;
         let badge_top = clip_rect.top() + 1.5;
         let badge_h = 11.0;
-        let mut draw_badge = |text: &str, width: f32, bg: Color32, fg: Color32| {
-            let left = badge_right - width;
+        let draw_badge =
+            |badge_right: &mut f32, text: &str, width: f32, bg: Color32, fg: Color32| {
+                let left = *badge_right - width;
+                if left > clip_rect.left() + 28.0 {
+                    let r =
+                        Rect::from_min_size(Pos2::new(left, badge_top), Vec2::new(width, badge_h));
+                    clip_painter.rect_filled(r, CornerRadius::same(2), bg);
+                    clip_painter.text(
+                        r.center(),
+                        egui::Align2::CENTER_CENTER,
+                        text,
+                        FontId::monospace(8.5),
+                        fg,
+                    );
+                    *badge_right = left - 2.0;
+                }
+            };
+        if has_eq {
+            draw_badge(
+                &mut badge_right,
+                "EQ",
+                17.0,
+                theme::ACCENT_EMERALD,
+                Color32::WHITE,
+            );
+        }
+        if has_kf {
+            let left = badge_right - 12.0;
             if left > clip_rect.left() + 28.0 {
-                let r = Rect::from_min_size(Pos2::new(left, badge_top), Vec2::new(width, badge_h));
-                clip_painter.rect_filled(r, CornerRadius::same(2), bg);
-                clip_painter.text(
+                let r = Rect::from_min_size(Pos2::new(left, badge_top), Vec2::new(12.0, badge_h));
+                clip_painter.rect_filled(r, CornerRadius::same(2), theme::ACCENT_AMBER);
+                crate::icons::draw_diamond(
+                    &clip_painter,
                     r.center(),
-                    egui::Align2::CENTER_CENTER,
-                    text,
-                    FontId::monospace(8.5),
-                    fg,
+                    6.5,
+                    Color32::from_rgb(16, 17, 20),
                 );
                 badge_right = left - 2.0;
             }
-        };
-        if has_eq {
-            draw_badge("EQ", 17.0, theme::ACCENT_EMERALD, Color32::WHITE);
-        }
-        if has_kf {
-            draw_badge(
-                "◆",
-                12.0,
-                theme::ACCENT_AMBER,
-                Color32::from_rgb(16, 17, 20),
-            );
         }
         if has_fx {
-            draw_badge("FX", 17.0, theme::ACCENT_BLUE, Color32::WHITE);
+            draw_badge(
+                &mut badge_right,
+                "FX",
+                17.0,
+                theme::ACCENT_BLUE,
+                Color32::WHITE,
+            );
         }
     }
 

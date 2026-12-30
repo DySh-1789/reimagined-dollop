@@ -1,5 +1,6 @@
 use super::AppAction;
 use crate::i18n::Language;
+use crate::icons;
 use crate::theme;
 use egui::{
     Align2, Color32, CornerRadius, CursorIcon, FontId, PointerButton, Pos2, Rect, Sense, Stroke,
@@ -690,14 +691,15 @@ pub fn show(
                         || *show_rule_of_thirds
                         || playback.effects_bypass()
                         || scopes_open;
-                    ui.menu_button(
-                        egui::RichText::new(lang.t("Overlays ▾", "Оверлеи ▾"))
-                            .size(11.0)
-                            .color(if any_overlay {
-                                theme::TEXT_PRIMARY
-                            } else {
-                                theme::TEXT_MUTED
-                            }),
+                    icons::menu_button_with_chevron(
+                        ui,
+                        lang.t("Overlays", "Оверлеи"),
+                        11.0,
+                        if any_overlay {
+                            theme::TEXT_PRIMARY
+                        } else {
+                            theme::TEXT_MUTED
+                        },
                         |ui| {
                             ui.set_min_width(185.0);
                             ui.checkbox(
@@ -747,61 +749,60 @@ pub fn show(
                         Some(z) if (z - 1.0).abs() < 0.05 => "100%",
                         Some(_) => "Custom",
                     };
-                    ui.menu_button(
-                        egui::RichText::new(format!("{zoom_lbl} ▾"))
-                            .size(11.0)
-                            .color(theme::TEXT_MUTED),
-                        |ui| {
-                            ui.set_min_width(90.0);
-                            if ui
-                                .selectable_label(preview_zoom.is_none(), lang.t("Fit", "Вписать"))
-                                .clicked()
-                            {
-                                *preview_zoom = None;
-                                ui.close();
-                            }
-                            if ui
-                                .selectable_label(
-                                    preview_zoom.is_some_and(|z| (z - 0.5).abs() < 0.05),
-                                    "50%",
-                                )
-                                .clicked()
-                            {
-                                *preview_zoom = Some(0.5);
-                                ui.close();
-                            }
-                            if ui
-                                .selectable_label(
-                                    preview_zoom.is_some_and(|z| (z - 1.0).abs() < 0.05),
-                                    "100%",
-                                )
-                                .clicked()
-                            {
-                                *preview_zoom = Some(1.0);
-                                ui.close();
-                            }
-                        },
-                    );
+                    icons::menu_button_with_chevron(ui, zoom_lbl, 11.0, theme::TEXT_MUTED, |ui| {
+                        ui.set_min_width(90.0);
+                        if ui
+                            .selectable_label(preview_zoom.is_none(), lang.t("Fit", "Вписать"))
+                            .clicked()
+                        {
+                            *preview_zoom = None;
+                            ui.close();
+                        }
+                        if ui
+                            .selectable_label(
+                                preview_zoom.is_some_and(|z| (z - 0.5).abs() < 0.05),
+                                "50%",
+                            )
+                            .clicked()
+                        {
+                            *preview_zoom = Some(0.5);
+                            ui.close();
+                        }
+                        if ui
+                            .selectable_label(
+                                preview_zoom.is_some_and(|z| (z - 1.0).abs() < 0.05),
+                                "100%",
+                            )
+                            .clicked()
+                        {
+                            *preview_zoom = Some(1.0);
+                            ui.close();
+                        }
+                    });
 
                     // Preview Mute toggle + inline compact horizontal stereo VU meter
-                    let mute_btn = egui::Button::new(
-                        egui::RichText::new(if *preview_muted { "🔇" } else { "🔊" })
-                            .size(11.0)
-                            .color(if *preview_muted {
-                                theme::ACCENT_VERMILION
-                            } else {
-                                theme::TEXT_MUTED
-                            }),
-                    )
-                    .fill(if *preview_muted {
-                        theme::BG_ELEVATED
+                    let muted = *preview_muted;
+                    let mute_col = if muted {
+                        theme::ACCENT_VERMILION
                     } else {
-                        Color32::TRANSPARENT
-                    })
-                    .stroke(Stroke::new(1.0, theme::BORDER_HAIRLINE))
-                    .min_size(Vec2::new(22.0, 20.0));
-                    if ui
-                        .add(mute_btn)
+                        theme::TEXT_MUTED
+                    };
+                    let mute_resp = icons::icon_button(
+                        ui,
+                        Vec2::new(22.0, 20.0),
+                        if muted {
+                            theme::BG_ELEVATED
+                        } else {
+                            Color32::TRANSPARENT
+                        },
+                        Stroke::new(1.0, theme::BORDER_HAIRLINE),
+                        CornerRadius::same(3),
+                        mute_col,
+                        |painter, center, col| {
+                            icons::draw_speaker(painter, center, 12.0, muted, col);
+                        },
+                    );
+                    if mute_resp
                         .on_hover_text(lang.t("Mute preview audio", "Выключить звук превью"))
                         .clicked()
                     {
@@ -939,13 +940,20 @@ pub fn show(
                             playback.pause();
                             playback.seek(total_dur);
                         }
-                        if ui
-                            .add(mk_btn("⚑"))
-                            .on_hover_text(
-                                lang.t("Add Marker at Playhead (M)", "Поставить маркер (M)"),
-                            )
-                            .clicked()
-                        {
+                        let marker_resp = ui.add(mk_btn("")).on_hover_text(
+                            lang.t("Add Marker at Playhead (M)", "Поставить маркер (M)"),
+                        );
+                        icons::draw_flag(
+                            ui.painter(),
+                            marker_resp.rect.center(),
+                            11.5,
+                            if marker_resp.hovered() {
+                                Color32::WHITE
+                            } else {
+                                theme::TEXT_PRIMARY
+                            },
+                        );
+                        if marker_resp.clicked() {
                             actions.push(AppAction::AddMarkerAt {
                                 time: playback.playhead(),
                                 clip_id: None,

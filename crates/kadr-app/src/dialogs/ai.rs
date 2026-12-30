@@ -1270,49 +1270,65 @@ impl AiDialogState {
                             });
 
                         if !is_downloading && !self.cached_model_bundled {
-                            let dl_icon = if self.cached_model_ready {
-                                "↻"
-                            } else {
-                                "↓"
-                            };
-                            if ui
-                                .add_sized(
-                                    egui::vec2(22.0, 22.0),
-                                    egui::Button::new(egui::RichText::new(dl_icon).size(11.0))
-                                        .fill(theme::BG_ELEVATED)
-                                        .stroke(egui::Stroke::new(
-                                            1.0,
-                                            if self.cached_model_ready {
-                                                theme::BORDER_HAIRLINE
-                                            } else {
-                                                theme::ACCENT_AMBER
-                                            },
-                                        )),
-                                )
-                                .on_hover_text(if self.cached_model_ready {
-                                    lang.t("Re-download language pack", "Перескачать пакет модели")
+                            let is_ready = self.cached_model_ready;
+                            if crate::icons::icon_button(
+                                ui,
+                                egui::vec2(22.0, 22.0),
+                                theme::BG_ELEVATED,
+                                egui::Stroke::new(
+                                    1.0,
+                                    if is_ready {
+                                        theme::BORDER_HAIRLINE
+                                    } else {
+                                        theme::ACCENT_AMBER
+                                    },
+                                ),
+                                egui::CornerRadius::same(3),
+                                if is_ready {
+                                    theme::TEXT_MUTED
                                 } else {
-                                    lang.t("Download TinyASR model", "Скачать модель TinyASR")
-                                })
-                                .clicked()
+                                    theme::ACCENT_AMBER
+                                },
+                                |painter, center, col| {
+                                    if is_ready {
+                                        crate::icons::draw_refresh(painter, center, 11.5, col);
+                                    } else {
+                                        crate::icons::draw_arrow_down(painter, center, 11.0, col);
+                                    }
+                                },
+                            )
+                            .on_hover_text(if is_ready {
+                                lang.t("Re-download language pack", "Перескачать пакет модели")
+                            } else {
+                                lang.t("Download TinyASR model", "Скачать модель TinyASR")
+                            })
+                            .clicked()
                             {
                                 trigger_download = true;
                             }
                         }
 
-                        if ui
-                            .add_sized(
-                                egui::vec2(22.0, 22.0),
-                                egui::Button::new(egui::RichText::new("…").size(11.0))
-                                    .fill(if self.show_model_path_row {
-                                        theme::BG_ELEVATED
-                                    } else {
-                                        Color32::TRANSPARENT
-                                    })
-                                    .stroke(egui::Stroke::new(1.0, theme::BORDER_HAIRLINE)),
-                            )
-                            .on_hover_text(lang.t("Custom model file path", "Путь к файлу модели"))
-                            .clicked()
+                        if crate::icons::icon_button(
+                            ui,
+                            egui::vec2(22.0, 22.0),
+                            if self.show_model_path_row {
+                                theme::BG_ELEVATED
+                            } else {
+                                Color32::TRANSPARENT
+                            },
+                            egui::Stroke::new(1.0, theme::BORDER_HAIRLINE),
+                            egui::CornerRadius::same(3),
+                            if self.show_model_path_row {
+                                theme::TEXT_PRIMARY
+                            } else {
+                                theme::TEXT_MUTED
+                            },
+                            |painter, center, col| {
+                                crate::icons::draw_more_horiz(painter, center, 11.5, col);
+                            },
+                        )
+                        .on_hover_text(lang.t("Custom model file path", "Путь к файлу модели"))
+                        .clicked()
                         {
                             self.show_model_path_row = !self.show_model_path_row;
                         }
@@ -1630,12 +1646,25 @@ impl AiDialogState {
                             if ui.small_button("×").clicked() {
                                 trigger_cancel_vocal_download = true;
                             }
+                        } else if self.cached_vocal_model_ready {
+                            if crate::icons::icon_button(
+                                ui,
+                                egui::vec2(20.0, 18.0),
+                                theme::BG_ELEVATED,
+                                egui::Stroke::new(1.0, theme::BORDER_HAIRLINE),
+                                egui::CornerRadius::same(3),
+                                theme::TEXT_MUTED,
+                                |painter, center, col| {
+                                    crate::icons::draw_refresh(painter, center, 11.0, col);
+                                },
+                            )
+                            .on_hover_text(mdx_vocal_model_download_url())
+                            .clicked()
+                            {
+                                trigger_vocal_download = true;
+                            }
                         } else if ui
-                            .small_button(if self.cached_vocal_model_ready {
-                                "↻"
-                            } else {
-                                lang.t("Download", "Скачать")
-                            })
+                            .small_button(lang.t("Download", "Скачать"))
                             .on_hover_text(mdx_vocal_model_download_url())
                             .clicked()
                         {

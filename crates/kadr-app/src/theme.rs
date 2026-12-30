@@ -128,7 +128,7 @@ pub fn section_card(
     ui.horizontal(|ui| {
         ui.label(RichText::new(title).strong().size(13.0).color(TEXT_PRIMARY));
         if modified {
-            ui.label(RichText::new("●").size(8.0).color(ACCENT_AMBER));
+            crate::icons::inline_dot(ui, 5.5, ACCENT_AMBER);
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let btn_col = if modified { TEXT_PRIMARY } else { TEXT_MUTED };
@@ -609,7 +609,7 @@ pub fn draw_toast_overlay(ctx: &egui::Context, message: &str, age_secs: f32) {
                 .inner_margin(Margin::symmetric(12, 7))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("●").size(8.0).color(dot_col));
+                        crate::icons::inline_dot(ui, 6.0, dot_col);
                         ui.label(RichText::new(message).size(12.0).color(text_col));
                     });
                 });

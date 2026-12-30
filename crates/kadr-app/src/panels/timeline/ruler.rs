@@ -306,10 +306,19 @@ pub(super) fn show_bottom_tool_bar(
                     .logarithmic(true)
                     .show_value(false),
             );
-            if ui
-                .small_button("−")
-                .on_hover_text(lang.t("Zoom out", "Отдалить"))
-                .clicked()
+            if crate::icons::icon_button(
+                ui,
+                Vec2::new(18.0, 18.0),
+                theme::BG_ELEVATED,
+                Stroke::new(1.0, theme::BORDER_HAIRLINE),
+                CornerRadius::same(2),
+                theme::TEXT_PRIMARY,
+                |painter, center, col| {
+                    crate::icons::draw_minus(painter, center, 9.5, col);
+                },
+            )
+            .on_hover_text(lang.t("Zoom out", "Отдалить"))
+            .clicked()
             {
                 state.px_per_sec = (state.px_per_sec / 1.25).clamp(12.0, 400.0);
             }

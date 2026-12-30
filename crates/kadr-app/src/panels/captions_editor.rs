@@ -4,6 +4,7 @@ use crate::dialogs::ai::{
 };
 use crate::dialogs::tinyasr_engine::TinyAsrProgress;
 use crate::i18n::Language;
+use crate::icons;
 use crate::panels::AppAction;
 use crate::theme;
 use egui::{Align, Color32, CornerRadius, FontId, Layout, Rect, RichText, Stroke, Vec2};
@@ -309,20 +310,22 @@ fn show_ai_workbench_section(
     let (stage, pct) = ai_dialog.tinyasr_progress.snapshot();
 
     ui.horizontal(|ui| {
-        let chevron = if state.ai_expanded { "▾" } else { "▸" };
         let header_resp = ui.add(
             egui::Button::new(
-                RichText::new(format!(
-                    "{chevron} {}",
-                    lang.t("AI Workbench", "AI-инструменты")
-                ))
-                .size(13.0)
-                .strong()
-                .color(theme::TEXT_PRIMARY),
+                RichText::new(format!("   {}", lang.t("AI Workbench", "AI-инструменты")))
+                    .size(13.0)
+                    .strong()
+                    .color(theme::TEXT_PRIMARY),
             )
             .fill(Color32::TRANSPARENT)
             .stroke(Stroke::NONE),
         );
+        let chev_c = egui::pos2(header_resp.rect.left() + 10.0, header_resp.rect.center().y);
+        if state.ai_expanded {
+            icons::draw_chevron_down(ui.painter(), chev_c, 7.5, theme::TEXT_MUTED);
+        } else {
+            icons::draw_chevron_right(ui.painter(), chev_c, 7.5, theme::TEXT_MUTED);
+        }
         if header_resp.clicked() {
             state.ai_expanded = !state.ai_expanded;
         }
@@ -392,54 +395,67 @@ fn show_list_toolbar(
         );
 
         // Toggle Replace row
-        if ui
-            .add_sized(
-                Vec2::new(22.0, 22.0),
-                egui::Button::new(RichText::new("⇄").size(11.0))
-                    .fill(if state.show_replace {
-                        theme::BG_ELEVATED
-                    } else {
-                        Color32::TRANSPARENT
-                    })
-                    .stroke(Stroke::new(1.0, theme::BORDER_HAIRLINE)),
-            )
-            .on_hover_text(lang.t("Find & Replace", "Найти и заменить"))
-            .clicked()
+        if icons::icon_button(
+            ui,
+            Vec2::new(22.0, 22.0),
+            if state.show_replace {
+                theme::BG_ELEVATED
+            } else {
+                Color32::TRANSPARENT
+            },
+            Stroke::new(1.0, theme::BORDER_HAIRLINE),
+            CornerRadius::same(3),
+            if state.show_replace {
+                theme::TEXT_PRIMARY
+            } else {
+                theme::TEXT_MUTED
+            },
+            |painter, center, col| {
+                icons::draw_swap_horizontal(painter, center, 11.5, col);
+            },
+        )
+        .on_hover_text(lang.t("Find & Replace", "Найти и заменить"))
+        .clicked()
         {
             state.show_replace = !state.show_replace;
         }
 
         // Amber Follow Playhead toggle
         let follow_active = state.follow_playhead && !state.auto_scroll_paused;
-        let follow_btn = egui::Button::new(RichText::new("↓").size(11.0).strong().color(
-            if follow_active {
-                theme::BG_CANVAS
-            } else if state.follow_playhead {
-                theme::ACCENT_AMBER
-            } else {
-                theme::TEXT_MUTED
-            },
-        ))
-        .fill(if follow_active {
+        let follow_col = if follow_active {
+            theme::BG_CANVAS
+        } else if state.follow_playhead {
             theme::ACCENT_AMBER
         } else {
-            theme::BG_ELEVATED
-        })
-        .stroke(Stroke::new(
-            1.0,
-            if state.follow_playhead {
+            theme::TEXT_MUTED
+        };
+        if icons::icon_button(
+            ui,
+            Vec2::new(22.0, 22.0),
+            if follow_active {
                 theme::ACCENT_AMBER
             } else {
-                theme::BORDER_HAIRLINE
+                theme::BG_ELEVATED
             },
-        ));
-        if ui
-            .add_sized(Vec2::new(22.0, 22.0), follow_btn)
-            .on_hover_text(lang.t(
-                "Follow playhead (auto-scroll active subtitle)",
-                "Следовать за playhead (автоскролл активного субтитра)",
-            ))
-            .clicked()
+            Stroke::new(
+                1.0,
+                if state.follow_playhead {
+                    theme::ACCENT_AMBER
+                } else {
+                    theme::BORDER_HAIRLINE
+                },
+            ),
+            CornerRadius::same(3),
+            follow_col,
+            |painter, center, col| {
+                icons::draw_arrow_down(painter, center, 11.0, col);
+            },
+        )
+        .on_hover_text(lang.t(
+            "Follow playhead (auto-scroll active subtitle)",
+            "Следовать за playhead (автоскролл активного субтитра)",
+        ))
+        .clicked()
         {
             if state.auto_scroll_paused && state.follow_playhead {
                 state.auto_scroll_paused = false;
@@ -493,181 +509,201 @@ fn show_list_toolbar(
         }
 
         // '•••' overflow menu (Import / Export SRT/VTT/ASS / Chapters / Clear)
-        ui.menu_button(RichText::new("•••").size(11.0), |ui| {
-            ui.set_min_width(170.0);
-            if ui
-                .add_enabled(
-                    !captions_locked,
-                    egui::Button::new(lang.t("Import SRT / VTT...", "Импорт SRT / VTT...")),
-                )
-                .clicked()
-            {
-                ui.close();
-                if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("Subtitles", &["srt", "vtt"])
-                    .pick_file()
+        let more_btn = egui::Button::new("")
+            .min_size(Vec2::new(22.0, 22.0))
+            .fill(theme::BG_ELEVATED)
+            .stroke(Stroke::new(1.0, theme::BORDER_HAIRLINE));
+        icons::icon_menu_button(
+            ui,
+            more_btn,
+            theme::TEXT_MUTED,
+            |painter, center, col| {
+                icons::draw_more_horiz(painter, center, 11.5, col);
+            },
+            |ui| {
+                ui.set_min_width(170.0);
+                if ui
+                    .add_enabled(
+                        !captions_locked,
+                        egui::Button::new(lang.t("Import SRT / VTT...", "Импорт SRT / VTT...")),
+                    )
+                    .clicked()
                 {
-                    match std::fs::read_to_string(&path) {
-                        Ok(content) => {
-                            let is_vtt = is_webvtt_content(&content)
-                                || path
-                                    .extension()
-                                    .and_then(|e| e.to_str())
-                                    .is_some_and(|e| e.eq_ignore_ascii_case("vtt"));
-                            let cues = if is_vtt {
-                                parse_vtt(&content)
-                            } else {
-                                parse_srt(&content)
-                            };
-                            if cues.is_empty() {
-                                actions.push(AppAction::SetStatus(
-                                    lang.t(
-                                        "No valid subtitle cues found in file.",
-                                        "В файле не найдено корректных субтитров.",
-                                    )
-                                    .to_string(),
-                                ));
-                            } else {
-                                let count = cues.len();
-                                actions.push(AppAction::ExecuteCommand(Box::new(
-                                    ReplaceCaptions::new(cues),
-                                )));
+                    ui.close();
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("Subtitles", &["srt", "vtt"])
+                        .pick_file()
+                    {
+                        match std::fs::read_to_string(&path) {
+                            Ok(content) => {
+                                let is_vtt = is_webvtt_content(&content)
+                                    || path
+                                        .extension()
+                                        .and_then(|e| e.to_str())
+                                        .is_some_and(|e| e.eq_ignore_ascii_case("vtt"));
+                                let cues = if is_vtt {
+                                    parse_vtt(&content)
+                                } else {
+                                    parse_srt(&content)
+                                };
+                                if cues.is_empty() {
+                                    actions.push(AppAction::SetStatus(
+                                        lang.t(
+                                            "No valid subtitle cues found in file.",
+                                            "В файле не найдено корректных субтитров.",
+                                        )
+                                        .to_string(),
+                                    ));
+                                } else {
+                                    let count = cues.len();
+                                    actions.push(AppAction::ExecuteCommand(Box::new(
+                                        ReplaceCaptions::new(cues),
+                                    )));
+                                    actions.push(AppAction::SetStatus(format!(
+                                        "{}: {count}",
+                                        lang.t("Imported subtitles", "Импортировано реплик")
+                                    )));
+                                }
+                            }
+                            Err(e) => {
                                 actions.push(AppAction::SetStatus(format!(
-                                    "{}: {count}",
-                                    lang.t("Imported subtitles", "Импортировано реплик")
+                                    "{}: {e}",
+                                    lang.t("Failed to read file", "Ошибка чтения файла")
                                 )));
                             }
                         }
-                        Err(e) => {
-                            actions.push(AppAction::SetStatus(format!(
-                                "{}: {e}",
-                                lang.t("Failed to read file", "Ошибка чтения файла")
-                            )));
-                        }
                     }
                 }
-            }
 
-            let has_cues = !project.timeline.captions.is_empty();
-            ui.separator();
+                let has_cues = !project.timeline.captions.is_empty();
+                ui.separator();
 
-            if ui
-                .add_enabled(
-                    has_cues,
-                    egui::Button::new(lang.t("Export SRT...", "Экспорт SRT...")),
-                )
-                .clicked()
-            {
-                ui.close();
-                if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("SubRip SRT", &["srt"])
-                    .set_file_name("subtitles.srt")
-                    .save_file()
+                if ui
+                    .add_enabled(
+                        has_cues,
+                        egui::Button::new(lang.t("Export SRT...", "Экспорт SRT...")),
+                    )
+                    .clicked()
                 {
-                    let srt = format_srt(&project.timeline.captions);
-                    let msg = match std::fs::write(&path, srt) {
-                        Ok(()) => format!(
-                            "{}: {}",
-                            lang.t("Exported SRT", "Экспортирован SRT"),
-                            path.display()
-                        ),
-                        Err(e) => format!("{}: {e}", lang.t("Export failed", "Ошибка экспорта")),
-                    };
-                    actions.push(AppAction::SetStatus(msg));
+                    ui.close();
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("SubRip SRT", &["srt"])
+                        .set_file_name("subtitles.srt")
+                        .save_file()
+                    {
+                        let srt = format_srt(&project.timeline.captions);
+                        let msg = match std::fs::write(&path, srt) {
+                            Ok(()) => format!(
+                                "{}: {}",
+                                lang.t("Exported SRT", "Экспортирован SRT"),
+                                path.display()
+                            ),
+                            Err(e) => {
+                                format!("{}: {e}", lang.t("Export failed", "Ошибка экспорта"))
+                            }
+                        };
+                        actions.push(AppAction::SetStatus(msg));
+                    }
                 }
-            }
 
-            if ui
-                .add_enabled(
-                    has_cues,
-                    egui::Button::new(lang.t("Export VTT...", "Экспорт VTT...")),
-                )
-                .clicked()
-            {
-                ui.close();
-                if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("WebVTT", &["vtt"])
-                    .set_file_name("subtitles.vtt")
-                    .save_file()
+                if ui
+                    .add_enabled(
+                        has_cues,
+                        egui::Button::new(lang.t("Export VTT...", "Экспорт VTT...")),
+                    )
+                    .clicked()
                 {
-                    let vtt = format_vtt(&project.timeline.captions);
-                    let msg = match std::fs::write(&path, vtt) {
-                        Ok(()) => format!(
-                            "{}: {}",
-                            lang.t("Exported VTT", "Экспортирован VTT"),
-                            path.display()
-                        ),
-                        Err(e) => format!("{}: {e}", lang.t("Export failed", "Ошибка экспорта")),
-                    };
-                    actions.push(AppAction::SetStatus(msg));
+                    ui.close();
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("WebVTT", &["vtt"])
+                        .set_file_name("subtitles.vtt")
+                        .save_file()
+                    {
+                        let vtt = format_vtt(&project.timeline.captions);
+                        let msg = match std::fs::write(&path, vtt) {
+                            Ok(()) => format!(
+                                "{}: {}",
+                                lang.t("Exported VTT", "Экспортирован VTT"),
+                                path.display()
+                            ),
+                            Err(e) => {
+                                format!("{}: {e}", lang.t("Export failed", "Ошибка экспорта"))
+                            }
+                        };
+                        actions.push(AppAction::SetStatus(msg));
+                    }
                 }
-            }
 
-            if ui
-                .add_enabled(
-                    has_cues,
-                    egui::Button::new(
-                        lang.t("Export Styled ASS...", "Экспорт стилизованного ASS..."),
-                    ),
-                )
-                .clicked()
-            {
-                ui.close();
-                if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("Advanced SubStation Alpha", &["ass"])
-                    .set_file_name("subtitles.ass")
-                    .save_file()
+                if ui
+                    .add_enabled(
+                        has_cues,
+                        egui::Button::new(
+                            lang.t("Export Styled ASS...", "Экспорт стилизованного ASS..."),
+                        ),
+                    )
+                    .clicked()
                 {
-                    let ass = format_ass_with_appearance(
-                        &project.timeline.captions,
-                        project.settings.width,
-                        project.settings.height,
-                        &project.timeline.caption_appearance,
-                    );
-                    let msg = match std::fs::write(&path, ass) {
-                        Ok(()) => format!(
-                            "{}: {}",
-                            lang.t("Exported ASS", "Экспортирован ASS"),
-                            path.display()
-                        ),
-                        Err(e) => format!("{}: {e}", lang.t("Export failed", "Ошибка экспорта")),
-                    };
-                    actions.push(AppAction::SetStatus(msg));
+                    ui.close();
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("Advanced SubStation Alpha", &["ass"])
+                        .set_file_name("subtitles.ass")
+                        .save_file()
+                    {
+                        let ass = format_ass_with_appearance(
+                            &project.timeline.captions,
+                            project.settings.width,
+                            project.settings.height,
+                            &project.timeline.caption_appearance,
+                        );
+                        let msg = match std::fs::write(&path, ass) {
+                            Ok(()) => format!(
+                                "{}: {}",
+                                lang.t("Exported ASS", "Экспортирован ASS"),
+                                path.display()
+                            ),
+                            Err(e) => {
+                                format!("{}: {e}", lang.t("Export failed", "Ошибка экспорта"))
+                            }
+                        };
+                        actions.push(AppAction::SetStatus(msg));
+                    }
                 }
-            }
 
-            ui.separator();
+                ui.separator();
 
-            if ui
-                .add_enabled(
-                    has_cues,
-                    egui::Button::new(lang.t("Draft YouTube Chapters", "Черновик глав YouTube")),
-                )
-                .clicked()
-            {
-                ui.close();
-                let ch = draft_chapters_from_captions(&project.timeline.captions, 2.0, 10.0);
-                ai_dialog.draft_chapters_text = ch
-                    .into_iter()
-                    .map(|(t, title)| format!("{} {title}", format_chapter_timestamp(t)))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-            }
+                if ui
+                    .add_enabled(
+                        has_cues,
+                        egui::Button::new(
+                            lang.t("Draft YouTube Chapters", "Черновик глав YouTube"),
+                        ),
+                    )
+                    .clicked()
+                {
+                    ui.close();
+                    let ch = draft_chapters_from_captions(&project.timeline.captions, 2.0, 10.0);
+                    ai_dialog.draft_chapters_text = ch
+                        .into_iter()
+                        .map(|(t, title)| format!("{} {title}", format_chapter_timestamp(t)))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                }
 
-            if ui
-                .add_enabled(
-                    has_cues && !captions_locked,
-                    egui::Button::new(
-                        RichText::new(lang.t("Clear All...", "Очистить все..."))
-                            .color(theme::ACCENT_VERMILION),
-                    ),
-                )
-                .clicked()
-            {
-                ui.close();
-                state.confirm_clear = true;
-            }
-        });
+                if ui
+                    .add_enabled(
+                        has_cues && !captions_locked,
+                        egui::Button::new(
+                            RichText::new(lang.t("Clear All...", "Очистить все..."))
+                                .color(theme::ACCENT_VERMILION),
+                        ),
+                    )
+                    .clicked()
+                {
+                    ui.close();
+                    state.confirm_clear = true;
+                }
+            },
+        );
     });
 
     // If auto-scroll was paused by manual interaction, display a compact "Jump to current" pill
@@ -842,18 +878,23 @@ fn show_cue_row(
                     // Merge with next button
                     if let Some(next_id) = next_cue_id
                         && ui
-                            .add_enabled(
-                                !captions_locked,
-                                egui::Button::new(
-                                    RichText::new("⊕").size(11.0).color(theme::TEXT_MUTED),
+                            .add_enabled_ui(!captions_locked, |ui| {
+                                icons::icon_button(
+                                    ui,
+                                    Vec2::new(18.0, 16.0),
+                                    Color32::TRANSPARENT,
+                                    Stroke::NONE,
+                                    CornerRadius::same(2),
+                                    theme::TEXT_MUTED,
+                                    |painter, center, col| {
+                                        icons::draw_merge_plus(painter, center, 10.5, col);
+                                    },
                                 )
-                                .min_size(Vec2::new(18.0, 16.0))
-                                .fill(Color32::TRANSPARENT)
-                                .stroke(Stroke::NONE),
-                            )
-                            .on_hover_text(
-                                lang.t("Merge with next subtitle", "Склеить со следующим"),
-                            )
+                                .on_hover_text(
+                                    lang.t("Merge with next subtitle", "Склеить со следующим"),
+                                )
+                            })
+                            .inner
                             .clicked()
                     {
                         state.editing_cue = None;
@@ -866,19 +907,24 @@ fn show_cue_row(
                     let min_split = Time::from_millis(200);
                     let can_split = !captions_locked && (cue.end - cue.start) >= min_split;
                     if ui
-                        .add_enabled(
-                            can_split,
-                            egui::Button::new(
-                                RichText::new("✂").size(11.0).color(theme::TEXT_MUTED),
+                        .add_enabled_ui(can_split, |ui| {
+                            icons::icon_button(
+                                ui,
+                                Vec2::new(18.0, 16.0),
+                                Color32::TRANSPARENT,
+                                Stroke::NONE,
+                                CornerRadius::same(2),
+                                theme::TEXT_MUTED,
+                                |painter, center, col| {
+                                    icons::draw_scissors(painter, center, 11.0, col);
+                                },
                             )
-                            .min_size(Vec2::new(18.0, 16.0))
-                            .fill(Color32::TRANSPARENT)
-                            .stroke(Stroke::NONE),
-                        )
-                        .on_hover_text(lang.t(
-                            "Split cue at playhead (or midpoint)",
-                            "Разделить по playhead (или по центру)",
-                        ))
+                            .on_hover_text(lang.t(
+                                "Split cue at playhead (or midpoint)",
+                                "Разделить по playhead (или по центру)",
+                            ))
+                        })
+                        .inner
                         .clicked()
                     {
                         let margin = Time::from_millis(100);
