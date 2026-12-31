@@ -39,10 +39,11 @@ fn should_split_after_punct(prev: &str, next: &str) -> bool {
     };
     let before_last = prev_chars.next();
     match last_prev {
-        ',' | ';' | ':' | '!' | '?' | '…' => {
+        ',' | ';' | ':' => {
             // Keep formatted numbers/times like "1,000" or "12:30" glued.
             !(first_next.is_ascii_digit() && before_last.is_some_and(|c| c.is_ascii_digit()))
         }
+        '!' | '?' | '…' => true,
         '.' => {
             // Keep decimal numbers ("3.14", "0.9.5") glued, but split glued words ("папку.getHub").
             first_next.is_alphabetic()

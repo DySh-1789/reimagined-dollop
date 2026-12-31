@@ -173,7 +173,12 @@ pub struct TitleOverlay {
 impl TitleOverlay {
     #[inline]
     pub fn end(&self) -> Time {
-        self.start + self.duration
+        self.start.saturating_add(self.duration)
+    }
+
+    #[inline]
+    pub fn checked_end(&self) -> Option<Time> {
+        self.start.checked_add(self.duration)
     }
 
     #[inline]

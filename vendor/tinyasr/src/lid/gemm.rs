@@ -24,7 +24,19 @@ pub struct Packed {
 impl Packed {
     /// From b (n x k): row j holds the weights of output column j (PyTorch Linear layout).
     pub fn from_rows(b: &[f32], n: usize, k: usize) -> Packed {
-        let mut data = vec![0.0; n.div_ceil(NR) * k * NR];
+        if n == 0 || k == 0 {
+            return Packed {
+                n,
+                k,
+                data: Vec::new(),
+            };
+        }
+        let len = n
+            .div_ceil(NR)
+            .checked_mul(k)
+            .and_then(|x| x.checked_mul(NR))
+            .expect("packed matrix size overflow");
+        let mut data = vec![0.0; len];
         for j in 0..n {
             let (panel, l) = (j / NR, j % NR);
             for (p, v) in b[j * k..(j + 1) * k].iter().enumerate() {
@@ -36,7 +48,19 @@ impl Packed {
 
     /// From b (k x n), row-major.
     pub fn from_cols(b: &[f32], k: usize, n: usize) -> Packed {
-        let mut data = vec![0.0; n.div_ceil(NR) * k * NR];
+        if n == 0 || k == 0 {
+            return Packed {
+                n,
+                k,
+                data: Vec::new(),
+            };
+        }
+        let len = n
+            .div_ceil(NR)
+            .checked_mul(k)
+            .and_then(|x| x.checked_mul(NR))
+            .expect("packed matrix size overflow");
+        let mut data = vec![0.0; len];
         for (p, row) in b.chunks_exact(n).enumerate() {
             for (j, v) in row.iter().enumerate() {
                 data[((j / NR) * k + p) * NR + j % NR] = *v;
@@ -53,8 +77,17 @@ impl Packed {
 /// out (m x n) = a (m x k) * B (+ bias per column).
 pub fn gemm(a: &[f32], m: usize, b: &Packed, bias: Option<&[f32]>) -> Vec<f32> {
     let (n, k) = (b.n, b.k);
-    assert!(a.len() >= m * k);
-    let mut out = vec![0.0; m * n];
+    assert!(a.len() >= m.saturating_mul(k));
+    let mut out = vec![0.0; m.saturating_mul(n)];
+    if m == 0 || n == 0 || k == 0 {
+        if let Some(bias) = bias {
+            for row in out.chunks_exact_mut(n.max(1)) {
+                let len = row.len().min(bias.len());
+                row[..len].copy_from_slice(&bias[..len]);
+            }
+        }
+        return out;
+    }
     // row blocks, each on one thread (when the step is worth splitting): every value is computed the same way
     let rows = if m < 2 * MB { m.max(1) } else { crate::par::block_rows(m, m).next_multiple_of(MR) };
     crate::par::chunks_mut(&mut out, rows * n, m * n * k, |i, out| {

@@ -204,6 +204,25 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         src_uv.y = 1.0 - src_uv.y;
     }
 
+    // Flip-aware crop bounds in source UV space so blur/sharpen taps stay inside visible crop.
+    let uv_lo = clamp(
+        vec2<f32>(
+            select(min_uv.x, 1.0 - max_uv.x, (flip_flags & 1u) != 0u),
+            select(min_uv.y, 1.0 - max_uv.y, (flip_flags & 2u) != 0u),
+        ),
+        vec2<f32>(0.0),
+        vec2<f32>(1.0),
+    );
+    let uv_hi = clamp(
+        vec2<f32>(
+            select(max_uv.x, 1.0 - min_uv.x, (flip_flags & 1u) != 0u),
+            select(max_uv.y, 1.0 - min_uv.y, (flip_flags & 2u) != 0u),
+        ),
+        uv_lo,
+        vec2<f32>(1.0),
+    );
+    let c_uv = clamp(src_uv, uv_lo, uv_hi);
+
     // 3. Sample source (with optional 9-tap Gaussian blur; for YUV420p/NV12, sample chroma
     //    once at center and only luma tex_p0 for neighbor taps).
     let safe_src_size = max(params.source_size, vec2<f32>(1.0));
@@ -214,37 +233,37 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if blur_radius > 0.0001 {
         let blur_step = vec2<f32>(blur_radius * 2.0) / safe_src_size;
         if params.format_kind == 2u {
-            let c00 = sample_source_srgb(src_uv) * 0.25;
-            let c10 = sample_source_srgb(src_uv + vec2<f32>( blur_step.x, 0.0)) * 0.125;
-            let cm0 = sample_source_srgb(src_uv + vec2<f32>(-blur_step.x, 0.0)) * 0.125;
-            let c01 = sample_source_srgb(src_uv + vec2<f32>(0.0,  blur_step.y)) * 0.125;
-            let c0m = sample_source_srgb(src_uv + vec2<f32>(0.0, -blur_step.y)) * 0.125;
-            let c11 = sample_source_srgb(src_uv + vec2<f32>( blur_step.x,  blur_step.y)) * 0.0625;
-            let cm1 = sample_source_srgb(src_uv + vec2<f32>(-blur_step.x,  blur_step.y)) * 0.0625;
-            let c1m = sample_source_srgb(src_uv + vec2<f32>( blur_step.x, -blur_step.y)) * 0.0625;
-            let cmm = sample_source_srgb(src_uv + vec2<f32>(-blur_step.x, -blur_step.y)) * 0.0625;
+            let c00 = sample_source_srgb(c_uv) * 0.25;
+            let c10 = sample_source_srgb(clamp(src_uv + vec2<f32>( blur_step.x, 0.0), uv_lo, uv_hi)) * 0.125;
+            let cm0 = sample_source_srgb(clamp(src_uv + vec2<f32>(-blur_step.x, 0.0), uv_lo, uv_hi)) * 0.125;
+            let c01 = sample_source_srgb(clamp(src_uv + vec2<f32>(0.0,  blur_step.y), uv_lo, uv_hi)) * 0.125;
+            let c0m = sample_source_srgb(clamp(src_uv + vec2<f32>(0.0, -blur_step.y), uv_lo, uv_hi)) * 0.125;
+            let c11 = sample_source_srgb(clamp(src_uv + vec2<f32>( blur_step.x,  blur_step.y), uv_lo, uv_hi)) * 0.0625;
+            let cm1 = sample_source_srgb(clamp(src_uv + vec2<f32>(-blur_step.x,  blur_step.y), uv_lo, uv_hi)) * 0.0625;
+            let c1m = sample_source_srgb(clamp(src_uv + vec2<f32>( blur_step.x, -blur_step.y), uv_lo, uv_hi)) * 0.0625;
+            let cmm = sample_source_srgb(clamp(src_uv + vec2<f32>(-blur_step.x, -blur_step.y), uv_lo, uv_hi)) * 0.0625;
             gamma_rgba = c00 + c10 + cm0 + c01 + c0m + c11 + cm1 + c1m + cmm;
             blur_avg_n = (gamma_rgba.rgb - c00.rgb) * (4.0 / 3.0);
         } else {
-            center_cbcr = sample_chroma_cbcr(src_uv);
-            let c00 = ycbcr_to_rgb(sample_luma_y(src_uv), center_cbcr) * 0.25;
-            let c10 = ycbcr_to_rgb(sample_luma_y(src_uv + vec2<f32>( blur_step.x, 0.0)), center_cbcr) * 0.125;
-            let cm0 = ycbcr_to_rgb(sample_luma_y(src_uv + vec2<f32>(-blur_step.x, 0.0)), center_cbcr) * 0.125;
-            let c01 = ycbcr_to_rgb(sample_luma_y(src_uv + vec2<f32>(0.0,  blur_step.y)), center_cbcr) * 0.125;
-            let c0m = ycbcr_to_rgb(sample_luma_y(src_uv + vec2<f32>(0.0, -blur_step.y)), center_cbcr) * 0.125;
-            let c11 = ycbcr_to_rgb(sample_luma_y(src_uv + vec2<f32>( blur_step.x,  blur_step.y)), center_cbcr) * 0.0625;
-            let cm1 = ycbcr_to_rgb(sample_luma_y(src_uv + vec2<f32>(-blur_step.x,  blur_step.y)), center_cbcr) * 0.0625;
-            let c1m = ycbcr_to_rgb(sample_luma_y(src_uv + vec2<f32>( blur_step.x, -blur_step.y)), center_cbcr) * 0.0625;
-            let cmm = ycbcr_to_rgb(sample_luma_y(src_uv + vec2<f32>(-blur_step.x, -blur_step.y)), center_cbcr) * 0.0625;
+            center_cbcr = sample_chroma_cbcr(c_uv);
+            let c00 = ycbcr_to_rgb(sample_luma_y(c_uv), center_cbcr) * 0.25;
+            let c10 = ycbcr_to_rgb(sample_luma_y(clamp(src_uv + vec2<f32>( blur_step.x, 0.0), uv_lo, uv_hi)), center_cbcr) * 0.125;
+            let cm0 = ycbcr_to_rgb(sample_luma_y(clamp(src_uv + vec2<f32>(-blur_step.x, 0.0), uv_lo, uv_hi)), center_cbcr) * 0.125;
+            let c01 = ycbcr_to_rgb(sample_luma_y(clamp(src_uv + vec2<f32>(0.0,  blur_step.y), uv_lo, uv_hi)), center_cbcr) * 0.125;
+            let c0m = ycbcr_to_rgb(sample_luma_y(clamp(src_uv + vec2<f32>(0.0, -blur_step.y), uv_lo, uv_hi)), center_cbcr) * 0.125;
+            let c11 = ycbcr_to_rgb(sample_luma_y(clamp(src_uv + vec2<f32>( blur_step.x,  blur_step.y), uv_lo, uv_hi)), center_cbcr) * 0.0625;
+            let cm1 = ycbcr_to_rgb(sample_luma_y(clamp(src_uv + vec2<f32>(-blur_step.x,  blur_step.y), uv_lo, uv_hi)), center_cbcr) * 0.0625;
+            let c1m = ycbcr_to_rgb(sample_luma_y(clamp(src_uv + vec2<f32>( blur_step.x, -blur_step.y), uv_lo, uv_hi)), center_cbcr) * 0.0625;
+            let cmm = ycbcr_to_rgb(sample_luma_y(clamp(src_uv + vec2<f32>(-blur_step.x, -blur_step.y), uv_lo, uv_hi)), center_cbcr) * 0.0625;
             let rgb_sum = c00 + c10 + cm0 + c01 + c0m + c11 + cm1 + c1m + cmm;
             gamma_rgba = vec4<f32>(rgb_sum, 1.0);
             blur_avg_n = (rgb_sum - c00) * (4.0 / 3.0);
         }
     } else if params.format_kind == 2u {
-        gamma_rgba = textureSampleLevel(tex_p0, samp, clamp(src_uv, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
+        gamma_rgba = textureSampleLevel(tex_p0, samp, c_uv, 0.0);
     } else {
-        center_cbcr = sample_chroma_cbcr(src_uv);
-        gamma_rgba = vec4<f32>(ycbcr_to_rgb(sample_luma_y(src_uv), center_cbcr), 1.0);
+        center_cbcr = sample_chroma_cbcr(c_uv);
+        gamma_rgba = vec4<f32>(ycbcr_to_rgb(sample_luma_y(c_uv), center_cbcr), 1.0);
     }
 
     var g = gamma_rgba.rgb;
@@ -258,16 +277,16 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         if blur_radius <= 0.0001 {
             let px = vec2<f32>(1.0) / safe_src_size;
             if params.format_kind == 2u {
-                let n1 = sample_source_srgb(src_uv + vec2<f32>( px.x, 0.0)).rgb;
-                let n2 = sample_source_srgb(src_uv + vec2<f32>(-px.x, 0.0)).rgb;
-                let n3 = sample_source_srgb(src_uv + vec2<f32>(0.0,  px.y)).rgb;
-                let n4 = sample_source_srgb(src_uv + vec2<f32>(0.0, -px.y)).rgb;
+                let n1 = sample_source_srgb(clamp(src_uv + vec2<f32>( px.x, 0.0), uv_lo, uv_hi)).rgb;
+                let n2 = sample_source_srgb(clamp(src_uv + vec2<f32>(-px.x, 0.0), uv_lo, uv_hi)).rgb;
+                let n3 = sample_source_srgb(clamp(src_uv + vec2<f32>(0.0,  px.y), uv_lo, uv_hi)).rgb;
+                let n4 = sample_source_srgb(clamp(src_uv + vec2<f32>(0.0, -px.y), uv_lo, uv_hi)).rgb;
                 avg_n = (n1 + n2 + n3 + n4) * 0.25;
             } else {
-                let n1 = ycbcr_to_rgb(sample_luma_y(src_uv + vec2<f32>( px.x, 0.0)), center_cbcr);
-                let n2 = ycbcr_to_rgb(sample_luma_y(src_uv + vec2<f32>(-px.x, 0.0)), center_cbcr);
-                let n3 = ycbcr_to_rgb(sample_luma_y(src_uv + vec2<f32>(0.0,  px.y)), center_cbcr);
-                let n4 = ycbcr_to_rgb(sample_luma_y(src_uv + vec2<f32>(0.0, -px.y)), center_cbcr);
+                let n1 = ycbcr_to_rgb(sample_luma_y(clamp(src_uv + vec2<f32>( px.x, 0.0), uv_lo, uv_hi)), center_cbcr);
+                let n2 = ycbcr_to_rgb(sample_luma_y(clamp(src_uv + vec2<f32>(-px.x, 0.0), uv_lo, uv_hi)), center_cbcr);
+                let n3 = ycbcr_to_rgb(sample_luma_y(clamp(src_uv + vec2<f32>(0.0,  px.y), uv_lo, uv_hi)), center_cbcr);
+                let n4 = ycbcr_to_rgb(sample_luma_y(clamp(src_uv + vec2<f32>(0.0, -px.y), uv_lo, uv_hi)), center_cbcr);
                 avg_n = (n1 + n2 + n3 + n4) * 0.25;
             }
         }
@@ -350,7 +369,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let base_c = max(rgb * gain + lift, vec3<f32>(0.0));
         let inv_gamma = vec3<f32>(1.0) / clamp(gamma_v, vec3<f32>(0.2), vec3<f32>(3.0));
         let powered = pow(max(base_c, vec3<f32>(1e-7)), inv_gamma);
-        rgb = select(powered, vec3<f32>(0.0), base_c <= vec3<f32>(0.0));
+        rgb = clamp(select(powered, vec3<f32>(0.0), base_c <= vec3<f32>(0.0)), vec3<f32>(0.0), vec3<f32>(1.0));
     }
 
     // 10. Vignette in linear light

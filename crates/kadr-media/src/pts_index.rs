@@ -134,13 +134,14 @@ pub struct PtsIndex {
 }
 
 impl PtsIndex {
-    pub fn to_binary(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(PTS_HEADER_LEN + self.entries.len() * PTS_ENTRY_LEN);
+    pub fn try_to_binary(&self) -> Option<Vec<u8>> {
+        let stream_index = u32::try_from(self.stream_index).ok()?;
+        let entry_count = u32::try_from(self.entries.len()).ok()?;
+        let payload_len = self.entries.len().checked_mul(PTS_ENTRY_LEN)?;
+        let total_len = PTS_HEADER_LEN.checked_add(payload_len)?;
+        let mut out = Vec::with_capacity(total_len);
         out.extend_from_slice(PTS_CACHE_MAGIC);
         out.extend_from_slice(&PTS_CACHE_VERSION.to_le_bytes());
-        let stream_index = u32::try_from(self.stream_index).expect("stream_index exceeds u32::MAX");
-        let entry_count =
-            u32::try_from(self.entries.len()).expect("pts entry count exceeds u32::MAX");
         out.extend_from_slice(&stream_index.to_le_bytes());
         out.push(u8::from(self.is_vfr));
         out.extend_from_slice(&[0u8; 3]);
@@ -150,7 +151,11 @@ impl PtsIndex {
             out.extend_from_slice(&e.pts.0.to_le_bytes());
             out.push(u8::from(e.is_keyframe));
         }
-        out
+        Some(out)
+    }
+
+    pub fn to_binary(&self) -> Vec<u8> {
+        self.try_to_binary().unwrap_or_default()
     }
 
     pub fn from_binary(bytes: &[u8], expected_stream: usize) -> Option<Self> {
@@ -225,8 +230,10 @@ impl PtsIndex {
         }
 
         let idx = Self::build_cancellable(path, stream_index, cancel)?;
-        if let Some(cache_path) = cache_file_for(path, &cache_name) {
-            let _ = atomic_write_bytes(&cache_path, &idx.to_binary());
+        if let Some(cache_path) = cache_file_for(path, &cache_name)
+            && let Some(bytes) = idx.try_to_binary()
+        {
+            let _ = atomic_write_bytes(&cache_path, &bytes);
         }
         Ok(idx)
     }

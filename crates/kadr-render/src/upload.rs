@@ -155,6 +155,15 @@ impl FrameUploader {
         self.eviction_gen
     }
 
+    pub fn clear_caches(&mut self) {
+        self.cached_frames.clear();
+        self.free_pool.clear();
+        self.scratch_used.clear();
+        self.cur_scratch_bytes = 0;
+        self.pooled_bytes = 0;
+        self.eviction_gen = self.eviction_gen.wrapping_add(1);
+    }
+
     pub fn has_cached_frame(&self, frame_id: u64) -> bool {
         frame_id != 0 && self.cached_frames.contains_key(&frame_id)
     }

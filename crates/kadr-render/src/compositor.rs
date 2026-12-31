@@ -26,6 +26,13 @@ const ADDITIVE_BLEND: wgpu::BlendState = wgpu::BlendState {
 
 const BLEND_MODE_COUNT: usize = 7;
 
+fn uses_shader_blend(mode: BlendMode) -> bool {
+    matches!(
+        mode,
+        BlendMode::Overlay | BlendMode::Darken | BlendMode::Lighten
+    )
+}
+
 fn blend_state_for_mode(mode: BlendMode) -> wgpu::BlendState {
     let alpha_over = wgpu::BlendComponent {
         src_factor: wgpu::BlendFactor::One,
@@ -54,14 +61,6 @@ fn blend_state_for_mode(mode: BlendMode) -> wgpu::BlendState {
             },
             alpha: alpha_over,
         },
-        BlendMode::Overlay => wgpu::BlendState {
-            color: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::Dst,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
-            },
-            alpha: alpha_over,
-        },
         BlendMode::Add => wgpu::BlendState {
             color: wgpu::BlendComponent {
                 src_factor: wgpu::BlendFactor::One,
@@ -70,30 +69,11 @@ fn blend_state_for_mode(mode: BlendMode) -> wgpu::BlendState {
             },
             alpha: alpha_over,
         },
-        BlendMode::Darken => wgpu::BlendState {
-            color: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::One,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Min,
-            },
-            alpha: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::One,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Max,
-            },
-        },
-        BlendMode::Lighten => wgpu::BlendState {
-            color: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::One,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Max,
-            },
-            alpha: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::One,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Max,
-            },
-        },
+        // Overlay, Darken, and Lighten are composited via `blend_mode.wgsl` with exact W3C
+        // premultiplied math; these fixed-function entries are never dispatched directly.
+        BlendMode::Overlay | BlendMode::Darken | BlendMode::Lighten => {
+            wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING
+        }
     }
 }
 
@@ -207,11 +187,13 @@ impl RenderTarget {
         usage: wgpu::TextureUsages,
         view_formats: &[wgpu::TextureFormat],
     ) -> Self {
+        let width = width.max(1);
+        let height = height.max(1);
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some(label),
             size: wgpu::Extent3d {
-                width: width.max(1),
-                height: height.max(1),
+                width,
+                height,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
@@ -299,8 +281,9 @@ fn create_canvas_target(
     let fmt = precision.texture_format();
     match precision {
         CompositorPrecision::Linear16Float => {
-            let usage =
-                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
+            let usage = wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC;
             let rt = RenderTarget::new(device, "kadr_canvas", width, height, fmt, usage);
             (rt, None)
         }
@@ -365,12 +348,23 @@ pub struct Compositor {
     present_pipe: wgpu::RenderPipeline,
     present_bg: wgpu::BindGroup,
 
+    /// Shader-level W3C premultiplied blending (`Overlay`, `Darken`, `Lighten`).
+    blend_shader: wgpu::ShaderModule,
+    blend_bgl: wgpu::BindGroupLayout,
+    blend_pl: wgpu::PipelineLayout,
+    blend_overlay_pipe: wgpu::RenderPipeline,
+    blend_darken_pipe: wgpu::RenderPipeline,
+    blend_lighten_pipe: wgpu::RenderPipeline,
+    /// Lazy snapshot of `canvas` used only when `Overlay`/`Darken`/`Lighten` is active.
+    blend_dst: Option<RenderTarget>,
+    blend_bg: Option<wgpu::BindGroup>,
+
     canvas: RenderTarget,
     /// Direct `Rgba8Unorm` view over `canvas` in `Compact8Unorm` mode when `VIEW_FORMATS` is supported.
     canvas_unorm_view: Option<wgpu::TextureView>,
     /// Lazily allocated only when a separate `Rgba8Unorm` preview target is required (headless export allocates 0 preview VRAM).
     preview: Option<RenderTarget>,
-    /// Single scratch target lazily allocated only when a `RenderLayer::Transition` is active, and freed after idle frames.
+    /// Single scratch target lazily allocated only when a `RenderLayer::Transition` or shader blend is active, and freed after idle frames.
     tr_a: Option<RenderTarget>,
     tr_a_bg: Option<wgpu::BindGroup>,
     frames_without_transition: u32,
@@ -388,6 +382,19 @@ pub struct Compositor {
 }
 
 impl Compositor {
+    pub fn clear_caches(&mut self) {
+        self.comp_bg_cache.clear();
+        self.comp_ubufs.clear();
+        self.comp_u_cursor = 0;
+        self.uploader.clear_caches();
+        self.tr_a = None;
+        self.tr_a_bg = None;
+        self.blend_dst = None;
+        self.blend_bg = None;
+        self.frames_without_transition = 0;
+        self.last_uploader_eviction_gen = self.uploader.eviction_gen();
+    }
+
     pub fn new(ctx: GpuContext, width: u32, height: u32) -> Self {
         let precision = if ctx.supports_rgba16float {
             CompositorPrecision::Linear16Float
@@ -438,6 +445,10 @@ impl Compositor {
         let present_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("present_shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/present.wgsl").into()),
+        });
+        let blend_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("blend_mode_shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/blend_mode.wgsl").into()),
         });
 
         // 1. Direct YUV/NV12/RGBA -> linear/sRGB composite (no intermediate decoded target)
@@ -502,6 +513,41 @@ impl Compositor {
             wgpu::BlendState::REPLACE,
         );
 
+        // 3. Exact W3C premultiplied shader-level blending (Overlay, Darken, Lighten)
+        let blend_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("blend_mode_bgl"),
+            entries: &[tex_nonfilter_bgl_entry(0), tex_nonfilter_bgl_entry(1)],
+        });
+        let blend_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("blend_mode_pl"),
+            bind_group_layouts: &[Some(&blend_bgl)],
+            immediate_size: 0,
+        });
+        let blend_overlay_pipe = create_blend_mode_pipeline(
+            device,
+            "blend_overlay_pipe",
+            &blend_pl,
+            &blend_shader,
+            "fs_overlay",
+            target_format,
+        );
+        let blend_darken_pipe = create_blend_mode_pipeline(
+            device,
+            "blend_darken_pipe",
+            &blend_pl,
+            &blend_shader,
+            "fs_darken",
+            target_format,
+        );
+        let blend_lighten_pipe = create_blend_mode_pipeline(
+            device,
+            "blend_lighten_pipe",
+            &blend_pl,
+            &blend_shader,
+            "fs_lighten",
+            target_format,
+        );
+
         let w = width.max(1);
         let h = height.max(1);
         let (canvas, canvas_unorm_view) =
@@ -526,6 +572,14 @@ impl Compositor {
             blit_pipe,
             present_pipe,
             present_bg,
+            blend_shader,
+            blend_bgl,
+            blend_pl,
+            blend_overlay_pipe,
+            blend_darken_pipe,
+            blend_lighten_pipe,
+            blend_dst: None,
+            blend_bg: None,
             canvas,
             canvas_unorm_view,
             preview: None,
@@ -610,6 +664,30 @@ impl Compositor {
             target_format,
             wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
         );
+        self.blend_overlay_pipe = create_blend_mode_pipeline(
+            device,
+            "blend_overlay_pipe",
+            &self.blend_pl,
+            &self.blend_shader,
+            "fs_overlay",
+            target_format,
+        );
+        self.blend_darken_pipe = create_blend_mode_pipeline(
+            device,
+            "blend_darken_pipe",
+            &self.blend_pl,
+            &self.blend_shader,
+            "fs_darken",
+            target_format,
+        );
+        self.blend_lighten_pipe = create_blend_mode_pipeline(
+            device,
+            "blend_lighten_pipe",
+            &self.blend_pl,
+            &self.blend_shader,
+            "fs_lighten",
+            target_format,
+        );
         let (canvas, unorm_view) = create_canvas_target(
             device,
             self.canvas.width,
@@ -628,6 +706,8 @@ impl Compositor {
         }
         self.tr_a = None;
         self.tr_a_bg = None;
+        self.blend_dst = None;
+        self.blend_bg = None;
     }
 
     pub fn context(&self) -> &GpuContext {
@@ -688,10 +768,12 @@ impl Compositor {
         if canvas_resized {
             self.present_bg =
                 create_present_bg(device, &self.present_bgl, &self.canvas.view, &self.sampler);
-            // Drop stale preview and idle scratch transition target on resize; reallocate lazily only if needed.
+            // Drop stale preview and idle scratch transition/blend targets on resize; reallocate lazily only if needed.
             self.preview = None;
             self.tr_a = None;
             self.tr_a_bg = None;
+            self.blend_dst = None;
+            self.blend_bg = None;
         }
         canvas_resized
     }
@@ -754,6 +836,45 @@ impl Compositor {
                 &tr_a.view,
                 &self.sampler,
             ));
+            self.blend_bg = None;
+        }
+    }
+
+    fn ensure_blend_dst_target(&mut self, w: u32, h: u32) {
+        let fmt = self.precision.texture_format();
+        let dst_usage = wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING;
+        let device = &self.ctx.device;
+        let resized = match &mut self.blend_dst {
+            Some(d) => d.ensure_size(device, "kadr_blend_dst", w, h, fmt, dst_usage),
+            None => {
+                self.blend_dst = Some(RenderTarget::new(
+                    device,
+                    "kadr_blend_dst",
+                    w,
+                    h,
+                    fmt,
+                    dst_usage,
+                ));
+                true
+            }
+        };
+        if (resized || self.blend_bg.is_none())
+            && let (Some(dst), Some(src)) = (&self.blend_dst, &self.tr_a)
+        {
+            self.blend_bg = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("blend_mode_bg"),
+                layout: &self.blend_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&dst.view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&src.view),
+                    },
+                ],
+            }));
         }
     }
 
@@ -767,17 +888,19 @@ impl Compositor {
         c || p
     }
 
-    fn begin_frame(&mut self, has_transition: bool) {
+    fn begin_frame(&mut self, needs_scratch: bool) {
         self.uploader.begin_frame();
         self.prune_evicted_bind_groups();
         self.comp_u_cursor = 0;
-        if has_transition {
+        if needs_scratch {
             self.frames_without_transition = 0;
         } else {
             self.frames_without_transition = self.frames_without_transition.saturating_add(1);
             if self.frames_without_transition >= TRANSITION_IDLE_FRAMES_RELEASE {
                 self.tr_a = None;
                 self.tr_a_bg = None;
+                self.blend_dst = None;
+                self.blend_bg = None;
             }
         }
     }
@@ -872,10 +995,11 @@ impl Compositor {
             .unwrap_or(0);
         let visible_layers = &layers[cull_start..];
 
-        let has_transition = visible_layers
-            .iter()
-            .any(|l| matches!(l, RenderLayer::Transition { .. }));
-        self.begin_frame(has_transition);
+        let needs_scratch = visible_layers.iter().any(|l| match l {
+            RenderLayer::Transition { .. } => true,
+            RenderLayer::Single(clip) => uses_shader_blend(clip.effects.blend_mode),
+        });
+        self.begin_frame(needs_scratch);
 
         let mut canvas_cleared = false;
         let mut pending_draws: Vec<CanvasDraw> = Vec::with_capacity(visible_layers.len());
@@ -891,11 +1015,20 @@ impl Compositor {
                         self.full_path_draws = self.full_path_draws.saturating_add(1);
                     }
                     let bg = self.prepare_clip_bind_group(w, h, clip, 1.0);
-                    pending_draws.push(CanvasDraw::Comp {
-                        bg,
-                        blend: clip.effects.blend_mode,
-                        fast_path,
-                    });
+                    let blend = clip.effects.blend_mode;
+                    if uses_shader_blend(blend) {
+                        self.flush_canvas_draws(enc, &mut pending_draws, &mut canvas_cleared);
+                        tr_a_in_pending = false;
+                        self.ensure_transition_target(w, h);
+                        self.ensure_blend_dst_target(w, h);
+                        self.encode_shader_blend_pass(enc, w, h, &bg, blend);
+                    } else {
+                        pending_draws.push(CanvasDraw::Comp {
+                            bg,
+                            blend,
+                            fast_path,
+                        });
+                    }
                 }
                 RenderLayer::Transition {
                     left,
@@ -908,6 +1041,7 @@ impl Compositor {
                     // flush the canvas pass first so tr_a can be safely reused.
                     if tr_a_in_pending {
                         self.flush_canvas_draws(enc, &mut pending_draws, &mut canvas_cleared);
+                        tr_a_in_pending = false;
                     }
 
                     let t = finite_clamp(*progress, 0.0, 1.0, 0.0);
@@ -952,7 +1086,7 @@ impl Compositor {
                             active.effects.vignette = base_vignette * (1.0 - boost);
                             let active_bg = (boost < 0.999)
                                 .then(|| self.prepare_clip_bind_group(w, h, &active, 1.0));
-                            let bg_rgb = boost as f64;
+                            let bg_rgb = srgb_to_linear_ch_f32(boost) as f64;
                             self.encode_transition_pass(
                                 enc,
                                 wgpu::Color {
@@ -1085,6 +1219,66 @@ impl Compositor {
         }
     }
 
+    fn encode_shader_blend_pass(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        w: u32,
+        h: u32,
+        src_bg: &wgpu::BindGroup,
+        blend: BlendMode,
+    ) {
+        let (Some(blend_dst), Some(blend_bg)) = (&self.blend_dst, &self.blend_bg) else {
+            return;
+        };
+        // Snapshot current canvas into blend_dst before writing the blended result back to canvas.
+        enc.copy_texture_to_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.canvas.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyTextureInfo {
+                texture: &blend_dst.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        // Render premultiplied source layer cleanly into tr_a.
+        self.encode_transition_pass(enc, wgpu::Color::TRANSPARENT, Some(src_bg), None);
+        let pipe = match blend {
+            BlendMode::Overlay => &self.blend_overlay_pipe,
+            BlendMode::Darken => &self.blend_darken_pipe,
+            BlendMode::Lighten => &self.blend_lighten_pipe,
+            _ => return,
+        };
+        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("shader_blend_pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &self.canvas.view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            occlusion_query_set: None,
+            timestamp_writes: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(pipe);
+        pass.set_bind_group(0, blend_bg, &[]);
+        pass.draw(0..3, 0..1);
+    }
+
     /// Renders `layers` into the canvas texture and returns its view.
     pub fn render_linear(
         &mut self,
@@ -1118,7 +1312,9 @@ impl Compositor {
         layers: &[RenderLayer<'_>],
         frame_idx: i64,
     ) -> Result<(), RenderError> {
-        self.ensure_canvas_size(width, height);
+        if self.ensure_canvas_size(width, height) {
+            yuv_rb.clear_cached_bg();
+        }
         let w = width.max(1);
         let h = height.max(1);
 
@@ -1425,6 +1621,16 @@ fn finite_clamp(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
     }
 }
 
+#[inline]
+fn srgb_to_linear_ch_f32(x: f32) -> f32 {
+    let c = if x.is_finite() {
+        x.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    c * (c * (c * 0.305_306_02 + 0.682_171_1) + 0.012_522_878)
+}
+
 fn create_present_bg(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
@@ -1495,6 +1701,19 @@ fn tex_bgl_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
+fn tex_nonfilter_bgl_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    }
+}
+
 fn sampler_bgl_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
@@ -1502,6 +1721,41 @@ fn sampler_bgl_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
         ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
         count: None,
     }
+}
+
+fn create_blend_mode_pipeline(
+    device: &wgpu::Device,
+    label: &str,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    fragment_entry: &str,
+    target_format: wgpu::TextureFormat,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_main"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some(fragment_entry),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: target_format,
+                blend: Some(wgpu::BlendState::REPLACE),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    })
 }
 
 fn create_fullscreen_pipeline(

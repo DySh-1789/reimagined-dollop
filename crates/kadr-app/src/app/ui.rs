@@ -522,10 +522,10 @@ impl KadrApp {
                                 |ui| {
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = 6.0;
-                                        let display_name = if self.project.name.ends_with(".kdr") {
+                                        let display_name = if self.project.name.ends_with(".kadr") {
                                             self.project.name.clone()
                                         } else {
-                                            format!("{}.kdr", self.project.name)
+                                            format!("{}.kadr", self.project.name)
                                         };
                                         ui.label(
                                             RichText::new(display_name)
@@ -873,10 +873,12 @@ impl KadrApp {
 
         // Left Media Pool / Transitions (shown in Cut workspace)
         if self.workspace.show_media_pool() {
+            let pool_max_w = (ui.available_rect_before_wrap().width() * 0.45).max(190.0);
             egui::Panel::left("media_pool_panel")
                 .resizable(true)
                 .default_size(256.0)
                 .min_size(190.0)
+                .max_size(pool_max_w)
                 .frame(egui::Frame::side_top_panel(&ctx.global_style()).fill(theme::BG_PANEL))
                 .show(ui, |ui| {
                     ui.add_enabled_ui(!ui_locked, |ui| {
@@ -905,10 +907,12 @@ impl KadrApp {
             } else {
                 290.0
             };
+            let insp_max_w = (ui.available_rect_before_wrap().width() * 0.55).max(240.0);
             egui::Panel::right("inspector_panel")
                 .resizable(true)
                 .default_size(default_w)
                 .min_size(240.0)
+                .max_size(insp_max_w)
                 .frame(egui::Frame::side_top_panel(&ctx.global_style()).fill(theme::BG_PANEL))
                 .show(ui, |ui| {
                     ui.add_enabled_ui(!ui_locked, |ui| {
@@ -1102,6 +1106,29 @@ impl KadrApp {
                 error,
             } => {
                 self.playback.sync_project(&self.project);
+                let assets_to_analyze: Vec<_> = self
+                    .project
+                    .media
+                    .assets
+                    .values()
+                    .filter(|asset| {
+                        if self.media_caches.missing_media.contains(&asset.id) {
+                            return false;
+                        }
+                        let needs_thumb = (asset.video.is_some() || asset.is_image)
+                            && !self.media_caches.thumbnails.contains_key(&asset.id);
+                        let needs_scrub = asset.video.is_some()
+                            && !asset.is_image
+                            && !self.media_caches.scrub_strips.contains_key(&asset.id);
+                        let needs_wave = asset.audio.is_some()
+                            && !self.media_caches.waveforms.entries.contains_key(&asset.id);
+                        needs_thumb || needs_scrub || needs_wave
+                    })
+                    .cloned()
+                    .collect();
+                for asset in assets_to_analyze {
+                    self.spawn_asset_analysis(ctx.clone(), asset);
+                }
                 if let Some(err) = error {
                     self.set_status(format!(
                         "{}: {err}",

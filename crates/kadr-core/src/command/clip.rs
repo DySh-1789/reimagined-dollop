@@ -248,7 +248,10 @@ impl Command for MoveClips {
                 .timeline
                 .find_clip(first.clip_id)
                 .ok_or(EditError::ClipNotFound(first.clip_id))?;
-            primary_delta = first.new_start - c.timeline_start;
+            primary_delta = first
+                .new_start
+                .checked_sub(c.timeline_start)
+                .ok_or(EditError::InvalidEdit("move timestamp overflow"))?;
         }
 
         for mv in &deduped {
@@ -270,9 +273,11 @@ impl Command for MoveClips {
                 return Err(EditError::TrackLocked(dst_trk.id));
             }
             if let Some(link) = src_clip.link {
-                delta_by_link
-                    .entry(link)
-                    .or_insert(mv.new_start - src_clip.timeline_start);
+                let mv_delta = mv
+                    .new_start
+                    .checked_sub(src_clip.timeline_start)
+                    .ok_or(EditError::InvalidEdit("move timestamp overflow"))?;
+                delta_by_link.entry(link).or_insert(mv_delta);
             }
             plan.insert(mv.clip_id, (mv.new_track, mv.new_start));
         }
@@ -292,7 +297,10 @@ impl Command for MoveClips {
                         .link
                         .and_then(|l| delta_by_link.get(&l).copied())
                         .unwrap_or(primary_delta);
-                    let new_start = clip.timeline_start + delta;
+                    let new_start = clip
+                        .timeline_start
+                        .checked_add(delta)
+                        .ok_or(EditError::InvalidEdit("move timestamp overflow"))?;
                     entry.insert((trk.id, new_start));
                 }
             }
@@ -416,6 +424,7 @@ impl Command for TrimClip {
         }
         let backup = project.timeline.clone();
 
+        let mut trim_overflow = false;
         for trk in project.timeline.all_tracks_mut() {
             let mut touched = false;
             for c in &mut trk.clips {
@@ -423,20 +432,44 @@ impl Command for TrimClip {
                     touched = true;
                     match self.edge {
                         TrimEdge::Left => {
-                            c.timeline_start += self.delta;
-                            c.source_in += self.delta.scale(c.speed);
-                            c.duration -= self.delta;
+                            let Some(next_start) = c.timeline_start.checked_add(self.delta) else {
+                                trim_overflow = true;
+                                break;
+                            };
+                            let Some(next_in) = c.source_in.checked_add(self.delta.scale(c.speed))
+                            else {
+                                trim_overflow = true;
+                                break;
+                            };
+                            let Some(next_dur) = c.duration.checked_sub(self.delta) else {
+                                trim_overflow = true;
+                                break;
+                            };
+                            c.timeline_start = next_start;
+                            c.source_in = next_in;
+                            c.duration = next_dur;
                             c.keyframes.shift_on_left_trim(self.delta);
                         }
                         TrimEdge::Right => {
-                            c.duration += self.delta;
+                            let Some(next_dur) = c.duration.checked_add(self.delta) else {
+                                trim_overflow = true;
+                                break;
+                            };
+                            c.duration = next_dur;
                         }
                     }
                 }
             }
+            if trim_overflow {
+                break;
+            }
             if touched {
                 prune_invalid_transitions_on_track(trk, &project.media);
             }
+        }
+        if trim_overflow {
+            project.timeline = backup;
+            return Err(EditError::InvalidEdit("trim timestamp overflow"));
         }
 
         if let Err(e) = project.timeline.validate(&project.media) {
@@ -490,18 +523,20 @@ impl SplitAt {
 impl Command for SplitAt {
     fn apply(&mut self, project: &mut Project) -> Result<(), EditError> {
         if let Some(after) = &self.after_delta {
-            for (i, _) in &after.video_tracks {
-                if let Some(trk) = project.timeline.video_tracks.get(*i) {
-                    ensure_unlocked(&project.timeline, trk.id)?;
-                }
+            for (_, t) in &after.video_tracks {
+                ensure_unlocked(&project.timeline, t.id)?;
             }
-            for (i, _) in &after.audio_tracks {
-                if let Some(trk) = project.timeline.audio_tracks.get(*i) {
-                    ensure_unlocked(&project.timeline, trk.id)?;
-                }
+            for (_, t) in &after.audio_tracks {
+                ensure_unlocked(&project.timeline, t.id)?;
             }
-            self.prev_delta = Some(TimelineDelta::capture_matching(&project.timeline, after));
+            let backup = project.timeline.clone();
+            let prev_delta = TimelineDelta::capture_matching(&project.timeline, after);
             after.clone().restore(&mut project.timeline);
+            if let Err(e) = project.timeline.validate(&project.media) {
+                project.timeline = backup;
+                return Err(e.into());
+            }
+            self.prev_delta = Some(prev_delta);
             return Ok(());
         }
 
@@ -975,9 +1010,20 @@ impl InsertFreezeFrame {
 impl Command for InsertFreezeFrame {
     fn apply(&mut self, project: &mut Project) -> Result<(), EditError> {
         if let Some(after) = &self.after_delta {
-            ensure_unlocked(&project.timeline, self.track_id)?;
-            self.prev_delta = Some(TimelineDelta::capture_matching(&project.timeline, after));
+            for (_, t) in &after.video_tracks {
+                ensure_unlocked(&project.timeline, t.id)?;
+            }
+            for (_, t) in &after.audio_tracks {
+                ensure_unlocked(&project.timeline, t.id)?;
+            }
+            let backup = project.timeline.clone();
+            let prev_delta = TimelineDelta::capture_matching(&project.timeline, after);
             after.clone().restore(&mut project.timeline);
+            if let Err(e) = project.timeline.validate(&project.media) {
+                project.timeline = backup;
+                return Err(e.into());
+            }
+            self.prev_delta = Some(prev_delta);
             return Ok(());
         }
 
@@ -987,6 +1033,38 @@ impl Command for InsertFreezeFrame {
             ));
         }
         ensure_unlocked(&project.timeline, self.track_id)?;
+
+        // Check linked sibling tracks for locks before mutating anything.
+        let orig_link = {
+            let trk = project
+                .timeline
+                .find_track(self.track_id)
+                .ok_or(EditError::TrackNotFound(self.track_id))?;
+            let clip = trk
+                .clips
+                .iter()
+                .find(|c| c.id == self.clip_id)
+                .ok_or(EditError::ClipNotFound(self.clip_id))?;
+            clip.link
+        };
+        let has_other_linked = orig_link.is_some_and(|lid| {
+            project
+                .timeline
+                .all_tracks()
+                .any(|t| t.id != self.track_id && t.clips.iter().any(|c| c.link == Some(lid)))
+        });
+        if has_other_linked && let Some(lid) = orig_link {
+            for trk in project.timeline.all_tracks() {
+                if trk.id != self.track_id
+                    && trk.clips.iter().any(|c| c.link == Some(lid))
+                    && trk.locked
+                {
+                    return Err(EditError::TrackLocked(trk.id));
+                }
+            }
+        }
+        let new_left_link = has_other_linked.then(LinkId::new);
+        let new_right_link = has_other_linked.then(LinkId::new);
 
         let backup = project.timeline.clone();
         let trk = project
@@ -1005,22 +1083,25 @@ impl Command for InsertFreezeFrame {
         }
 
         let orig_id = clip.id;
-        let left_dur = self.split_time - clip.timeline_start;
-        let right_dur = clip.timeline_end() - self.split_time;
+        let left_dur = self
+            .split_time
+            .checked_sub(clip.timeline_start)
+            .ok_or(EditError::InvalidEdit("freeze frame duration overflow"))?;
+        let right_dur = clip
+            .timeline_end()
+            .checked_sub(self.split_time)
+            .ok_or(EditError::InvalidEdit("freeze frame duration overflow"))?;
         let freeze_src_t = clip.timeline_to_source(self.split_time);
         let (left_kf, right_kf) = clip.keyframes.split_at(left_dur);
 
         let right_start = self
             .split_time
-            .0
-            .checked_add(self.hold_duration.0)
-            .map(Time)
+            .checked_add(self.hold_duration)
             .ok_or(EditError::InvalidEdit("freeze frame timestamp overflow"))?;
         for trailing in &trk.clips[idx + 1..] {
             if trailing
                 .timeline_start
-                .0
-                .checked_add(self.hold_duration.0)
+                .checked_add(self.hold_duration)
                 .is_none()
             {
                 return Err(EditError::InvalidEdit("freeze frame timestamp overflow"));
@@ -1043,11 +1124,11 @@ impl Command for InsertFreezeFrame {
                 freeze_speed = crate::time::Rational::new(1, min_den);
             }
             let needed = self.hold_duration.scale(freeze_speed);
-            if freeze_source_in + needed > asset.duration {
+            if freeze_source_in.saturating_add(needed) > asset.duration {
                 freeze_source_in = asset.duration.saturating_sub(needed).max(Time::ZERO);
             }
             let right_src_dur = right_dur.scale(clip.speed);
-            if right_source_in + right_src_dur > asset.duration {
+            if right_source_in.saturating_add(right_src_dur) > asset.duration {
                 right_source_in = asset.duration.saturating_sub(right_src_dur).max(Time::ZERO);
             }
         }
@@ -1055,6 +1136,11 @@ impl Command for InsertFreezeFrame {
         let mut left = clip.clone();
         left.duration = left_dur;
         left.keyframes = left_kf;
+        left.link = if has_other_linked {
+            new_left_link
+        } else {
+            None
+        };
 
         let mut freeze = clip.clone();
         freeze.id = ClipId::new();
@@ -1067,7 +1153,11 @@ impl Command for InsertFreezeFrame {
 
         let mut right = clip.clone();
         right.id = ClipId::new();
-        right.link = None;
+        right.link = if has_other_linked {
+            new_right_link
+        } else {
+            None
+        };
         right.timeline_start = right_start;
         right.source_in = right_source_in;
         right.duration = right_dur;
@@ -1080,7 +1170,10 @@ impl Command for InsertFreezeFrame {
         trk.clips.insert(idx + 1, freeze);
         trk.clips.insert(idx + 2, right);
         for trailing in &mut trk.clips[idx + 3..] {
-            trailing.timeline_start += self.hold_duration;
+            trailing.timeline_start = trailing
+                .timeline_start
+                .checked_add(self.hold_duration)
+                .ok_or(EditError::InvalidEdit("freeze frame timestamp overflow"))?;
         }
 
         for tr in &mut trk.transitions {
@@ -1090,14 +1183,107 @@ impl Command for InsertFreezeFrame {
         }
         prune_invalid_transitions_on_track(trk, &project.media);
 
-        for m in &mut project.timeline.markers {
-            if m.clip_id == Some(orig_id) && m.time >= freeze_src_t {
-                m.clip_id = Some(right_id);
+        let mut marker_migrations: Vec<(ClipId, Time, ClipId)> =
+            vec![(orig_id, freeze_src_t, right_id)];
+
+        // Synchronously split/shift linked sibling clips on other tracks.
+        if has_other_linked && let Some(lid) = orig_link {
+            let mut rollback_err: Option<EditError> = None;
+            'tracks: for other_trk in project.timeline.all_tracks_mut() {
+                if other_trk.id == self.track_id {
+                    continue;
+                }
+                if !other_trk.clips.iter().any(|c| c.link == Some(lid)) {
+                    continue;
+                }
+                let mut touched = false;
+                let mut i = 0;
+                while i < other_trk.clips.len() {
+                    let is_linked_sibling = other_trk.clips[i].link == Some(lid);
+                    let start = other_trk.clips[i].timeline_start;
+                    let end = other_trk.clips[i].timeline_end();
+                    if is_linked_sibling && start < self.split_time && end > self.split_time {
+                        let sib = other_trk.clips[i].clone();
+                        let sib_orig_id = sib.id;
+                        let Some(sib_left_dur) = self.split_time.checked_sub(start) else {
+                            rollback_err =
+                                Some(EditError::InvalidEdit("freeze frame duration overflow"));
+                            break 'tracks;
+                        };
+                        let Some(sib_right_dur) = end.checked_sub(self.split_time) else {
+                            rollback_err =
+                                Some(EditError::InvalidEdit("freeze frame duration overflow"));
+                            break 'tracks;
+                        };
+                        let sib_split_src = sib.timeline_to_source(self.split_time);
+                        let (sib_left_kf, sib_right_kf) = sib.keyframes.split_at(sib_left_dur);
+
+                        let mut sib_left = sib.clone();
+                        sib_left.duration = sib_left_dur;
+                        sib_left.keyframes = sib_left_kf;
+                        sib_left.link = new_left_link;
+
+                        let mut sib_right = sib;
+                        sib_right.id = ClipId::new();
+                        sib_right.timeline_start = right_start;
+                        sib_right.source_in = sib_split_src;
+                        sib_right.duration = sib_right_dur;
+                        sib_right.keyframes = sib_right_kf;
+                        sib_right.link = new_right_link;
+
+                        let sib_right_id = sib_right.id;
+                        other_trk.clips[i] = sib_left;
+                        other_trk.clips.insert(i + 1, sib_right);
+                        for tr in &mut other_trk.transitions {
+                            if tr.left == sib_orig_id {
+                                tr.left = sib_right_id;
+                            }
+                        }
+                        marker_migrations.push((sib_orig_id, sib_split_src, sib_right_id));
+                        touched = true;
+                        i += 2;
+                    } else if start >= self.split_time {
+                        let Some(next_start) = start.checked_add(self.hold_duration) else {
+                            rollback_err =
+                                Some(EditError::InvalidEdit("freeze frame timestamp overflow"));
+                            break 'tracks;
+                        };
+                        other_trk.clips[i].timeline_start = next_start;
+                        if is_linked_sibling {
+                            other_trk.clips[i].link = new_right_link;
+                        }
+                        touched = true;
+                        i += 1;
+                    } else {
+                        if is_linked_sibling {
+                            other_trk.clips[i].link = new_left_link;
+                        }
+                        i += 1;
+                    }
+                }
+                if touched {
+                    prune_invalid_transitions_on_track(other_trk, &project.media);
+                }
+            }
+            if let Some(err) = rollback_err {
+                project.timeline = backup;
+                return Err(err);
+            }
+        }
+
+        for (m_orig_id, m_src_t, m_right_id) in marker_migrations {
+            for m in &mut project.timeline.markers {
+                if m.clip_id == Some(m_orig_id) && m.time >= m_src_t {
+                    m.clip_id = Some(m_right_id);
+                }
             }
         }
         project
             .timeline
             .shift_captions_after(self.split_time, self.hold_duration);
+        project
+            .timeline
+            .shift_titles_after(self.split_time, self.hold_duration);
 
         if let Err(e) = project.timeline.validate(&project.media) {
             project.timeline = backup;

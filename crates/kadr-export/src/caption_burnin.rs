@@ -80,7 +80,7 @@ impl CaptionRasterizer {
         let h_f = height as f32;
         let pad_x = (eff_h * 0.022).clamp(10.0, 48.0);
         let pad_y = (eff_h * 0.011).clamp(6.0, 24.0);
-        let mut font_size = (eff_h * 0.044 * app.font_scale).clamp(12.0, 180.0);
+        let mut font_size = (eff_h * 0.048 * app.font_scale).clamp(12.0, 180.0);
         let max_inner_w = (w_f - pad_x * 2.0 - 16.0).max(1.0);
         let wrap_width = (w_f * 0.85).clamp(1.0, max_inner_w);
 
@@ -157,43 +157,71 @@ impl CaptionRasterizer {
         let normalized = trimmed.replace("\r\n", "\n").replace('\r', "\n");
         let upper = normalized.to_uppercase();
         let pop_scale = caption_pop_scale(cue, time);
-        let base_font_size = (eff_h * 0.060 * app.font_scale).clamp(16.0, 220.0);
-        let font_size = base_font_size * pop_scale;
-        let font = FontId::proportional(font_size);
-        let outline_px = (eff_h * 0.0055).clamp(1.6, 14.0);
-        let space_w = (font_size * 0.30).max(4.0);
+        let base_font_size = (eff_h * 0.062 * app.font_scale).clamp(16.0, 220.0);
+        let mut font_size = base_font_size * pop_scale;
+        let outline_px = (eff_h * (3.0 / 540.0)).clamp(1.6, 14.0);
+        let mut space_w = (font_size * 0.30).max(4.0);
         let max_line_w = (w_f * 0.86)
             .min((w_f - outline_px * 2.0 - 16.0).max(1.0))
             .max(1.0);
+        let max_total_h = (h_f - outline_px * 2.0 - 24.0).max(24.0);
 
-        let paragraphs: Vec<Vec<MeasuredWord>> = {
-            let mut fv = self.fonts.with_pixels_per_point(1.0);
-            upper
-                .split('\n')
-                .map(|para| {
-                    para.split_whitespace()
-                        .map(|w| {
-                            let g = fv.layout_no_wrap(w.to_string(), font.clone(), Color32::WHITE);
-                            let base_size = g.size();
-                            MeasuredWord {
-                                base_size,
-                                galley: g,
-                                is_active: false,
-                            }
-                        })
-                        .collect()
-                })
-                .filter(|p: &Vec<MeasuredWord>| !p.is_empty())
-                .collect()
-        };
+        let mut lines = Vec::new();
+        let mut line_gap = (font_size * 0.14).clamp(3.0, 28.0);
+        let mut total_h = 0.0_f32;
+        for pass in 0..2 {
+            let font = FontId::proportional(font_size);
+            space_w = (font_size * 0.30).max(4.0);
+            line_gap = (font_size * 0.14).clamp(3.0, 28.0);
+            let mut max_word_w = 0.0_f32;
+            let paragraphs: Vec<Vec<MeasuredWord>> = {
+                let mut fv = self.fonts.with_pixels_per_point(1.0);
+                upper
+                    .split('\n')
+                    .map(|para| {
+                        para.split_whitespace()
+                            .map(|w| {
+                                let g =
+                                    fv.layout_no_wrap(w.to_string(), font.clone(), Color32::WHITE);
+                                let base_size = g.size();
+                                max_word_w = max_word_w.max(base_size.x);
+                                MeasuredWord {
+                                    base_size,
+                                    galley: g,
+                                    is_active: false,
+                                }
+                            })
+                            .collect()
+                    })
+                    .filter(|p: &Vec<MeasuredWord>| !p.is_empty())
+                    .collect()
+            };
 
-        let lines = wrap_paragraphs(paragraphs, space_w, max_line_w);
-        if lines.is_empty() {
-            return;
+            lines = wrap_paragraphs(paragraphs, space_w, max_line_w);
+            if lines.is_empty() {
+                return;
+            }
+            total_h = lines.iter().map(|(_, _, h)| *h).sum::<f32>()
+                + line_gap * (lines.len().saturating_sub(1) as f32);
+            if pass == 0 {
+                let h_scale = if max_word_w > max_line_w {
+                    max_line_w / max_word_w.max(1.0)
+                } else {
+                    1.0
+                };
+                let v_scale = if total_h > max_total_h {
+                    max_total_h / total_h.max(1.0)
+                } else {
+                    1.0
+                };
+                let fit_scale = h_scale.min(v_scale).clamp(0.35, 1.0);
+                if fit_scale < 0.99 {
+                    font_size = (font_size * fit_scale).max(10.0);
+                    continue;
+                }
+            }
+            break;
         }
-        let line_gap = (font_size * 0.14).clamp(3.0, 28.0);
-        let total_h: f32 = lines.iter().map(|(_, _, h)| *h).sum::<f32>()
-            + line_gap * (lines.len().saturating_sub(1) as f32);
         let anchor_y = h_f * app.y_pos_norm;
         let max_top = (h_f - total_h - 12.0).max(12.0);
         let mut y = (anchor_y - total_h * 0.5).clamp(12.0, max_top);
@@ -239,82 +267,119 @@ impl CaptionRasterizer {
         let h_f = height as f32;
         let active_idx = caption_active_word_index(cue, time);
         let pop_scale = caption_pop_scale(cue, time);
-        let base_font_size = (eff_h * 0.054 * app.font_scale).clamp(14.0, 200.0);
-        let base_font = FontId::proportional(base_font_size);
+        let mut base_font_size = (eff_h * 0.056 * app.font_scale).clamp(14.0, 200.0);
         let active_scale = if is_karaoke {
             1.0 + (pop_scale - 1.0) * 0.75
         } else {
             1.0
         };
-        let active_font_size = base_font_size * active_scale;
-        let active_font = FontId::proportional(active_font_size);
-        let outline_px = (eff_h * 0.0042).clamp(1.2, 10.0);
-        let pill_pad_x = (base_font_size * 0.24).clamp(4.0, 28.0);
-        let pill_pad_y = (base_font_size * 0.14).clamp(3.0, 18.0);
-        let space_w = (base_font_size * 0.34).max(5.0);
-        let max_line_w = (w_f * 0.86)
-            .min((w_f - outline_px * 2.0 - pill_pad_x * 2.0 - 16.0).max(1.0))
-            .max(1.0);
+        let outline_px = (eff_h * (2.2 / 540.0)).clamp(1.2, 10.0);
 
         let normalized = trimmed.replace("\r\n", "\n").replace('\r', "\n");
-        let mut global_word_idx = 0usize;
+        let mut active_font_size = base_font_size * active_scale;
+        let mut pill_pad_x = (base_font_size * 0.24).clamp(4.0, 28.0);
+        let mut pill_pad_y = (base_font_size * 0.14).clamp(3.0, 18.0);
+        let mut space_w = (base_font_size * 0.34).max(5.0);
+        let mut line_gap = (base_font_size * 0.24).clamp(4.0, 32.0);
         let mut active_galley: Option<Arc<Galley>> = None;
         let mut active_core_w: Option<f32> = None;
+        let mut lines = Vec::new();
+        let mut total_h = 0.0_f32;
+        let max_total_h = (h_f - outline_px * 2.0 - 24.0).max(24.0);
 
-        let paragraphs: Vec<Vec<MeasuredWord>> = {
-            let mut fv = self.fonts.with_pixels_per_point(1.0);
-            normalized
-                .split('\n')
-                .map(|para| {
-                    para.split_whitespace()
-                        .map(|w| {
-                            let is_active = active_idx == Some(global_word_idx);
-                            global_word_idx += 1;
-                            let g =
-                                fv.layout_no_wrap(w.to_string(), base_font.clone(), Color32::WHITE);
-                            let base_size = g.size();
-                            if is_active {
-                                if is_karaoke {
-                                    active_galley = Some(fv.layout_no_wrap(
-                                        w.to_string(),
-                                        active_font.clone(),
-                                        Color32::WHITE,
-                                    ));
-                                } else {
-                                    let (core, punct) = split_trailing_punct(w);
-                                    let cw = if punct.is_empty() {
-                                        base_size.x
-                                    } else {
-                                        fv.layout_no_wrap(
-                                            core.to_string(),
-                                            base_font.clone(),
+        for pass in 0..2 {
+            active_font_size = base_font_size * active_scale;
+            let base_font = FontId::proportional(base_font_size);
+            let active_font = FontId::proportional(active_font_size);
+            pill_pad_x = (base_font_size * 0.24).clamp(4.0, 28.0);
+            pill_pad_y = (base_font_size * 0.14).clamp(3.0, 18.0);
+            space_w = (base_font_size * 0.34).max(5.0);
+            line_gap = (base_font_size * 0.24).clamp(4.0, 32.0);
+            let max_line_w = (w_f * 0.86)
+                .min((w_f - outline_px * 2.0 - pill_pad_x * 2.0 - 16.0).max(1.0))
+                .max(1.0);
+
+            let mut global_word_idx = 0usize;
+            let mut max_word_w = 0.0_f32;
+            active_galley = None;
+            active_core_w = None;
+
+            let paragraphs: Vec<Vec<MeasuredWord>> = {
+                let mut fv = self.fonts.with_pixels_per_point(1.0);
+                normalized
+                    .split('\n')
+                    .map(|para| {
+                        para.split_whitespace()
+                            .map(|w| {
+                                let is_active = active_idx == Some(global_word_idx);
+                                global_word_idx += 1;
+                                let g = fv.layout_no_wrap(
+                                    w.to_string(),
+                                    base_font.clone(),
+                                    Color32::WHITE,
+                                );
+                                let base_size = g.size();
+                                max_word_w = max_word_w.max(base_size.x);
+                                if is_active {
+                                    if is_karaoke {
+                                        active_galley = Some(fv.layout_no_wrap(
+                                            w.to_string(),
+                                            active_font.clone(),
                                             Color32::WHITE,
-                                        )
-                                        .size()
-                                        .x
-                                    };
-                                    active_core_w = Some(cw);
+                                        ));
+                                    } else {
+                                        let (core, punct) = split_trailing_punct(w);
+                                        let cw = if punct.is_empty() {
+                                            base_size.x
+                                        } else {
+                                            fv.layout_no_wrap(
+                                                core.to_string(),
+                                                base_font.clone(),
+                                                Color32::WHITE,
+                                            )
+                                            .size()
+                                            .x
+                                        };
+                                        active_core_w = Some(cw);
+                                    }
                                 }
-                            }
-                            MeasuredWord {
-                                base_size,
-                                galley: g,
-                                is_active,
-                            }
-                        })
-                        .collect()
-                })
-                .filter(|p: &Vec<MeasuredWord>| !p.is_empty())
-                .collect()
-        };
+                                MeasuredWord {
+                                    base_size,
+                                    galley: g,
+                                    is_active,
+                                }
+                            })
+                            .collect()
+                    })
+                    .filter(|p: &Vec<MeasuredWord>| !p.is_empty())
+                    .collect()
+            };
 
-        let lines = wrap_paragraphs(paragraphs, space_w, max_line_w);
-        if lines.is_empty() {
-            return;
+            lines = wrap_paragraphs(paragraphs, space_w, max_line_w);
+            if lines.is_empty() {
+                return;
+            }
+            total_h = lines.iter().map(|(_, _, h)| *h).sum::<f32>()
+                + line_gap * (lines.len().saturating_sub(1) as f32);
+            if pass == 0 {
+                let h_scale = if max_word_w > max_line_w {
+                    max_line_w / max_word_w.max(1.0)
+                } else {
+                    1.0
+                };
+                let v_scale = if total_h > max_total_h {
+                    max_total_h / total_h.max(1.0)
+                } else {
+                    1.0
+                };
+                let fit_scale = h_scale.min(v_scale).clamp(0.35, 1.0);
+                if fit_scale < 0.99 {
+                    base_font_size = (base_font_size * fit_scale).max(10.0);
+                    continue;
+                }
+            }
+            break;
         }
-        let line_gap = (base_font_size * 0.24).clamp(4.0, 32.0);
-        let total_h: f32 = lines.iter().map(|(_, _, h)| *h).sum::<f32>()
-            + line_gap * (lines.len().saturating_sub(1) as f32);
         let anchor_y = h_f * app.y_pos_norm;
         let max_top = (h_f - total_h - 14.0).max(12.0);
         let mut y = (anchor_y - total_h * 0.5).clamp(12.0, max_top);
@@ -381,11 +446,7 @@ impl CaptionRasterizer {
                         );
                         fill_rounded_rect(rgba, width, height, pill_rect, pill_radius, pill_col);
                     }
-                    let col = if word.is_active {
-                        Color32::WHITE
-                    } else {
-                        Color32::from_rgba_unmultiplied(235, 240, 250, 225)
-                    };
+                    let col = Color32::WHITE;
                     let word_outline = if word.is_active { 0.0 } else { outline_px };
                     blit_outlined_galley(
                         rgba,
@@ -397,7 +458,7 @@ impl CaptionRasterizer {
                         base_font_size,
                         col,
                         word_outline,
-                        true,
+                        word.is_active,
                     );
                 }
                 x += word.base_size.x + space_w;

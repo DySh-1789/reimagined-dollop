@@ -456,10 +456,24 @@ impl ClipDspState {
         self.last_sr = sample_rate;
     }
 
+    /// Resets filter delay lines and dynamics envelope state without reallocating.
+    pub fn reset(&mut self) {
+        self.low.reset();
+        self.mid.reset();
+        self.high.reset();
+        self.env = 0.0;
+        self.gain = 1.0;
+        self.seeded = false;
+    }
+
     /// Processes an interleaved stereo block in-place, preserving filter and dynamics state
     /// across calls. Strictly RT-safe (zero heap allocations).
     pub fn process_interleaved(&mut self, buf: &mut [f32], sample_rate: u32, dsp: &ClipAudioDsp) {
-        if buf.len() < 2 || sample_rate == 0 || dsp.is_default() {
+        if dsp.is_default() {
+            self.reset();
+            return;
+        }
+        if buf.len() < 2 || sample_rate == 0 {
             return;
         }
         let _ftz = FtzDazGuard::new();
@@ -468,13 +482,23 @@ impl ClipDspState {
         if dsp.has_eq() {
             if dsp.low_db.is_finite() && dsp.low_db.abs() > 1e-3 {
                 self.low.process_interleaved(buf);
+            } else {
+                self.low.reset();
             }
             if dsp.mid_db.is_finite() && dsp.mid_db.abs() > 1e-3 {
                 self.mid.process_interleaved(buf);
+            } else {
+                self.mid.reset();
             }
             if dsp.high_db.is_finite() && dsp.high_db.abs() > 1e-3 {
                 self.high.process_interleaved(buf);
+            } else {
+                self.high.reset();
             }
+        } else {
+            self.low.reset();
+            self.mid.reset();
+            self.high.reset();
         }
 
         if dsp.has_dynamics() {
@@ -494,6 +518,9 @@ impl ClipDspState {
             let comp_ratio = dsp.comp_ratio.clamp(1.0, 20.0);
 
             if !gate_active && !comp_active {
+                self.env = 0.0;
+                self.gain = 1.0;
+                self.seeded = false;
                 return;
             }
 
@@ -556,6 +583,10 @@ impl ClipDspState {
 
             self.env = env;
             self.gain = gain;
+        } else {
+            self.env = 0.0;
+            self.gain = 1.0;
+            self.seeded = false;
         }
     }
 }

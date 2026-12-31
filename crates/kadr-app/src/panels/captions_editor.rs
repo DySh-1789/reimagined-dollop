@@ -387,7 +387,7 @@ fn show_list_toolbar(
 ) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
-        let search_w = (ui.available_width() - 108.0).max(76.0);
+        let search_w = (ui.available_width() - 110.0).max(40.0);
         ui.add(
             egui::TextEdit::singleline(&mut state.search_query)
                 .desired_width(search_w)
@@ -592,7 +592,7 @@ fn show_list_toolbar(
                         .save_file()
                     {
                         let srt = format_srt(&project.timeline.captions);
-                        let msg = match std::fs::write(&path, srt) {
+                        let msg = match write_file_atomically(&path, &srt) {
                             Ok(()) => format!(
                                 "{}: {}",
                                 lang.t("Exported SRT", "Экспортирован SRT"),
@@ -620,7 +620,7 @@ fn show_list_toolbar(
                         .save_file()
                     {
                         let vtt = format_vtt(&project.timeline.captions);
-                        let msg = match std::fs::write(&path, vtt) {
+                        let msg = match write_file_atomically(&path, &vtt) {
                             Ok(()) => format!(
                                 "{}: {}",
                                 lang.t("Exported VTT", "Экспортирован VTT"),
@@ -655,7 +655,7 @@ fn show_list_toolbar(
                             project.settings.height,
                             &project.timeline.caption_appearance,
                         );
-                        let msg = match std::fs::write(&path, ass) {
+                        let msg = match write_file_atomically(&path, &ass) {
                             Ok(()) => format!(
                                 "{}: {}",
                                 lang.t("Exported ASS", "Экспортирован ASS"),
@@ -747,14 +747,14 @@ fn show_replace_bar(
     ui.add_space(3.0);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
-        let w = (ui.available_width() - 86.0).max(76.0);
+        let w = (ui.available_width() - 92.0).max(40.0);
         ui.add(
             egui::TextEdit::singleline(&mut state.replace_query)
                 .desired_width(w)
                 .hint_text(lang.t("Replace with...", "Заменить на...")),
         );
-        let can_replace =
-            !captions_locked && !state.search_query.is_empty() && !captions.is_empty();
+        let needle = state.search_query.trim();
+        let can_replace = !captions_locked && !needle.is_empty() && !captions.is_empty();
         if ui
             .add_enabled(
                 can_replace,
@@ -762,15 +762,38 @@ fn show_replace_bar(
             )
             .clicked()
         {
-            let needle = &state.search_query;
-            let replacement = &state.replace_query;
+            let needle_lower = needle.to_lowercase();
+            let replacement = state.replace_query.as_str();
             let mut updated = captions.to_vec();
             let mut changed_count = 0usize;
             for cue in &mut updated {
-                if cue.text.contains(needle.as_str()) {
-                    cue.text = cue.text.replace(needle.as_str(), replacement.as_str());
-                    cue.words.clear();
-                    changed_count += 1;
+                if cue.text.to_lowercase().contains(&needle_lower) {
+                    let mut out = String::with_capacity(cue.text.len());
+                    let chars: Vec<(usize, char)> = cue.text.char_indices().collect();
+                    let needle_chars: Vec<char> = needle_lower.chars().collect();
+                    let mut ci = 0usize;
+                    while ci < chars.len() {
+                        let matched = ci + needle_chars.len() <= chars.len()
+                            && chars[ci..ci + needle_chars.len()]
+                                .iter()
+                                .zip(needle_chars.iter())
+                                .all(|(&(_, c), &nc)| {
+                                    let mut lc = c.to_lowercase();
+                                    lc.next() == Some(nc) && lc.next().is_none()
+                                });
+                        if matched {
+                            out.push_str(replacement);
+                            ci += needle_chars.len();
+                        } else {
+                            out.push(chars[ci].1);
+                            ci += 1;
+                        }
+                    }
+                    if out != cue.text {
+                        cue.text = out;
+                        cue.words.clear();
+                        changed_count += 1;
+                    }
                 }
             }
             if changed_count > 0 {
@@ -970,12 +993,12 @@ fn show_cue_row(
                     }
                     if resp.has_focus() {
                         state.auto_scroll_paused = true;
-                        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                            cancel = true;
-                        } else if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                            commit = true;
-                        }
-                    } else if resp.lost_focus() {
+                    }
+                    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        cancel = true;
+                    } else if (resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                        || resp.lost_focus()
+                    {
                         commit = true;
                     }
                 }
@@ -983,7 +1006,12 @@ fn show_cue_row(
                     state.editing_cue = None;
                 } else if commit && let Some((eid, new_text)) = state.editing_cue.take() {
                     let trimmed = new_text.trim().to_string();
-                    if eid == cue.id && !trimmed.is_empty() && trimmed != cue.text {
+                    let orig_flat = cue.text.replace('\n', " ");
+                    if eid == cue.id
+                        && !trimmed.is_empty()
+                        && trimmed != cue.text
+                        && trimmed != orig_flat.trim()
+                    {
                         actions.push(AppAction::ExecuteCommand(Box::new(UpdateCaption::new(
                             cue.id, cue.start, cue.end, trimmed,
                         ))));
@@ -1167,4 +1195,50 @@ fn draw_hairline(ui: &mut egui::Ui) {
         Stroke::new(1.0, theme::BORDER_HAIRLINE),
     );
     ui.add_space(4.0);
+}
+
+fn write_file_atomically(path: &std::path::Path, content: &str) -> std::io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let filename = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("subtitles");
+    let tmp_path = parent.join(format!(".{filename}.part.{}", std::process::id()));
+    std::fs::write(&tmp_path, content)?;
+    #[cfg(unix)]
+    let res = std::fs::rename(&tmp_path, path);
+    #[cfg(not(unix))]
+    let res = {
+        let backup_path = parent.join(format!(".{filename}.bak.{}", std::process::id()));
+        let had_existing = path.exists();
+        if had_existing {
+            let _ = std::fs::remove_file(&backup_path);
+            if let Err(e) = std::fs::rename(path, &backup_path) {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(e);
+            }
+        }
+        let r = std::fs::rename(&tmp_path, path);
+        match r {
+            Ok(()) => {
+                if had_existing {
+                    let _ = std::fs::remove_file(&backup_path);
+                }
+                Ok(())
+            }
+            Err(e) => {
+                if had_existing {
+                    let _ = std::fs::rename(&backup_path, path);
+                }
+                Err(e)
+            }
+        }
+    };
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    res
 }

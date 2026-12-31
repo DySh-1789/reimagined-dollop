@@ -17,7 +17,10 @@ pub fn db_to_meter_norm(db: f32) -> f32 {
 /// Renders a vertical stereo VU / Peak audio meter with dB scale and clickable clip LED reset.
 pub fn show(ui: &mut egui::Ui, meter: &AudioMeterState, wide: bool, lang: Language) {
     let snap: MeterSnapshot = meter.snapshot();
-    let total_w = if wide { 82.0 } else { 46.0 };
+    let total_w = ui
+        .available_width()
+        .min(if wide { 82.0 } else { 46.0 })
+        .max(32.0);
     let avail_h = ui.available_height().max(90.0);
 
     ui.vertical(|ui| {

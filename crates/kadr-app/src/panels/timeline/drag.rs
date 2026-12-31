@@ -814,8 +814,21 @@ pub(super) fn handle_external_drops(
             .iter()
             .find(|s| s.rect.intersect(ctx.visible_canvas_rect).contains(ptr))
         {
-            let t_s = state.x_to_secs(ptr.x, canvas_left);
-            let x = state.time_to_x(Time::from_secs_f64(t_s), canvas_left);
+            let raw_s = state.x_to_secs(ptr.x, canvas_left);
+            let (t_s, snap_line) = if state.snap_enabled && !ui.input(|i| i.modifiers.alt) {
+                snap_time(
+                    raw_s,
+                    ctx.playhead.as_secs_f64(),
+                    project,
+                    &[],
+                    None,
+                    state.px_per_sec,
+                )
+            } else {
+                (raw_s, None)
+            };
+            let drop_time = Time::from_secs_f64(t_s.max(0.0));
+            let x = state.time_to_x(drop_time, canvas_left);
             painter.line_segment(
                 [
                     Pos2::new(x, slot.rect.top()),
@@ -823,14 +836,14 @@ pub(super) fn handle_external_drops(
                 ],
                 Stroke::new(2.5, Color32::from_rgb(56, 189, 248)),
             );
-            *active_snap_secs = Some(t_s);
+            *active_snap_secs = snap_line;
             if released
                 && let Some(payload) = egui::DragAndDrop::take_payload::<DragAssetPayload>(ui.ctx())
             {
                 actions.push(AppAction::AddAssetToTimeline {
                     asset_id: payload.0,
                     target_track: Some(slot.id),
-                    at_time: Some(Time::from_secs_f64(t_s)),
+                    at_time: Some(drop_time),
                 });
             }
         }
@@ -997,7 +1010,29 @@ pub(super) fn handle_caption_body_drag(
                 _ => (raw_start, None),
             }
         };
-        let next_start = Time::from_secs_f64(snapped_start.max(0.0));
+        let mut next_start = Time::from_secs_f64(snapped_start.max(0.0));
+        let prev_end = ctx
+            .project
+            .timeline
+            .captions
+            .iter()
+            .filter(|c| c.id != cue.id && c.end <= *orig_start)
+            .map(|c| c.end)
+            .max()
+            .unwrap_or(Time::ZERO);
+        let next_bound = ctx
+            .project
+            .timeline
+            .captions
+            .iter()
+            .filter(|c| c.id != cue.id && c.start >= *orig_end)
+            .map(|c| c.start)
+            .min();
+        next_start = next_start.max(prev_end);
+        if let Some(ns) = next_bound {
+            let max_start = ns.saturating_sub(dur).max(prev_end);
+            next_start = next_start.min(max_start);
+        }
         *preview_start = next_start;
         *preview_end = next_start.saturating_add(dur);
         *snap_secs = snap_line;
@@ -1094,14 +1129,35 @@ pub(super) fn handle_caption_trim_drag(
         let t = Time::from_secs_f64(snapped_s.max(0.0));
         match edge {
             TrimEdge::Left => {
+                let prev_end = ctx
+                    .project
+                    .timeline
+                    .captions
+                    .iter()
+                    .filter(|c| c.id != cue.id && c.end <= *orig_start)
+                    .map(|c| c.end)
+                    .max()
+                    .unwrap_or(Time::ZERO);
                 let max_start = orig_end.saturating_sub(min_dur).max(Time::ZERO);
-                *preview_start = t.min(max_start);
+                let min_start = prev_end.min(max_start);
+                *preview_start = t.clamp(min_start, max_start);
                 *preview_end = *orig_end;
             }
             TrimEdge::Right => {
+                let next_start = ctx
+                    .project
+                    .timeline
+                    .captions
+                    .iter()
+                    .filter(|c| c.id != cue.id && c.start >= *orig_end)
+                    .map(|c| c.start)
+                    .min();
                 let min_end = orig_start.saturating_add(min_dur);
                 *preview_start = *orig_start;
-                *preview_end = t.max(min_end);
+                *preview_end = match next_start {
+                    Some(ns) => t.clamp(min_end, ns.max(min_end)),
+                    None => t.max(min_end),
+                };
             }
         }
         *snap_secs = snap_line;

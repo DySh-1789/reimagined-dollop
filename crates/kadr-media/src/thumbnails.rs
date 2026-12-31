@@ -301,6 +301,7 @@ fn decode_video_scrub_strip(
     let mut got_any = false;
     let mut last_valid_tile: Option<u32> = None;
     let mut last_frame_us: Option<i64> = None;
+    let mut hit_eof = false;
 
     let frame_us = |f: &frame::Video| -> Option<i64> {
         f.timestamp()
@@ -359,15 +360,22 @@ fn decode_video_scrub_strip(
             crate::seek_with_fallback(&mut ictx, sample_us);
             decoder.flush();
             last_frame_us = None;
+            hit_eof = false;
             decoded = decode_next_keyframe(&mut ictx, &mut decoder, &mut pkt, &mut ff_frame)?;
             if decoded {
                 last_frame_us = frame_us(&ff_frame);
+            } else {
+                hit_eof = true;
             }
         } else if last_frame_us.is_some_and(|cur| cur >= sample_us) {
             decoded = true;
-        } else {
+        } else if !hit_eof {
             // Single-pass forward scan to the next keyframe at or after `sample_us`.
-            while decode_next_keyframe(&mut ictx, &mut decoder, &mut pkt, &mut ff_frame)? {
+            loop {
+                if !decode_next_keyframe(&mut ictx, &mut decoder, &mut pkt, &mut ff_frame)? {
+                    hit_eof = true;
+                    break;
+                }
                 decoded = true;
                 let cur = frame_us(&ff_frame);
                 last_frame_us = cur;
@@ -381,9 +389,12 @@ fn decode_video_scrub_strip(
             crate::seek_with_fallback(&mut ictx, origin_us);
             decoder.flush();
             last_frame_us = None;
+            hit_eof = false;
             decoded = decode_next_keyframe(&mut ictx, &mut decoder, &mut pkt, &mut ff_frame)?;
             if decoded {
                 last_frame_us = frame_us(&ff_frame);
+            } else {
+                hit_eof = true;
             }
         }
 

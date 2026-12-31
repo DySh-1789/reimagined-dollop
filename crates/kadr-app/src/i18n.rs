@@ -21,14 +21,6 @@ impl Language {
         }
     }
 
-    #[allow(dead_code)]
-    pub const fn display_name(self) -> &'static str {
-        match self {
-            Self::En => "English",
-            Self::Ru => "Русский",
-        }
-    }
-
     pub fn from_key(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "en" | "english" => Some(Self::En),

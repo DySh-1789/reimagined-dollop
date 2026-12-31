@@ -73,7 +73,7 @@ impl PlaybackEngine {
         }
         worker.cancel();
         if let Some(tx) = &self.reaper_tx {
-            let _ = tx.send(worker);
+            let _ = tx.try_send(worker);
         }
     }
 
@@ -87,7 +87,7 @@ impl PlaybackEngine {
             // so in-flight decodes stop touching FrameCache right away.
             w.cancel();
             if let Some(tx) = &self.reaper_tx {
-                let _ = tx.send(w);
+                let _ = tx.try_send(w);
             } else {
                 drop(w);
             }
@@ -108,7 +108,7 @@ impl PlaybackEngine {
                 }
                 w.cancel();
                 if let Some(tx) = &self.reaper_tx {
-                    let _ = tx.send(w);
+                    let _ = tx.try_send(w);
                 } else {
                     drop(w);
                 }
@@ -587,7 +587,10 @@ impl PlaybackEngine {
                         .and_then(|idx| idx.frame_at(src_t).map(|e| e.pts))
                         .unwrap_or(src_t);
                     fc.get_at(clip.source, target_pts)
-                        .or_else(|| fc.get_at(clip.source, src_t))?
+                        .or_else(|| fc.get_at(clip.source, src_t))
+                        .or_else(|| {
+                            fc.get_matching(clip.source, target_pts, Time::from_secs_f64(2.0))
+                        })?
                 };
                 let local_t = playhead - clip.timeline_start;
                 let (color_adjust, effects) = if effects_bypass {

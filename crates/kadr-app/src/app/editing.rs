@@ -669,6 +669,7 @@ impl KadrApp {
             self.selected_clips.clear();
             self.primary_selected = None;
             self.selected_transition = None;
+            self.selected_caption = None;
         }
     }
 
@@ -996,6 +997,7 @@ impl KadrApp {
             self.primary_selected = new_primary;
             self.selected_transition = None;
             self.selected_title = None;
+            self.selected_caption = None;
         }
     }
 
@@ -1327,8 +1329,13 @@ impl KadrApp {
         ctx: &egui::Context,
         ui_locked: bool,
     ) {
-        // OS drag-and-drop file import (blocked while export or recovery modal is active)
-        if !ui_locked {
+        let modal_open = ui_locked
+            || self.dialogs.export_dialog.is_some()
+            || self.dialogs.close_confirm_open
+            || self.dialogs.marker_edit.is_some();
+
+        // OS drag-and-drop file import (blocked while export, recovery, close, or marker modal is active)
+        if !modal_open {
             let dropped: Vec<PathBuf> = ctx.input(|i| {
                 i.raw
                     .dropped_files
@@ -1344,10 +1351,7 @@ impl KadrApp {
 
         // Keyboard shortcuts (blocked while export dialog, recovery, close, or marker modal is
         // active; Command Palette itself still accepts Ctrl+K to toggle closed).
-        if !ui_locked
-            && self.dialogs.export_dialog.is_none()
-            && !self.dialogs.close_confirm_open
-            && self.dialogs.marker_edit.is_none()
+        if !modal_open
             && let Some(act) =
                 shortcuts::poll_shortcuts_with_palette(ctx, self.dialogs.command_palette.open)
             && (act == ShortcutAction::CommandPalette || !self.dialogs.command_palette.open)

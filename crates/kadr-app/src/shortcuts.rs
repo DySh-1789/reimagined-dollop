@@ -31,11 +31,6 @@ pub enum ShortcutAction {
     OpenAiStudio,
 }
 
-#[allow(dead_code)]
-pub fn poll_shortcuts(ctx: &egui::Context) -> Option<ShortcutAction> {
-    poll_shortcuts_with_palette(ctx, false)
-}
-
 pub fn poll_shortcuts_with_palette(
     ctx: &egui::Context,
     palette_open: bool,

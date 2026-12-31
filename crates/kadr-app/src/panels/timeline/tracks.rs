@@ -81,7 +81,10 @@ pub(super) fn build_track_rows(
     }
 
     // Pin compact Captions strip above scrollable V/A tracks when timeline has subtitles.
-    if !project.timeline.captions.is_empty() {
+    if !project.timeline.captions.is_empty()
+        || project.timeline.captions_hidden
+        || project.timeline.captions_locked
+    {
         let cap_hidden = project.timeline.captions_hidden;
         let cap_locked = project.timeline.captions_locked;
         ui.horizontal(|ui| {
@@ -191,7 +194,7 @@ pub(super) fn build_track_rows(
         ui.add_space(TRACK_GAP);
     }
 
-    let tracks_max_h = (ui.available_height() - HSCROLL_ROW_H - STATUS_BAR_H - 2.0).max(16.0);
+    let tracks_max_h = (ui.available_height() - HSCROLL_ROW_H - 2.0).max(16.0);
     let tracks_area = egui::ScrollArea::vertical()
         .min_scrolled_height(16.0)
         .max_height(tracks_max_h)
@@ -572,20 +575,22 @@ fn paint_clip_visuals(
         .get(clip.source)
         .map(|a| a.name.as_str())
         .unwrap_or(lang.t("clip", "клип"));
-    let base_label = if clip.link.is_some() {
-        format!("<> {asset_name}")
+    let label: std::borrow::Cow<'_, str> = if is_missing {
+        let offline = lang.t("Offline", "Нет файла");
+        if clip.link.is_some() {
+            std::borrow::Cow::Owned(format!("! {offline}: <> {asset_name}"))
+        } else {
+            std::borrow::Cow::Owned(format!("! {offline}: {asset_name}"))
+        }
+    } else if clip.link.is_some() {
+        std::borrow::Cow::Owned(format!("<> {asset_name}"))
     } else {
-        asset_name.to_string()
-    };
-    let label = if is_missing {
-        format!("! {}: {base_label}", lang.t("Offline", "Нет файла"))
-    } else {
-        base_label
+        std::borrow::Cow::Borrowed(asset_name)
     };
     clip_painter.text(
         Pos2::new(clip_rect.left() + 5.0, clip_rect.top() + 1.0),
         egui::Align2::LEFT_TOP,
-        label,
+        label.as_ref(),
         FontId::proportional(10.5),
         if is_missing {
             Color32::from_rgb(254, 202, 202)
@@ -1596,7 +1601,29 @@ pub(super) fn paint_and_interact_tracks(
                                 .clicked()
                             {
                                 let dur = (cue_end - cue_start).max(Time::from_millis(500));
-                                let dup = CaptionCue::new(cue_end, cue_end + dur, cue_text.clone());
+                                let mut later: Vec<(Time, Time)> = ctx
+                                    .project
+                                    .timeline
+                                    .captions
+                                    .iter()
+                                    .filter(|c| c.id != cue_id && c.end > cue_end)
+                                    .map(|c| (c.start, c.end))
+                                    .collect();
+                                later.sort_by_key(|(s, _)| *s);
+                                let mut dup_start = cue_end;
+                                for (s, e) in later {
+                                    if dup_start.saturating_add(dur) <= s {
+                                        break;
+                                    }
+                                    if e > dup_start {
+                                        dup_start = e;
+                                    }
+                                }
+                                let dup = CaptionCue::new(
+                                    dup_start,
+                                    dup_start.saturating_add(dur),
+                                    cue_text.clone(),
+                                );
                                 let dup_id = dup.id;
                                 actions.push(AppAction::ExecuteCommand(Box::new(AddCaption::new(
                                     dup,

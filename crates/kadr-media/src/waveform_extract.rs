@@ -136,6 +136,9 @@ fn decode_waveform_binary(bytes: &[u8]) -> Option<WaveformPeaks> {
         return None;
     }
     let spp = u32::from_le_bytes(bytes[8..12].try_into().ok()?);
+    if spp == 0 {
+        return None;
+    }
     let count = u32::from_le_bytes(bytes[12..16].try_into().ok()?) as usize;
     let expected_len = WAVE_HEADER_LEN.checked_add(count.checked_mul(8)?)?;
     if bytes.len() != expected_len {

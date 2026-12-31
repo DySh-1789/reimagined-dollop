@@ -26,6 +26,7 @@ struct StagingSlot {
     buf: wgpu::Buffer,
     size: u64,
     in_use: Arc<AtomicBool>,
+    quarantined: bool,
 }
 
 impl StagingSlot {
@@ -41,6 +42,7 @@ impl StagingSlot {
             buf,
             size: alloc,
             in_use: Arc::new(AtomicBool::new(false)),
+            quarantined: false,
         }
     }
 
@@ -73,7 +75,7 @@ impl StagingPool {
         let n = self.slots.len();
         for offset in 0..n {
             let idx = (self.cursor + offset) % n;
-            if !self.slots[idx].in_use.load(Ordering::Acquire) {
+            if !self.slots[idx].quarantined && !self.slots[idx].in_use.load(Ordering::Acquire) {
                 self.cursor = (idx + 1) % n;
                 self.slots[idx].ensure_size(device, total_size);
                 self.slots[idx].in_use.store(true, Ordering::Release);
@@ -255,6 +257,26 @@ impl YuvReadback {
 
     pub fn bind_group_creates(&self) -> u64 {
         self.bg_creates
+    }
+
+    pub fn clear_cached_bg(&mut self) {
+        self.cached_bg = None;
+    }
+
+    pub fn shrink_buffers(&mut self, device: &wgpu::Device) {
+        self.cached_bg = None;
+        if self.pending.is_empty() {
+            if self.gpu_buf_size > 256 {
+                self.gpu_buf = alloc_gpu_storage(device, 256);
+                self.gpu_buf_size = 256;
+                self.gpu_buf_gen = self.gpu_buf_gen.wrapping_add(1);
+            }
+            for slot in &mut self.staging.slots {
+                if !slot.quarantined && !slot.in_use.load(Ordering::Acquire) && slot.size > 256 {
+                    *slot = StagingSlot::new(device, 256);
+                }
+            }
+        }
     }
 
     pub fn capacity(&self) -> usize {
@@ -446,8 +468,9 @@ impl YuvReadback {
         };
         if let Err(e) = await_map_rx(ctx, &req.rx) {
             let slot = &mut self.staging.slots[req.slot_idx];
-            slot.buf.unmap();
+            slot.quarantined = true;
             slot.in_use.store(false, Ordering::Release);
+            self.cached_bg = None;
             return Err(e);
         }
 
@@ -532,11 +555,16 @@ impl YuvReadback {
 
     pub fn discard_pending(&mut self, ctx: &GpuContext) {
         while let Some(req) = self.pending.pop_front() {
-            let _ = await_map_rx(ctx, &req.rx);
+            let ok = await_map_rx(ctx, &req.rx).is_ok();
             let slot = &mut self.staging.slots[req.slot_idx];
-            slot.buf.unmap();
+            if ok {
+                slot.buf.unmap();
+            } else {
+                slot.quarantined = true;
+            }
             slot.in_use.store(false, Ordering::Release);
         }
+        self.cached_bg = None;
     }
 
     pub fn convert_and_readback(
@@ -746,6 +774,10 @@ impl RgbaReadback {
         Self { staging: None }
     }
 
+    pub fn clear(&mut self) {
+        self.staging = None;
+    }
+
     pub fn readback_into(
         &mut self,
         ctx: &GpuContext,
@@ -767,64 +799,73 @@ impl RgbaReadback {
         let total_size = (padded_bpr as u64) * (height as u64);
 
         let needs_alloc = self.staging.as_ref().is_none_or(|(_, sz)| *sz < total_size);
-        let staging = if needs_alloc {
+        if needs_alloc {
             let buf = ctx.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("rgba8_readback_staging"),
                 size: total_size,
                 usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
-            &self.staging.insert((buf, total_size)).0
-        } else {
-            &self
-                .staging
-                .get_or_insert_with(|| unreachable!("checked above"))
-                .0
-        };
-
-        let mut enc = ctx
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("rgba8_readback_enc"),
-            });
-        enc.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo {
-                texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyBufferInfo {
-                buffer: staging,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(padded_bpr),
-                    rows_per_image: Some(height),
-                },
-            },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-        );
-        ctx.queue.submit([enc.finish()]);
-
-        let rx = start_map_async(staging, total_size);
-        if let Err(e) = await_map_rx(ctx, &rx) {
-            staging.unmap();
-            return Err(e);
+            self.staging = Some((buf, total_size));
         }
-        let res = (|| -> Result<(), RenderError> {
-            let slice = staging.slice(0..total_size);
-            let mapped = slice
-                .get_mapped_range()
-                .map_err(|_| wgpu::BufferAsyncError)?;
-            unpad_slice_into(&mapped, row_bytes, height, padded_bpr, dst);
-            Ok(())
-        })();
-        staging.unmap();
-        res
+        let res = {
+            let Some((staging, _)) = self.staging.as_ref() else {
+                unreachable!("checked above");
+            };
+
+            let mut enc = ctx
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("rgba8_readback_enc"),
+                });
+            enc.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: staging,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(padded_bpr),
+                        rows_per_image: Some(height),
+                    },
+                },
+                wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+            );
+            ctx.queue.submit([enc.finish()]);
+
+            let rx = start_map_async(staging, total_size);
+            if let Err(e) = await_map_rx(ctx, &rx) {
+                Err((e, true))
+            } else {
+                let inner = (|| -> Result<(), RenderError> {
+                    let slice = staging.slice(0..total_size);
+                    let mapped = slice
+                        .get_mapped_range()
+                        .map_err(|_| wgpu::BufferAsyncError)?;
+                    unpad_slice_into(&mapped, row_bytes, height, padded_bpr, dst);
+                    Ok(())
+                })();
+                staging.unmap();
+                inner.map_err(|e| (e, false))
+            }
+        };
+        match res {
+            Ok(()) => Ok(()),
+            Err((e, drop_staging)) => {
+                if drop_staging {
+                    self.staging = None;
+                }
+                Err(e)
+            }
+        }
     }
 }
 

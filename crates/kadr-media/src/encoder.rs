@@ -1,7 +1,7 @@
 use crate::probe::MediaError;
 use ffmpeg_next::{ChannelLayout, Dictionary, Packet, codec, color, encoder, format, frame};
 use kadr_core::Rational;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug)]
 pub struct ExportCodecConfig {
@@ -54,6 +54,16 @@ pub fn recommended_bitrate_bps(width: u32, height: u32, fps: Rational) -> usize 
     ((pixels_per_sec * 0.15).round() as usize).clamp(2_000_000, 80_000_000)
 }
 
+struct UnfinishedOutputCleanup(Option<PathBuf>);
+
+impl Drop for UnfinishedOutputCleanup {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 pub struct Mp4Encoder {
     octx: format::context::Output,
     v_stream_idx: usize,
@@ -79,6 +89,8 @@ pub struct Mp4Encoder {
     width: u32,
     height: u32,
     encoder_name: String,
+    // Dropped last (after `octx` closes the file handle) to clean up partial output on abort/error.
+    cleanup: UnfinishedOutputCleanup,
 }
 
 impl Mp4Encoder {
@@ -98,7 +110,7 @@ impl Mp4Encoder {
         }
         crate::init();
         let octx = format::output(path)?;
-        match Self::create_with_output(octx, cfg) {
+        match Self::create_with_output(octx, path, cfg) {
             Ok(enc) => Ok(enc),
             Err(e) => {
                 let _ = std::fs::remove_file(path);
@@ -109,6 +121,7 @@ impl Mp4Encoder {
 
     fn create_with_output(
         mut octx: format::context::Output,
+        path: &Path,
         cfg: &ExportCodecConfig,
     ) -> Result<Self, MediaError> {
         let global_header = octx.format().flags().contains(format::Flags::GLOBAL_HEADER);
@@ -191,6 +204,7 @@ impl Mp4Encoder {
             width: cfg.width,
             height: cfg.height,
             encoder_name,
+            cleanup: UnfinishedOutputCleanup(Some(path.to_path_buf())),
         })
     }
 
@@ -209,7 +223,9 @@ impl Mp4Encoder {
         let h = self.height as usize;
         let cw = self.width.div_ceil(2) as usize;
         let ch = self.height.div_ceil(2) as usize;
-        if y.len() < w * h || u.len() < cw * ch || v.len() < cw * ch {
+        let y_len = w.checked_mul(h).ok_or(MediaError::InvalidFrameBuffer)?;
+        let uv_len = cw.checked_mul(ch).ok_or(MediaError::InvalidFrameBuffer)?;
+        if y.len() < y_len || u.len() < uv_len || v.len() < uv_len {
             return Err(MediaError::InvalidFrameBuffer);
         }
         // Avoid av_frame_make_writable() copying 12+ MB of stale pixels when the encoder still
@@ -227,7 +243,7 @@ impl Mp4Encoder {
                 }
             }
         }
-        copy_into_ff_plane(y, w, h, self.v_frame.stride(0), self.v_frame.data_mut(0));
+        copy_into_ff_plane(y, w, h, self.v_frame.stride(0), self.v_frame.data_mut(0))?;
         if self.v_pix_fmt == format::Pixel::NV12 {
             pack_uv_into_nv12(
                 u,
@@ -236,10 +252,10 @@ impl Mp4Encoder {
                 ch,
                 self.v_frame.stride(1),
                 self.v_frame.data_mut(1),
-            );
+            )?;
         } else {
-            copy_into_ff_plane(u, cw, ch, self.v_frame.stride(1), self.v_frame.data_mut(1));
-            copy_into_ff_plane(v, cw, ch, self.v_frame.stride(2), self.v_frame.data_mut(2));
+            copy_into_ff_plane(u, cw, ch, self.v_frame.stride(1), self.v_frame.data_mut(1))?;
+            copy_into_ff_plane(v, cw, ch, self.v_frame.stride(2), self.v_frame.data_mut(2))?;
         }
         self.v_frame.set_pts(Some(frame_index));
 
@@ -366,6 +382,7 @@ impl Mp4Encoder {
         self.a_encoder.send_eof()?;
         self.drain_audio_packets()?;
         self.octx.write_trailer()?;
+        self.cleanup.0 = None;
         Ok(())
     }
 }
@@ -532,31 +549,59 @@ fn copy_into_ff_plane(
     rows: usize,
     dst_stride: usize,
     dst: &mut [u8],
-) {
-    let total = row_bytes * rows;
+) -> Result<(), MediaError> {
+    let total = row_bytes
+        .checked_mul(rows)
+        .ok_or(MediaError::InvalidFrameBuffer)?;
     if dst_stride == row_bytes && src.len() >= total && dst.len() >= total {
         dst[..total].copy_from_slice(&src[..total]);
-        return;
+        return Ok(());
     }
     for r in 0..rows {
-        let s0 = r * row_bytes;
-        let d0 = r * dst_stride;
-        if s0 + row_bytes <= src.len() && d0 + row_bytes <= dst.len() {
-            dst[d0..d0 + row_bytes].copy_from_slice(&src[s0..s0 + row_bytes]);
+        let s0 = r
+            .checked_mul(row_bytes)
+            .ok_or(MediaError::InvalidFrameBuffer)?;
+        let s1 = s0
+            .checked_add(row_bytes)
+            .ok_or(MediaError::InvalidFrameBuffer)?;
+        let d0 = r
+            .checked_mul(dst_stride)
+            .ok_or(MediaError::InvalidFrameBuffer)?;
+        let d1 = d0
+            .checked_add(row_bytes)
+            .ok_or(MediaError::InvalidFrameBuffer)?;
+        if s1 > src.len() || d1 > dst.len() {
+            return Err(MediaError::InvalidFrameBuffer);
         }
+        dst[d0..d1].copy_from_slice(&src[s0..s1]);
     }
+    Ok(())
 }
 
-fn pack_uv_into_nv12(u: &[u8], v: &[u8], cw: usize, ch: usize, dst_stride: usize, dst: &mut [u8]) {
+fn pack_uv_into_nv12(
+    u: &[u8],
+    v: &[u8],
+    cw: usize,
+    ch: usize,
+    dst_stride: usize,
+    dst: &mut [u8],
+) -> Result<(), MediaError> {
+    let dst_row_bytes = cw.checked_mul(2).ok_or(MediaError::InvalidFrameBuffer)?;
     for r in 0..ch {
-        let s0 = r * cw;
-        let d0 = r * dst_stride;
-        if s0 + cw > u.len() || s0 + cw > v.len() || d0 + cw * 2 > dst.len() {
-            continue;
+        let s0 = r.checked_mul(cw).ok_or(MediaError::InvalidFrameBuffer)?;
+        let s1 = s0.checked_add(cw).ok_or(MediaError::InvalidFrameBuffer)?;
+        let d0 = r
+            .checked_mul(dst_stride)
+            .ok_or(MediaError::InvalidFrameBuffer)?;
+        let d1 = d0
+            .checked_add(dst_row_bytes)
+            .ok_or(MediaError::InvalidFrameBuffer)?;
+        if s1 > u.len() || s1 > v.len() || d1 > dst.len() {
+            return Err(MediaError::InvalidFrameBuffer);
         }
-        let u_row = &u[s0..s0 + cw];
-        let v_row = &v[s0..s0 + cw];
-        let dst_row = &mut dst[d0..d0 + cw * 2];
+        let u_row = &u[s0..s1];
+        let v_row = &v[s0..s1];
+        let dst_row = &mut dst[d0..d1];
         for (pair, (&ub, &vb)) in dst_row
             .as_chunks_mut::<2>()
             .0
@@ -567,6 +612,7 @@ fn pack_uv_into_nv12(u: &[u8], v: &[u8], cw: usize, ch: usize, dst_stride: usize
             pair[1] = vb;
         }
     }
+    Ok(())
 }
 
 fn candidate_pixel_formats(codec: &ffmpeg_next::Codec, name: &str) -> Vec<format::Pixel> {

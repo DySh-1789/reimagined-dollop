@@ -117,7 +117,7 @@ pub fn section_card(
     add_contents: impl FnOnce(&mut egui::Ui),
 ) -> bool {
     let mut reset_clicked = false;
-    let avail_w = ui.available_width();
+    let avail_w = ui.available_width().max(0.0);
     let (sep_rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, 1.0), Sense::hover());
     ui.painter().hline(
         sep_rect.x_range(),
@@ -163,7 +163,7 @@ pub fn segmented_control<T: Copy + PartialEq>(
         return false;
     }
     let mut changed = false;
-    let total_w = ui.available_width().max(options.len() as f32 * 36.0);
+    let total_w = ui.available_width().max(1.0);
     let height = 24.0;
     let (outer_rect, _) = ui.allocate_exact_size(Vec2::new(total_w, height), Sense::hover());
 
@@ -276,13 +276,13 @@ pub fn tactile_scrubber(
     let edit_buf_id = id.with("buf");
     let edit_focus_id = id.with("focus");
 
-    let mut is_editing: bool = ui.ctx().data(|d| d.get_temp(edit_flag_id)).unwrap_or(false);
+    let is_editing: bool = ui.ctx().data(|d| d.get_temp(edit_flag_id)).unwrap_or(false);
 
-    let avail_w = ui.available_width().max(120.0);
+    let avail_w = ui.available_width().max(1.0);
     let row_h = 22.0;
-    let label_w = (avail_w * 0.34).clamp(64.0, 118.0);
-    let val_w = 56.0_f32.min((avail_w - label_w - 40.0).max(40.0));
-    let track_w = (avail_w - label_w - val_w - 8.0).max(36.0);
+    let label_w = (avail_w * 0.34).min(118.0).min((avail_w * 0.45).max(1.0));
+    let val_w = 56.0_f32.min((avail_w - label_w - 8.0).max(1.0));
+    let track_w = (avail_w - label_w - val_w - 8.0).max(1.0);
 
     let (row_rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, row_h), Sense::hover());
     let label_rect = Rect::from_min_size(row_rect.min, Vec2::new(label_w, row_h));
@@ -470,7 +470,9 @@ pub fn tactile_scrubber(
             }
             if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                 done_edit = true;
-            } else if ui.input(|i| i.key_pressed(egui::Key::Enter)) || te.lost_focus() {
+            } else if (te.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                || te.lost_focus()
+            {
                 commit_edit = true;
                 done_edit = true;
             }
@@ -491,7 +493,6 @@ pub fn tactile_scrubber(
             }
         }
         if done_edit {
-            is_editing = false;
             ui.ctx().data_mut(|d| {
                 d.insert_temp(edit_flag_id, false);
                 d.remove::<String>(edit_buf_id);
@@ -517,7 +518,6 @@ pub fn tactile_scrubber(
             vcol,
         );
         if val_resp.clicked() {
-            is_editing = true;
             let init = format!("{:.*}", decimals, *value);
             ui.ctx().data_mut(|d| {
                 d.insert_temp(edit_flag_id, true);
@@ -526,7 +526,6 @@ pub fn tactile_scrubber(
             });
         }
     }
-    let _ = is_editing;
     out
 }
 

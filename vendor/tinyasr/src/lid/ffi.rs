@@ -36,7 +36,7 @@ pub struct Handle {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinylid_load(data: *const u8, len: usize) -> *mut Handle {
-    if data.is_null() {
+    if data.is_null() || len > isize::MAX as usize {
         return core::ptr::null_mut();
     }
     let bytes = unsafe { core::slice::from_raw_parts(data, len) };
@@ -145,7 +145,7 @@ pub unsafe extern "C" fn tinylid_set_vad(h: *mut Handle, data: *const u8, len: u
     let Some(h) = (unsafe { h.as_mut() }) else {
         return -1;
     };
-    if data.is_null() {
+    if data.is_null() || len > isize::MAX as usize {
         return -1;
     }
     match h
@@ -169,7 +169,12 @@ pub unsafe extern "C" fn tinylid_speech(
     let Some(h) = (unsafe { h.as_ref() }) else {
         return -1;
     };
-    if audio.is_null() || out.is_null() {
+    if audio.is_null()
+        || out.is_null()
+        || !audio.is_aligned()
+        || !out.is_aligned()
+        || n > (isize::MAX as usize) / core::mem::size_of::<f32>()
+    {
         return -1;
     }
     let audio = unsafe { core::slice::from_raw_parts(audio, n) };
@@ -177,10 +182,19 @@ pub unsafe extern "C" fn tinylid_speech(
         return -1;
     };
     let out = unsafe { core::slice::from_raw_parts_mut(out, n) };
-    let mut at = 0;
+    let mut at = 0usize;
     for (s, e) in ranges {
-        out[at..at + e - s].copy_from_slice(&audio[s..e]);
-        at += e - s;
+        let s = s.min(audio.len());
+        let e = e.min(audio.len());
+        if e <= s {
+            continue;
+        }
+        let len = (e - s).min(out.len().saturating_sub(at));
+        if len == 0 {
+            break;
+        }
+        out[at..at + len].copy_from_slice(&audio[s..s + len]);
+        at += len;
     }
     at as i64
 }
@@ -224,6 +238,9 @@ unsafe fn predict(
     };
     if audio.is_null()
         || probs_out.is_null()
+        || !audio.is_aligned()
+        || !probs_out.is_aligned()
+        || n > (isize::MAX as usize) / core::mem::size_of::<f32>()
         || !(sample_rate == crate::lid::SAMPLE_RATE || crate::lid::RATES.contains(&sample_rate))
     {
         return -1;
@@ -252,7 +269,7 @@ pub unsafe extern "C" fn tinylid_restrict(
     let Some(h) = (unsafe { h.as_ref() }) else {
         return -1;
     };
-    if probs.is_null() || out.is_null() {
+    if probs.is_null() || out.is_null() || !probs.is_aligned() || !out.is_aligned() {
         return -1;
     }
     let n = h.names.len();
@@ -296,7 +313,10 @@ pub unsafe extern "C" fn tinylid_detect(
     let Some(h) = (unsafe { h.as_ref() }) else {
         return -1;
     };
-    if audio.is_null() {
+    if audio.is_null()
+        || !audio.is_aligned()
+        || n > (isize::MAX as usize) / core::mem::size_of::<f32>()
+    {
         return -1;
     }
     let audio = unsafe { core::slice::from_raw_parts(audio, n) };
@@ -341,6 +361,9 @@ pub unsafe extern "C" fn tinylid_log_mel(
     };
     if audio.is_null()
         || out.is_null()
+        || !audio.is_aligned()
+        || !out.is_aligned()
+        || n > (isize::MAX as usize) / core::mem::size_of::<f32>()
         || !(sample_rate == crate::lid::SAMPLE_RATE || crate::lid::RATES.contains(&sample_rate))
     {
         return -1;

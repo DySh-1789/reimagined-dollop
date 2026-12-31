@@ -3200,6 +3200,7 @@ pub struct Stream<'m> {
     feat0: usize,
     nfeat: usize, // feature frames computed so far
     chunks: usize,
+    emitted_frames: u32,
     embed_cache: Vec<f32>, // 3 x 19 x 128
     states: Vec<Vec<LayerState>>,
     processed: usize, // 50 Hz frames through the encoder
@@ -3241,6 +3242,7 @@ impl<'m> Stream<'m> {
             feat0: 0,
             nfeat: 0,
             chunks: 0,
+            emitted_frames: 0,
             embed_cache: vec![0.0; 3 * FW * C3],
             states,
             processed: 0,
@@ -3333,7 +3335,8 @@ impl<'m> Stream<'m> {
             if self.keep_enc {
                 self.enc.extend_from_slice(slice);
             }
-            let frame0 = (self.chunks * m.chunk / 2) as u32;
+            let frame0 = self.emitted_frames;
+            self.emitted_frames = self.emitted_frames.saturating_add(take as u32);
             return m.greedy(slice, take, self.lang, &mut self.dec, frame0);
         }
         let Some(emb) = &m.embed else {
@@ -3357,7 +3360,8 @@ impl<'m> Stream<'m> {
         if self.keep_enc {
             self.enc.extend_from_slice(&enc);
         }
-        let frame0 = (self.chunks * t / 2) as u32;
+        let frame0 = self.emitted_frames;
+        self.emitted_frames = self.emitted_frames.saturating_add(te as u32);
         m.greedy(&enc, te, self.lang, &mut self.dec, frame0)
     }
 }

@@ -570,7 +570,11 @@ impl Clip {
     }
 
     pub fn timeline_end(&self) -> Time {
-        self.timeline_start + self.duration
+        self.timeline_start.saturating_add(self.duration)
+    }
+
+    pub fn checked_timeline_end(&self) -> Option<Time> {
+        self.timeline_start.checked_add(self.duration)
     }
 
     pub fn source_duration(&self) -> Time {
@@ -578,13 +582,17 @@ impl Clip {
     }
 
     pub fn source_end(&self) -> Time {
-        self.source_in + self.source_duration()
+        self.source_in.saturating_add(self.source_duration())
+    }
+
+    pub fn checked_source_end(&self) -> Option<Time> {
+        self.source_in.checked_add(self.source_duration())
     }
 
     /// Maps a timeline timestamp (including handle regions around junctions) to source time.
     pub fn timeline_to_source(&self, timeline_t: Time) -> Time {
-        let dt = timeline_t - self.timeline_start;
-        self.source_in + dt.scale(self.speed)
+        let dt = timeline_t.saturating_sub(self.timeline_start);
+        self.source_in.saturating_add(dt.scale(self.speed))
     }
 
     pub fn contains(&self, timeline_t: Time) -> bool {
@@ -705,13 +713,15 @@ impl Clip {
     }
 
     /// Extracts active non-color-adjust video effect parameters from `effects`.
+    /// When duplicate singleton effects exist, the first enabled instance takes precedence,
+    /// matching [`Self::color_adjust`] and the `set_*` helpers.
     #[inline]
     pub fn effects_params(&self) -> ClipEffectsParams {
         if self.effects.is_empty() {
             return ClipEffectsParams::default();
         }
         let mut params = ClipEffectsParams::default();
-        for eff in &self.effects {
+        for eff in self.effects.iter().rev() {
             if !eff.enabled {
                 continue;
             }
@@ -778,13 +788,15 @@ impl Clip {
     }
 
     /// Extracts active audio DSP parameters from `effects`.
+    /// When duplicate singleton effects exist, the first enabled instance takes precedence,
+    /// matching [`Self::color_adjust`] and the `set_*` helpers.
     #[inline]
     pub fn audio_dsp(&self) -> ClipAudioDsp {
         if self.effects.is_empty() {
             return ClipAudioDsp::default();
         }
         let mut dsp = ClipAudioDsp::default();
-        for eff in &self.effects {
+        for eff in self.effects.iter().rev() {
             if !eff.enabled {
                 continue;
             }

@@ -598,7 +598,7 @@ fn escape_ass_text(text: &str) -> String {
     out
 }
 
-fn build_ass_karaoke_text(cue: &CaptionCue, tag: &str) -> String {
+fn build_ass_karaoke_text(cue: &CaptionCue, body: &str, tag: &str) -> String {
     let total_cs = rescale_i128(
         cue.end.0.saturating_sub(cue.start.0).max(0),
         1,
@@ -607,42 +607,68 @@ fn build_ass_karaoke_text(cue: &CaptionCue, tag: &str) -> String {
         100,
     )
     .max(1);
-    let words: Vec<&str> = cue.text.split_whitespace().collect();
+    let words: Vec<&str> = body.split_whitespace().collect();
     if words.is_empty() {
-        return escape_ass_text(&cue.text);
+        return escape_ass_text(body);
     }
 
+    let mut leading_cs = 0i64;
     let durations_cs: Vec<i64> = if cue.words.len() == words.len() {
+        if let Some(first_w) = cue.words.first() {
+            let lead_ticks = first_w
+                .start
+                .clamp(cue.start, cue.end)
+                .0
+                .saturating_sub(cue.start.0)
+                .max(0);
+            leading_cs = rescale_i128(lead_ticks, 1, TICKS_PER_SECOND, 1, 100).max(0);
+        }
         cue.words
             .iter()
             .enumerate()
             .map(|(i, w)| {
+                let w_start = w.start.clamp(cue.start, cue.end);
+                let w_end = w.end.clamp(w_start, cue.end);
                 let next_start = cue
                     .words
                     .get(i + 1)
-                    .map(|nw| nw.start)
-                    .unwrap_or(cue.end)
-                    .max(w.end);
-                let span = next_start.0.saturating_sub(w.start.0).max(0);
+                    .map(|nw| nw.start.clamp(w_end, cue.end))
+                    .unwrap_or(cue.end);
+                let span = next_start.0.saturating_sub(w_start.0).max(0);
                 rescale_i128(span, 1, TICKS_PER_SECOND, 1, 100).max(1)
             })
             .collect()
     } else {
         let weights: Vec<u128> = words.iter().map(|w| word_timing_weight(w)).collect();
         let sum_w: u128 = weights.iter().sum::<u128>().max(1);
+        let mut cum_w: u128 = 0;
+        let mut prev_cs: i64 = 0;
+        let total_cs_i128 = total_cs as i128;
+        let sum_w_i128 = sum_w as i128;
         weights
             .into_iter()
-            .map(|w| {
-                let cs = (w as i128).saturating_mul(total_cs as i128) / (sum_w as i128);
-                cs.clamp(1, i64::MAX as i128) as i64
+            .enumerate()
+            .map(|(i, w)| {
+                cum_w = cum_w.saturating_add(w);
+                let target_cs = if i + 1 == words.len() {
+                    total_cs
+                } else {
+                    ((cum_w as i128).saturating_mul(total_cs_i128) / sum_w_i128)
+                        .clamp(0, total_cs_i128) as i64
+                };
+                let cs = target_cs.saturating_sub(prev_cs).max(1);
+                prev_cs = prev_cs.saturating_add(cs);
+                cs
             })
             .collect()
     };
 
     let mut out = String::new();
+    if leading_cs > 0 {
+        let _ = write!(out, "{{\\{tag}{leading_cs}}}");
+    }
     let mut word_idx = 0usize;
-    let normalized = cue.text.replace("\r\n", "\n").replace('\r', "\n");
-    for (line_idx, line) in normalized.split('\n').enumerate() {
+    for (line_idx, line) in body.split('\n').enumerate() {
         if line_idx > 0 {
             out.push_str("\\N");
         }
@@ -794,8 +820,8 @@ pub fn format_ass_with_appearance(
                     escape_ass_text(&body.to_uppercase())
                 )
             }
-            CaptionStyle::KaraokeHighlight => build_ass_karaoke_text(cue, "kf"),
-            CaptionStyle::BoldBox => build_ass_karaoke_text(cue, "k"),
+            CaptionStyle::KaraokeHighlight => build_ass_karaoke_text(cue, &body, "kf"),
+            CaptionStyle::BoldBox => build_ass_karaoke_text(cue, &body, "k"),
         };
         let _ = writeln!(out, "Dialogue: 0,{start},{end},Default,,0,0,0,,{formatted}");
     }

@@ -93,15 +93,20 @@ pub(super) fn show_top_toolbar_and_ruler(
     // before drawing the ruler and before ScrollArea::vertical() consumes wheel deltas.
     // Use `rect_contains_pointer(canvas_rect)` so floating windows/popups and the left track-header
     // column are never hijacked by the timeline canvas.
-    let wheel_canvas_rect = Rect::from_min_max(
-        Pos2::new(canvas_left, full_rect.top()),
-        Pos2::new(ctx.canvas_right, full_rect.bottom()),
+    let scrollbar_reserve = (ui.spacing().scroll.bar_width
+        + ui.spacing().scroll.bar_inner_margin
+        + ui.spacing().scroll.bar_outer_margin)
+        .max(0.0);
+    let wheel_tracks_right = (ctx.canvas_right - scrollbar_reserve).max(canvas_left);
+    let wheel_tracks_rect = Rect::from_min_max(
+        Pos2::new(canvas_left, ruler_rect.bottom()),
+        Pos2::new(wheel_tracks_right, full_rect.bottom()),
     );
     if enabled
         && state.active_drag.is_none()
         && state.pan_drag.is_none()
         && state.hscroll_drag.is_none()
-        && ui.rect_contains_pointer(wheel_canvas_rect)
+        && (ui.rect_contains_pointer(ruler_rect) || ui.rect_contains_pointer(wheel_tracks_rect))
         && let Some(hover_pos) = ui.ctx().pointer_hover_pos()
     {
         let (scroll_delta, zoom_delta, modifiers) =

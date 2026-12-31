@@ -1163,7 +1163,7 @@ impl AiDialogState {
         let mut trigger_cancel_vocal_download = false;
 
         ui.horizontal(|ui| {
-            let tab_w = (ui.available_width() - 28.0).max(140.0);
+            let tab_w = (ui.available_width() - 30.0).max(80.0);
             ui.allocate_ui_with_layout(
                 egui::vec2(tab_w, 24.0),
                 egui::Layout::left_to_right(egui::Align::Center),
@@ -1549,20 +1549,22 @@ impl AiDialogState {
                         2,
                         " s",
                     );
+                });
 
-                    ui.add_space(4.0);
-                    ui.horizontal_wrapped(|ui| {
-                        if audio_running {
-                            ui.spinner();
-                            ui.label(
-                                egui::RichText::new(lang.t("Processing...", "Обработка..."))
-                                    .size(11.0)
-                                    .color(theme::TEXT_MUTED),
-                            );
-                            if ui.small_button(lang.t("Cancel", "Отмена")).clicked() {
-                                self.audio_cancel_flag.store(true, Ordering::Release);
-                            }
-                        } else {
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    if audio_running {
+                        ui.spinner();
+                        ui.label(
+                            egui::RichText::new(lang.t("Processing...", "Обработка..."))
+                                .size(11.0)
+                                .color(theme::TEXT_MUTED),
+                        );
+                        if ui.small_button(lang.t("Cancel", "Отмена")).clicked() {
+                            self.audio_cancel_flag.store(true, Ordering::Release);
+                        }
+                    } else {
+                        ui.add_enabled_ui(audio_target.is_some(), |ui| {
                             if ui.button(lang.t("Detect", "Найти паузы")).clicked() {
                                 self.auto_cut_on_detect = false;
                                 trigger_silence = true;
@@ -1576,7 +1578,6 @@ impl AiDialogState {
                             }
                             if let Some((cid, ref intervals)) = self.detected_silences
                                 && primary_selected == Some(cid)
-                                && project.timeline.find_clip(cid).is_some()
                                 && !intervals.is_empty()
                                 && ui
                                     .button(format!(
@@ -1592,8 +1593,8 @@ impl AiDialogState {
                                 });
                                 self.detected_silences = None;
                             }
-                        }
-                    });
+                        });
+                    }
                 });
 
                 ui.add_space(4.0);
@@ -1750,11 +1751,11 @@ impl AiDialogState {
             self.start_audio_loudness(ctx.clone(), target, self.loudness_target.lufs(), lang);
         }
 
-        if trigger_silence
-            && let Some(target) = resolve_selected_audio_target(project, primary_selected)
-        {
-            let auto_cut = self.auto_cut_on_detect;
-            self.start_audio_silence(ctx.clone(), target, self.silence_cfg, auto_cut, lang);
+        if trigger_silence {
+            let auto_cut = std::mem::take(&mut self.auto_cut_on_detect);
+            if let Some(target) = resolve_selected_audio_target(project, primary_selected) {
+                self.start_audio_silence(ctx.clone(), target, self.silence_cfg, auto_cut, lang);
+            }
         }
 
         if trigger_cancel_vocal_download {
@@ -1946,7 +1947,7 @@ fn short_model_label(model: TinyAsrModel) -> &'static str {
 
 /// Visual 3-stage pipeline progress bar (`Extract Audio` -> `VAD` -> `Transcribe %`) matching Figure 2.
 fn draw_tinyasr_pipeline_bar(ui: &mut egui::Ui, stage: u8, pct: u8, lang: Language) {
-    let total_w = ui.available_width().max(180.0);
+    let total_w = ui.available_width().max(1.0);
     let h = 24.0;
     let (rect, _) = ui.allocate_exact_size(egui::vec2(total_w, h), egui::Sense::hover());
     let painter = ui.painter();
@@ -2329,41 +2330,89 @@ impl Drop for PartFileGuard {
 
 static DOWNLOAD_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-fn verify_gzip_header(path: &Path) -> io::Result<bool> {
+fn verify_gzip_stream(path: &Path) -> io::Result<bool> {
+    use flate2::read::GzDecoder;
+    use std::io::Read;
+    let f = std::fs::File::open(path)?;
+    let mut dec = GzDecoder::new(f);
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        match dec.read(&mut buf) {
+            Ok(0) => return Ok(total > 0),
+            Ok(n) => total = total.saturating_add(n as u64),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return Ok(false),
+        }
+    }
+}
+
+fn verify_onnx_header(path: &Path) -> io::Result<bool> {
     use std::io::Read;
     let mut f = std::fs::File::open(path)?;
-    let mut magic = [0u8; 2];
-    let n = f.read(&mut magic)?;
-    Ok(n == 2 && magic == [0x1f, 0x8b])
+    let mut head = [0u8; 16];
+    let n = f.read(&mut head)?;
+    if n < 2 {
+        return Ok(false);
+    }
+    let first_non_ws = head[..n].iter().copied().find(|b| !b.is_ascii_whitespace());
+    if matches!(first_non_ws, Some(b'<' | b'{')) {
+        return Ok(false);
+    }
+    let wire_type = head[0] & 0x07;
+    let field_num = head[0] >> 3;
+    Ok(field_num >= 1 && matches!(wire_type, 0 | 1 | 2 | 5))
+}
+
+fn copy_file_atomically(src: &Path, dst: &Path) -> io::Result<()> {
+    let parent = dst.parent().unwrap_or_else(|| Path::new("."));
+    let filename = dst
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("output.wav");
+    let seq = DOWNLOAD_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{filename}.part.{}.{seq}", std::process::id()));
+    let mut tmp_guard = PartFileGuard::new(tmp_path.clone());
+    std::fs::copy(src, &tmp_path)?;
+    replace_file_atomically(&tmp_path, dst)?;
+    tmp_guard.disarm();
+    Ok(())
 }
 
 fn replace_file_atomically(part_path: &Path, final_path: &Path) -> io::Result<()> {
-    let parent = final_path.parent().unwrap_or_else(|| Path::new("."));
-    let filename = final_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("model.bin");
-    let seq = DOWNLOAD_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let backup_path = parent.join(format!(".{filename}.bak.{}.{seq}", std::process::id()));
-
-    let had_existing = final_path.exists();
-    if had_existing {
-        let _ = std::fs::remove_file(&backup_path);
-        std::fs::rename(final_path, &backup_path)?;
+    #[cfg(unix)]
+    {
+        std::fs::rename(part_path, final_path)
     }
+    #[cfg(not(unix))]
+    {
+        let parent = final_path.parent().unwrap_or_else(|| Path::new("."));
+        let filename = final_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("model.bin");
+        let seq = DOWNLOAD_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let backup_path = parent.join(format!(".{filename}.bak.{}.{seq}", std::process::id()));
 
-    match std::fs::rename(part_path, final_path) {
-        Ok(()) => {
-            if had_existing {
-                let _ = std::fs::remove_file(&backup_path);
-            }
-            Ok(())
+        let had_existing = final_path.exists();
+        if had_existing {
+            let _ = std::fs::remove_file(&backup_path);
+            std::fs::rename(final_path, &backup_path)?;
         }
-        Err(err) => {
-            if had_existing {
-                let _ = std::fs::rename(&backup_path, final_path);
+
+        match std::fs::rename(part_path, final_path) {
+            Ok(()) => {
+                if had_existing {
+                    let _ = std::fs::remove_file(&backup_path);
+                }
+                Ok(())
             }
-            Err(err)
+            Err(err) => {
+                if had_existing {
+                    let _ = std::fs::rename(&backup_path, final_path);
+                }
+                Err(err)
+            }
         }
     }
 }
@@ -2492,7 +2541,7 @@ fn download_tinyasr_file(
             )
             .to_string());
     }
-    if filename.ends_with(".gz") && !verify_gzip_header(&part_path).unwrap_or(false) {
+    if filename.ends_with(".gz") && !verify_gzip_stream(&part_path).unwrap_or(false) {
         return Err(format!(
             "{} ({filename})",
             ui_lang.t(
@@ -2654,7 +2703,8 @@ pub fn command_exists_on_path(bin: &str) -> bool {
             for ext in exts {
                 let candidate = if ext.is_empty()
                     || (bin.len() >= ext.len()
-                        && bin[bin.len() - ext.len()..].eq_ignore_ascii_case(ext))
+                        && bin.as_bytes()[bin.len() - ext.len()..]
+                            .eq_ignore_ascii_case(ext.as_bytes()))
                 {
                     dir.join(bin)
                 } else {
@@ -2828,11 +2878,11 @@ fn run_vocal_model_download(
     }
 
     let size = std::fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
-    if size == 0 {
+    if size < 1024 || !verify_onnx_header(&part_path).unwrap_or(false) {
         return Err(ui_lang
             .t(
-                "Downloaded MDX-Net model file is empty",
-                "Скачанный файл модели MDX-Net пуст",
+                "Downloaded MDX-Net model file is invalid or incomplete",
+                "Скачанный файл модели MDX-Net повреждён или неполный",
             )
             .to_string());
     }
@@ -2988,7 +3038,7 @@ fn run_ffmpeg_denoise(
             )
             .to_string());
     }
-    std::fs::copy(&staged_out, &out_path).map_err(|e| {
+    copy_file_atomically(&staged_out, &out_path).map_err(|e| {
         format!(
             "{}: {e}",
             ui_lang.t(
@@ -3074,7 +3124,7 @@ fn run_vocal_removal(
                     )
                     .to_string());
             }
-            std::fs::copy(&staged_out, &out_path).map_err(|e| {
+            copy_file_atomically(&staged_out, &out_path).map_err(|e| {
                 format!(
                     "{}: {e}",
                     ui_lang.t(
@@ -3164,7 +3214,7 @@ fn run_vocal_removal(
                 }
                 .to_string()
             })?;
-            std::fs::copy(&produced, &out_path).map_err(|e| {
+            copy_file_atomically(&produced, &out_path).map_err(|e| {
                 format!(
                     "{}: {e}",
                     ui_lang.t(

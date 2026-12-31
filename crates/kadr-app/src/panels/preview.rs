@@ -323,9 +323,13 @@ pub fn show(
         {
             gizmo_state.selected_title_hint = None;
         }
+        let is_playing_now = matches!(playback.state(), PlaybackState::Playing { .. });
         let active_titles = project.timeline.titles_at(playhead);
-        if !ui_enabled {
+        if !ui_enabled || is_playing_now {
             gizmo_state.dragging_title = None;
+            gizmo_state.editing_title_id = None;
+            gizmo_state.editing_title_buf.clear();
+            gizmo_state.editing_title_needs_focus = false;
         } else if let Some((drag_id, ..)) = gizmo_state.dragging_title
             && !active_titles.iter().any(|t| t.id == drag_id)
         {
@@ -372,7 +376,7 @@ pub fn show(
 
         // Direct on-preview title interaction: click to select, drag to move, double-click to edit
         let mut title_consumed_pointer = false;
-        if ui_enabled {
+        if ui_enabled && !is_playing_now {
             for &(title, title_rect) in drawn_titles.iter().rev() {
                 if gizmo_state.editing_title_id == Some(title.id) {
                     title_consumed_pointer = true;
@@ -482,53 +486,68 @@ pub fn show(
 
                 let mut commit = false;
                 let mut cancel = false;
-                egui::Area::new(egui::Id::unique(("preview_title_inline_editor", edit_id.0)))
-                    .order(egui::Order::Foreground)
-                    .fixed_pos(Pos2::new(area_x, area_y))
-                    .show(ui.ctx(), |ui| {
-                        egui::Frame::NONE
-                            .fill(theme::BG_PANEL)
-                            .stroke(Stroke::new(1.0, theme::ACCENT_PURPLE))
-                            .corner_radius(CornerRadius::same(3))
-                            .inner_margin(egui::Margin::same(6))
-                            .show(ui, |ui| {
-                                ui.set_width(editor_w);
-                                let te_resp = ui.add(
-                                    egui::TextEdit::multiline(&mut gizmo_state.editing_title_buf)
+                let was_needs_focus = gizmo_state.editing_title_needs_focus;
+                let area_resp =
+                    egui::Area::new(egui::Id::unique(("preview_title_inline_editor", edit_id.0)))
+                        .order(egui::Order::Foreground)
+                        .fixed_pos(Pos2::new(area_x, area_y))
+                        .show(ui.ctx(), |ui| {
+                            egui::Frame::NONE
+                                .fill(theme::BG_PANEL)
+                                .stroke(Stroke::new(1.0, theme::ACCENT_PURPLE))
+                                .corner_radius(CornerRadius::same(3))
+                                .inner_margin(egui::Margin::same(6))
+                                .show(ui, |ui| {
+                                    ui.set_width(editor_w);
+                                    let te_resp = ui.add(
+                                        egui::TextEdit::multiline(
+                                            &mut gizmo_state.editing_title_buf,
+                                        )
                                         .desired_rows(2)
                                         .desired_width(editor_w)
                                         .font(egui::TextStyle::Body),
-                                );
-                                if gizmo_state.editing_title_needs_focus {
-                                    te_resp.request_focus();
-                                    gizmo_state.editing_title_needs_focus = false;
-                                }
-                                let (ctrl_enter, esc) = ui.input(|i| {
-                                    (
-                                        (i.modifiers.ctrl || i.modifiers.command)
-                                            && i.key_pressed(egui::Key::Enter),
-                                        i.key_pressed(egui::Key::Escape),
-                                    )
-                                });
-                                if ctrl_enter {
-                                    commit = true;
-                                } else if esc {
-                                    cancel = true;
-                                }
-                                ui.add_space(4.0);
-                                ui.horizontal(|ui| {
-                                    if ui
-                                        .small_button(lang.t("OK (Ctrl+Enter)", "ОК (Ctrl+Enter)"))
-                                        .clicked()
-                                    {
-                                        commit = true;
+                                    );
+                                    if gizmo_state.editing_title_needs_focus {
+                                        te_resp.request_focus();
+                                        gizmo_state.editing_title_needs_focus = false;
                                     }
-                                    if ui.small_button(lang.t("Esc", "Отмена")).clicked() {
+                                    let (ctrl_enter, esc) = ui.input(|i| {
+                                        (
+                                            (i.modifiers.ctrl || i.modifiers.command)
+                                                && i.key_pressed(egui::Key::Enter),
+                                            i.key_pressed(egui::Key::Escape),
+                                        )
+                                    });
+                                    if ctrl_enter {
+                                        commit = true;
+                                    } else if esc {
                                         cancel = true;
                                     }
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        if ui
+                                            .small_button(
+                                                lang.t("OK (Ctrl+Enter)", "ОК (Ctrl+Enter)"),
+                                            )
+                                            .clicked()
+                                        {
+                                            commit = true;
+                                        }
+                                        if ui.small_button(lang.t("Esc", "Отмена")).clicked()
+                                        {
+                                            cancel = true;
+                                        }
+                                    });
                                 });
-                            });
-                    });
+                        });
+                if !was_needs_focus
+                    && !commit
+                    && !cancel
+                    && ui.input(|i| i.pointer.primary_clicked())
+                    && !area_resp.response.contains_pointer()
+                {
+                    cancel = true;
+                }
 
                 if commit {
                     let mut updated = TitleOverlay::clone(edit_title);
@@ -1143,6 +1162,14 @@ fn draw_title_overlay(
     let wrap_w = (video_rect.width() * 0.88).max(40.0);
     let galley = painter.layout(display_text.clone(), font.clone(), text_col, wrap_w);
     let text_size = galley.size();
+    let anchor_w = if matches!(title.animation, TitleAnimation::Typewriter) {
+        painter
+            .layout(title.text.clone(), font.clone(), text_col, wrap_w)
+            .size()
+            .x
+    } else {
+        text_size.x
+    };
 
     let (norm_x, norm_y) = pos_override.unwrap_or((title.pos_x, title.pos_y));
     let anchor_x = video_rect.left() + norm_x.clamp(0.0, 1.0) * video_rect.width();
@@ -1150,8 +1177,8 @@ fn draw_title_overlay(
 
     let left_x = match title.align {
         TitleAlign::Left => anchor_x,
-        TitleAlign::Center => anchor_x - text_size.x * 0.5,
-        TitleAlign::Right => anchor_x - text_size.x,
+        TitleAlign::Center => anchor_x - anchor_w * 0.5,
+        TitleAlign::Right => anchor_x - anchor_w,
     };
     let top_y = anchor_y - text_size.y * 0.5;
     let text_pos = Pos2::new(left_x, top_y);
@@ -1348,24 +1375,31 @@ fn draw_caption_overlay(
         video_rect.height()
     };
 
+    // Scale font limits proportionally to effective viewport height so 4K and tiny panels stay balanced.
+    let min_font_px = (eff_h * 0.015).clamp(6.0, 12.0);
+    let max_font_px = (eff_h * 0.22).max(56.0);
+    let max_box_h = (video_rect.height() - 16.0).max(20.0);
+
     match style {
         CaptionStyle::Classic => {
             let pad = Vec2::new(12.0, 6.0);
-            let mut font_size = (eff_h * 0.048 * font_mul).clamp(10.0, 56.0);
+            let normalized = trimmed.replace("\r\n", "\n").replace('\r', "\n");
+            let mut font_size = (eff_h * 0.048 * font_mul).clamp(min_font_px, max_font_px);
             let max_inner_w = (video_rect.width() - pad.x * 2.0 - 8.0).max(1.0);
             let wrap_width = (video_rect.width() * 0.85).clamp(1.0, max_inner_w);
             let mut galley = painter.layout(
-                trimmed.to_string(),
+                normalized.clone(),
                 FontId::proportional(font_size),
                 Color32::WHITE,
                 wrap_width,
             );
-            let max_box_h = (video_rect.height() - 12.0).max(20.0);
-            if galley.size().y + pad.y * 2.0 > max_box_h {
-                let scale = ((max_box_h - pad.y * 2.0) / galley.size().y.max(1.0)).clamp(0.5, 1.0);
-                font_size = (font_size * scale).max(10.0);
+            let classic_max_h = (video_rect.height() - 12.0).max(20.0);
+            if galley.size().y + pad.y * 2.0 > classic_max_h {
+                let scale =
+                    ((classic_max_h - pad.y * 2.0) / galley.size().y.max(1.0)).clamp(0.5, 1.0);
+                font_size = (font_size * scale).max(min_font_px);
                 galley = painter.layout(
-                    trimmed.to_string(),
+                    normalized,
                     FontId::proportional(font_size),
                     Color32::WHITE,
                     wrap_width,
@@ -1395,41 +1429,56 @@ fn draw_caption_overlay(
             let normalized = trimmed.replace("\r\n", "\n").replace('\r', "\n");
             let upper = normalized.to_uppercase();
             let pop_scale = caption_pop_scale(active_cue, playhead);
-            let base_font_size = (eff_h * 0.062 * font_mul).clamp(12.0, 72.0);
-            let font_size = base_font_size * pop_scale;
-            let font = FontId::proportional(font_size);
+            let mut base_font_size = (eff_h * 0.062 * font_mul).clamp(min_font_px, max_font_px);
             let outline_px = (3.0 * (eff_h / 540.0).clamp(0.65, 1.8)).clamp(1.6, 5.4);
-            let space_w = (font_size * 0.30).max(4.0);
             let max_line_w = (video_rect.width() * 0.86)
                 .min((video_rect.width() - outline_px * 2.0 - 8.0).max(1.0))
                 .max(1.0);
 
-            let paragraphs: Vec<Vec<MeasuredCaptionWord>> = upper
-                .split('\n')
-                .map(|para| {
-                    para.split_whitespace()
-                        .map(|w| {
-                            let g =
-                                painter.layout_no_wrap(w.to_string(), font.clone(), Color32::WHITE);
-                            let base_size = g.size();
-                            MeasuredCaptionWord {
-                                text: w.to_string(),
-                                base_size,
-                                galley: g,
-                                is_active: false,
-                            }
-                        })
-                        .collect()
-                })
-                .filter(|p: &Vec<MeasuredCaptionWord>| !p.is_empty())
-                .collect();
-            let lines = wrap_caption_paragraphs(paragraphs, space_w, max_line_w);
+            // Measure and wrap at base_font_size so pop animation never causes line-wrap jitter.
+            let measure_shorts = |bfs: f32| {
+                let bfont = FontId::proportional(bfs);
+                let bspace_w = (bfs * 0.30).max(4.0);
+                let paras: Vec<Vec<MeasuredCaptionWord>> = upper
+                    .split('\n')
+                    .map(|para| {
+                        para.split_whitespace()
+                            .map(|w| {
+                                let g = painter.layout_no_wrap(
+                                    w.to_string(),
+                                    bfont.clone(),
+                                    Color32::WHITE,
+                                );
+                                let base_size = g.size();
+                                MeasuredCaptionWord {
+                                    text: w.to_string(),
+                                    base_size,
+                                    galley: g,
+                                    is_active: false,
+                                }
+                            })
+                            .collect()
+                    })
+                    .filter(|p: &Vec<MeasuredCaptionWord>| !p.is_empty())
+                    .collect();
+                let lines = wrap_caption_paragraphs(paras, bspace_w, max_line_w);
+                let lgap = (bfs * 0.14).clamp(2.0, 8.0);
+                let th: f32 = lines.iter().map(|(_, _, h)| *h).sum::<f32>()
+                    + lgap * (lines.len().saturating_sub(1) as f32);
+                (lines, bspace_w, lgap, th)
+            };
+
+            let (mut lines, mut space_w, mut line_gap, mut total_h) =
+                measure_shorts(base_font_size);
+            if total_h > max_box_h && base_font_size > min_font_px {
+                let scale = (max_box_h / total_h.max(1.0)).clamp(0.4, 1.0);
+                base_font_size = (base_font_size * scale).max(min_font_px);
+                (lines, space_w, line_gap, total_h) = measure_shorts(base_font_size);
+            }
             if lines.is_empty() {
                 return;
             }
-            let line_gap = (font_size * 0.14).clamp(2.0, 8.0);
-            let total_h: f32 = lines.iter().map(|(_, _, h)| *h).sum::<f32>()
-                + line_gap * (lines.len().saturating_sub(1) as f32);
+            let draw_font = FontId::proportional(base_font_size * pop_scale);
             let anchor_y = video_rect.top() + video_rect.height() * y_norm;
             let max_top = (video_rect.bottom() - total_h - 8.0).max(video_rect.top() + 8.0);
             let mut y = (anchor_y - total_h * 0.5).clamp(video_rect.top() + 8.0, max_top);
@@ -1439,16 +1488,37 @@ fn draw_caption_overlay(
                 let mut x = center_x - line_w * 0.5;
                 for word in line_words {
                     let wy = y + (line_h - word.base_size.y) * 0.5;
-                    draw_outlined_caption_word(
-                        painter,
-                        Pos2::new(x, wy),
-                        &word.text,
-                        font.clone(),
-                        Color32::WHITE,
-                        outline_px,
-                        true,
-                        Some(word.galley),
-                    );
+                    if (pop_scale - 1.0).abs() > 1e-3 {
+                        let pop_g = painter.layout_no_wrap(
+                            word.text.clone(),
+                            draw_font.clone(),
+                            Color32::WHITE,
+                        );
+                        let psize = pop_g.size();
+                        let px = x + (word.base_size.x - psize.x) * 0.5;
+                        let py = wy + (word.base_size.y - psize.y) * 0.5;
+                        draw_outlined_caption_word(
+                            painter,
+                            Pos2::new(px, py),
+                            &word.text,
+                            draw_font.clone(),
+                            Color32::WHITE,
+                            outline_px,
+                            true,
+                            Some(pop_g),
+                        );
+                    } else {
+                        draw_outlined_caption_word(
+                            painter,
+                            Pos2::new(x, wy),
+                            &word.text,
+                            draw_font.clone(),
+                            Color32::WHITE,
+                            outline_px,
+                            true,
+                            Some(word.galley),
+                        );
+                    }
                     x += word.base_size.x + space_w;
                 }
                 y += line_h + line_gap;
@@ -1457,8 +1527,7 @@ fn draw_caption_overlay(
         CaptionStyle::KaraokeHighlight | CaptionStyle::BoldBox => {
             let active_idx = caption_active_word_index(active_cue, playhead);
             let pop_scale = caption_pop_scale(active_cue, playhead);
-            let base_font_size = (eff_h * 0.056 * font_mul).clamp(11.0, 64.0);
-            let base_font = FontId::proportional(base_font_size);
+            let mut base_font_size = (eff_h * 0.056 * font_mul).clamp(min_font_px, max_font_px);
             let is_karaoke = matches!(style, CaptionStyle::KaraokeHighlight);
             let active_scale = if is_karaoke {
                 1.0 + (pop_scale - 1.0) * 0.75
@@ -1468,7 +1537,6 @@ fn draw_caption_overlay(
             let outline_px = (2.2 * (eff_h / 540.0).clamp(0.65, 1.6)).clamp(1.2, 4.0);
             let pill_pad_x = (base_font_size * 0.24).clamp(3.0, 9.0);
             let pill_pad_y = (base_font_size * 0.14).clamp(2.0, 6.0);
-            let space_w = (base_font_size * 0.34).max(5.0);
             let max_line_w = (video_rect.width() * 0.86)
                 .min((video_rect.width() - outline_px * 2.0 - pill_pad_x * 2.0 - 8.0).max(1.0))
                 .max(1.0);
@@ -1476,39 +1544,51 @@ fn draw_caption_overlay(
             // Measure and wrap EVERY word strictly at `base_font_size` so activating a word
             // never changes line widths, never re-wraps lines, and never shifts neighboring words.
             let normalized = trimmed.replace("\r\n", "\n").replace('\r', "\n");
-            let mut global_word_idx = 0usize;
-            let paragraphs: Vec<Vec<MeasuredCaptionWord>> = normalized
-                .split('\n')
-                .map(|para| {
-                    para.split_whitespace()
-                        .map(|w| {
-                            let is_active = active_idx == Some(global_word_idx);
-                            global_word_idx += 1;
-                            let g = painter.layout_no_wrap(
-                                w.to_string(),
-                                base_font.clone(),
-                                Color32::WHITE,
-                            );
-                            let base_size = g.size();
-                            MeasuredCaptionWord {
-                                text: w.to_string(),
-                                base_size,
-                                galley: g,
-                                is_active,
-                            }
-                        })
-                        .collect()
-                })
-                .filter(|p: &Vec<MeasuredCaptionWord>| !p.is_empty())
-                .collect();
+            let measure_words = |bfs: f32| {
+                let bfont = FontId::proportional(bfs);
+                let bspace_w = (bfs * 0.34).max(5.0);
+                let mut global_word_idx = 0usize;
+                let paras: Vec<Vec<MeasuredCaptionWord>> = normalized
+                    .split('\n')
+                    .map(|para| {
+                        para.split_whitespace()
+                            .map(|w| {
+                                let is_active = active_idx == Some(global_word_idx);
+                                global_word_idx += 1;
+                                let g = painter.layout_no_wrap(
+                                    w.to_string(),
+                                    bfont.clone(),
+                                    Color32::WHITE,
+                                );
+                                let base_size = g.size();
+                                MeasuredCaptionWord {
+                                    text: w.to_string(),
+                                    base_size,
+                                    galley: g,
+                                    is_active,
+                                }
+                            })
+                            .collect()
+                    })
+                    .filter(|p: &Vec<MeasuredCaptionWord>| !p.is_empty())
+                    .collect();
+                let lines = wrap_caption_paragraphs(paras, bspace_w, max_line_w);
+                let lgap = (bfs * 0.24).clamp(4.0, 12.0);
+                let th: f32 = lines.iter().map(|(_, _, h)| *h).sum::<f32>()
+                    + lgap * (lines.len().saturating_sub(1) as f32);
+                (lines, bfont, bspace_w, lgap, th)
+            };
 
-            let lines = wrap_caption_paragraphs(paragraphs, space_w, max_line_w);
+            let (mut lines, mut base_font, mut space_w, mut line_gap, mut total_h) =
+                measure_words(base_font_size);
+            if total_h > max_box_h && base_font_size > min_font_px {
+                let scale = (max_box_h / total_h.max(1.0)).clamp(0.4, 1.0);
+                base_font_size = (base_font_size * scale).max(min_font_px);
+                (lines, base_font, space_w, line_gap, total_h) = measure_words(base_font_size);
+            }
             if lines.is_empty() {
                 return;
             }
-            let line_gap = (base_font_size * 0.24).clamp(4.0, 12.0);
-            let total_h: f32 = lines.iter().map(|(_, _, h)| *h).sum::<f32>()
-                + line_gap * (lines.len().saturating_sub(1) as f32);
             let anchor_y = video_rect.top() + video_rect.height() * y_norm;
             let max_top = (video_rect.bottom() - total_h - 10.0).max(video_rect.top() + 8.0);
             let mut y = (anchor_y - total_h * 0.5).clamp(video_rect.top() + 8.0, max_top);
@@ -1730,7 +1810,7 @@ fn handle_and_draw_gizmo(
     // Interactive region covering the preview area + handle margin (skipped when a title owns pointer)
     let resp = if enabled {
         Some(ui.interact(
-            video_rect.expand(26.0),
+            video_rect.expand(26.0).intersect(painter.clip_rect()),
             ui.make_persistent_id("preview_transform_gizmo"),
             Sense::click_and_drag(),
         ))

@@ -1045,8 +1045,14 @@ impl StreamingAudioDecoder {
     /// Reads `frame_count` stereo `f32` frames starting at `start_frame` into `out[..frame_count*2]`.
     /// Samples past EOF are zero-filled.
     pub fn read_frames(&mut self, start_frame: u64, frame_count: usize, out: &mut [f32]) {
-        let needed_samples = frame_count * 2;
-        debug_assert!(out.len() >= needed_samples);
+        let Some(needed_samples) = frame_count.checked_mul(2) else {
+            out.fill(0.0);
+            return;
+        };
+        if out.len() < needed_samples {
+            out.fill(0.0);
+            return;
+        }
         out[..needed_samples].fill(0.0);
         if frame_count == 0 {
             return;

@@ -597,6 +597,18 @@ impl MediaWorkerPool {
         }
     }
 
+    /// Prunes `media_gens` entries for deleted `MediaId`s while preserving any ID that still has
+    /// an active or queued proxy job so cancellation epochs can never wrap back to 0 mid-flight.
+    pub fn retain_media_gens(&self, mut keep: impl FnMut(&MediaId) -> bool) {
+        let (lock, _) = &*self.proxy_state;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let active_id = guard.active_job.as_ref().map(|(id, _)| *id);
+        let queued_ids: Vec<MediaId> = guard.jobs.iter().map(|j| j.asset.id).collect();
+        guard
+            .media_gens
+            .retain(|id, _| active_id == Some(*id) || queued_ids.contains(id) || keep(id));
+    }
+
     /// Schedules deletion of on-disk proxy files on the dedicated proxy worker thread so
     /// deletion is serialized after any cancelled transcode exits and before any subsequent
     /// proxy generation job starts.

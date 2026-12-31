@@ -222,20 +222,18 @@ where
             let target_gen = seek_gen_cb.load(Ordering::Acquire);
             if target_gen > local_ack {
                 let acked = ack_gen_cb.load(Ordering::Acquire);
-                let avail = consumer.slots();
-                if avail > 0
-                    && let Ok(chunk) = consumer.read_chunk(avail)
-                {
-                    chunk.commit_all();
-                }
-                let pending = pending_clock_cb.load(Ordering::Acquire);
                 if target_gen > acked {
+                    let avail = consumer.slots();
+                    if avail > 0
+                        && let Ok(chunk) = consumer.read_chunk(avail)
+                    {
+                        chunk.commit_all();
+                    }
+                    let pending = pending_clock_cb.load(Ordering::Acquire);
                     played_cb.store(pending, Ordering::Release);
-                } else {
-                    played_cb.fetch_max(pending, Ordering::AcqRel);
+                    ack_gen_cb.fetch_max(target_gen, Ordering::AcqRel);
                 }
                 local_ack = target_gen;
-                ack_gen_cb.fetch_max(target_gen, Ordering::AcqRel);
             }
             if !playing_cb.load(Ordering::Acquire) {
                 data.fill(T::EQUILIBRIUM);

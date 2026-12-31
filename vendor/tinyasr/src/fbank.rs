@@ -87,10 +87,16 @@ impl Fbank {
     /// Frame `i` of the audio whose samples from `off` on are `x` (n = off + x.len() samples so far; mirrored past
     /// either end as Kaldi does). Reads samples from 160 i - 120 on (frame 0: from 0).
     pub fn frame(&self, x: &[f32], off: usize, i: usize, out: &mut [f32]) {
-        let n = (off + x.len()) as isize;
+        let n = off.saturating_add(x.len()) as isize;
+        if x.is_empty() || n <= 0 {
+            out.fill(0.0);
+            return;
+        }
         let start = (i * SHIFT) as isize + (SHIFT / 2) as isize - (LEN / 2) as isize;
         let mut w = [0f32; LEN];
-        if start >= off as isize && (start as usize + LEN) <= off + x.len() {
+        if start >= off as isize
+            && (start as usize).saturating_add(LEN) <= off.saturating_add(x.len())
+        {
             let s0 = start as usize - off;
             w.copy_from_slice(&x[s0..s0 + LEN]);
         } else {
@@ -99,7 +105,8 @@ impl Fbank {
                 while s < 0 || s >= n {
                     s = if s < 0 { -s - 1 } else { 2 * n - 1 - s };
                 }
-                *v = x[s as usize - off];
+                let idx = (s as usize).saturating_sub(off);
+                *v = x.get(idx).copied().unwrap_or(0.0);
             }
         }
         let mean = w.iter().sum::<f32>() / LEN as f32;

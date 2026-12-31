@@ -135,29 +135,50 @@ fn tensor(b: &[u8]) -> Result<(String, Tensor), &'static str> {
         .iter()
         .try_fold(1usize, |a, &d| a.checked_mul(d))
         .ok_or("ONNX model: tensor too large")?;
+    let check_raw = |elem: usize| -> Result<(), &'static str> {
+        if raw.len() % elem != 0 || raw.len() / elem != n {
+            return Err("ONNX model: tensor size does not match its shape");
+        }
+        Ok(())
+    };
     let le4 = |c: &[u8]| [c[0], c[1], c[2], c[3]];
     let data = match ty {
-        1 if !raw.is_empty() => Data::F32(
-            raw.chunks_exact(4)
-                .map(|c| f32::from_le_bytes(le4(c)))
-                .collect(),
-        ),
+        1 if !raw.is_empty() => {
+            check_raw(4)?;
+            Data::F32(
+                raw.chunks_exact(4)
+                    .map(|c| f32::from_le_bytes(le4(c)))
+                    .collect(),
+            )
+        }
         1 => Data::F32(floats),
-        2 if !raw.is_empty() => Data::U8(raw.to_vec()),
+        2 if !raw.is_empty() => {
+            check_raw(1)?;
+            Data::U8(raw.to_vec())
+        }
         2 => Data::U8(i32s.iter().map(|&x| x as u8).collect()),
-        3 if !raw.is_empty() => Data::I8(raw.iter().map(|&x| x as i8).collect()),
+        3 if !raw.is_empty() => {
+            check_raw(1)?;
+            Data::I8(raw.iter().map(|&x| x as i8).collect())
+        }
         3 => Data::I8(i32s.iter().map(|&x| x as i8).collect()),
-        6 if !raw.is_empty() => Data::I32(
-            raw.chunks_exact(4)
-                .map(|c| i32::from_le_bytes(le4(c)))
-                .collect(),
-        ),
+        6 if !raw.is_empty() => {
+            check_raw(4)?;
+            Data::I32(
+                raw.chunks_exact(4)
+                    .map(|c| i32::from_le_bytes(le4(c)))
+                    .collect(),
+            )
+        }
         6 => Data::I32(i32s.iter().map(|&x| x as i32).collect()),
-        7 if !raw.is_empty() => Data::I64(
-            raw.chunks_exact(8)
-                .map(|c| i64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
-                .collect(),
-        ),
+        7 if !raw.is_empty() => {
+            check_raw(8)?;
+            Data::I64(
+                raw.chunks_exact(8)
+                    .map(|c| i64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
+                    .collect(),
+            )
+        }
         7 => Data::I64(i64s),
         // other types (bool, strings) are never weights here
         _ => Data::U8(Vec::new()),
@@ -280,8 +301,9 @@ impl<'a> Iterator for Fields<'a> {
                     Value::Bytes(s)
                 }
                 5 => {
-                    let c = b.get(p..p + 4).ok_or("ONNX model: truncated")?;
-                    p += 4;
+                    let end = p.checked_add(4).ok_or("ONNX model: truncated")?;
+                    let c = b.get(p..end).ok_or("ONNX model: truncated")?;
+                    p = end;
                     Value::Fixed32(u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                 }
                 _ => return Err("ONNX model: unsupported field type"),

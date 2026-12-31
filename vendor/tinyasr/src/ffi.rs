@@ -23,7 +23,7 @@ pub struct CFile {
 
 /// # Safety: p is null or points to n bytes.
 unsafe fn bytes<'a>(p: *const u8, n: usize) -> Option<&'a [u8]> {
-    if p.is_null() {
+    if p.is_null() || n > isize::MAX as usize {
         None
     } else {
         Some(unsafe { core::slice::from_raw_parts(p, n) })
@@ -33,7 +33,11 @@ unsafe fn bytes<'a>(p: *const u8, n: usize) -> Option<&'a [u8]> {
 /// n samples at p; null (or n = 0): none.
 /// # Safety: p is null or points to n floats.
 unsafe fn samples<'a>(p: *const f32, n: usize) -> &'a [f32] {
-    if p.is_null() || n == 0 {
+    if p.is_null()
+        || n == 0
+        || !p.is_aligned()
+        || n > (isize::MAX as usize) / core::mem::size_of::<f32>()
+    {
         &[]
     } else {
         unsafe { core::slice::from_raw_parts(p, n) }
@@ -444,6 +448,7 @@ pub unsafe extern "C" fn tinyasr_session_new(
 ) -> *mut CSession {
     // SAFETY: m is null or came from tinyasr_load and outlives the session (the caller's contract).
     let Some(m): Option<&'static Models> = (unsafe { m.as_ref() }) else {
+        unsafe { put_err("null model", err, err_len) };
         return core::ptr::null_mut();
     };
     let mut opt = Options::default();
@@ -542,6 +547,7 @@ pub unsafe extern "C" fn tinyasr_file_new(
 ) -> *mut CFile {
     // SAFETY: m is null or came from tinyasr_load and outlives the file.
     let Some(m): Option<&'static Models> = (unsafe { m.as_ref() }) else {
+        unsafe { put_err("null model", err, err_len) };
         return core::ptr::null_mut();
     };
     let beam = if beam > 0 {

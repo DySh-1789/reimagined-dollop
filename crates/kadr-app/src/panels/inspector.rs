@@ -133,7 +133,7 @@ fn slider_f32_reset(
 ) -> bool {
     theme::tactile_scrubber(
         ui,
-        label,
+        (ui.scope_id(), label),
         label,
         value,
         range,
@@ -179,7 +179,7 @@ fn rgb_wheel_sliders(
             ui.colored_label(ch_col, RichText::new(ch_lbl).size(11.0).strong());
             changed |= theme::tactile_scrubber(
                 ui,
-                (label, ch_lbl),
+                (ui.scope_id(), label, ch_lbl),
                 ch_lbl,
                 &mut rgb[idx],
                 range.clone(),
@@ -222,8 +222,8 @@ fn keyframed_slider_row(
 
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 3.0;
-        let kf_reserve = if has_keys { 48.0 } else { 18.0 };
-        let scrub_w = (ui.available_width() - kf_reserve).max(110.0);
+        let kf_reserve = if has_keys { 70.0 } else { 20.0 };
+        let scrub_w = (ui.available_width() - kf_reserve).max(1.0);
         let decimals = if (*range.end() - *range.start()).abs() >= 50.0 {
             1
         } else {
@@ -467,7 +467,7 @@ fn show_title_inspector(
                     12.0..=160.0,
                     48.0,
                     lang.t("Font Size", "Шрифт"),
-                    Some(0),
+                    Some(1),
                 );
                 changed |= slider_f32_reset(
                     ui,
@@ -572,6 +572,10 @@ pub fn show(
     actions: &mut Vec<AppAction>,
     ai_actions: &mut Vec<AiDialogAction>,
 ) {
+    // Lock the panel's used width to its exact allocated width so resizable Panel::right
+    // neither creeps leftward nor shrinks on mouse movement.
+    ui.take_available_width();
+
     // 4-segment contextual tab bar always pinned at the top of the right panel (Figure 1 & 2)
     theme::segmented_control(
         ui,
@@ -985,9 +989,24 @@ pub fn show(
                         src_h,
                         src_rot,
                     );
+                    let fill_frame_lbl = {
+                        let (mut a, mut b) = (project.settings.width, project.settings.height);
+                        while b != 0 {
+                            let r = a % b;
+                            a = b;
+                            b = r;
+                        }
+                        if a > 0 && project.settings.height > 0 {
+                            let rw = project.settings.width / a;
+                            let rh = project.settings.height / a;
+                            format!("{} ({rw}:{rh})", lang.t("Fill Frame", "Заполнить кадр"))
+                        } else {
+                            lang.t("Fill Frame", "Заполнить кадр").to_string()
+                        }
+                    };
                     ui.horizontal_wrapped(|ui| {
                         if ui
-                            .small_button(lang.t("Fill Frame (9:16)", "Заполнить кадр (9:16)"))
+                            .small_button(fill_frame_lbl)
                             .on_hover_text(lang.t(
                                 "Scale clip to fill the sequence frame with no black bars (preserves X pan)",
                                 "Масштабировать клип, чтобы заполнить кадр без черных полос (сохраняет X)",
@@ -1486,7 +1505,7 @@ pub fn show(
                         -180.0..=180.0,
                         0.0,
                         lang.t("Hue Shift °", "Оттенок °"),
-                        Some(0),
+                        Some(1),
                     );
                     effects_changed |= slider_f32_reset(
                         ui,
@@ -1533,7 +1552,10 @@ pub fn show(
                 effects_changed = true;
             }
 
-            let chroma_modified = effects.chroma_key_enabled;
+            let chroma_modified = effects.chroma_key_enabled
+                || effects.chroma_key_rgb != [0.0, 1.0, 0.0]
+                || (effects.chroma_key_similarity - 0.25).abs() > 1e-4
+                || (effects.chroma_key_smoothness - 0.10).abs() > 1e-4;
             if theme::section_card(
                 ui,
                 lang.t("Chroma Key", "Хромакей"),
@@ -1735,37 +1757,37 @@ pub fn show(
                 dsp.has_fades(),
                 Some(lang.t("Reset fades", "Сбросить фейды")),
                 |ui| {
-                    let mut fade_in_ms = (dsp.fade_in.as_secs_f64() * 1000.0).round() as f32;
+                    let mut fade_in_ms = (dsp.fade_in.as_secs_f64() * 1000.0) as f32;
                     if theme::tactile_scrubber(
                         ui,
-                        "insp_fade_in",
+                        ("insp_fade_in", a_clip_id.0),
                         lang.t("Fade In", "Появление"),
                         &mut fade_in_ms,
                         0.0..=5000.0,
                         0.0,
-                        0,
+                        1,
                         " ms",
                     )
                     .changed
                     {
-                        dsp.fade_in = Time::from_millis((fade_in_ms.round() as i64).max(0));
+                        dsp.fade_in = Time::from_secs_f64((fade_in_ms as f64 / 1000.0).max(0.0));
                         dsp_changed = true;
                     }
 
-                    let mut fade_out_ms = (dsp.fade_out.as_secs_f64() * 1000.0).round() as f32;
+                    let mut fade_out_ms = (dsp.fade_out.as_secs_f64() * 1000.0) as f32;
                     if theme::tactile_scrubber(
                         ui,
-                        "insp_fade_out",
+                        ("insp_fade_out", a_clip_id.0),
                         lang.t("Fade Out", "Затухание"),
                         &mut fade_out_ms,
                         0.0..=5000.0,
                         0.0,
-                        0,
+                        1,
                         " ms",
                     )
                     .changed
                     {
-                        dsp.fade_out = Time::from_millis((fade_out_ms.round() as i64).max(0));
+                        dsp.fade_out = Time::from_secs_f64((fade_out_ms as f64 / 1000.0).max(0.0));
                         dsp_changed = true;
                     }
                 },

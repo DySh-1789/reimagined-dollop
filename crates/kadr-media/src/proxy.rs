@@ -521,10 +521,31 @@ where
     // Standard 90 kHz timebase avoids HW encoder failures on MKV/WebM (1/1e9 ns timebases).
     const ENC_TB_DEN: i32 = 90_000;
     let enc_tb = ffmpeg_next::Rational(1, ENC_TB_DEN);
-    let fps_num = fps.num.max(1);
-    let fps_den = fps.den.max(1);
-    let fps_rat = ffmpeg_next::Rational(fps_num as i32, fps_den as i32);
-    let frame_step_enc: i64 = ((ENC_TB_DEN as i64 * fps_den) / fps_num).max(1);
+    let mut fps_num = (fps.num.max(1)) as i128;
+    let mut fps_den = (fps.den.max(1)) as i128;
+    {
+        let (mut a, mut b) = (fps_num, fps_den);
+        while b != 0 {
+            let t = a % b;
+            a = b;
+            b = t;
+        }
+        if a > 1 {
+            fps_num /= a;
+            fps_den /= a;
+        }
+    }
+    let fps_rat = match (i32::try_from(fps_num), i32::try_from(fps_den)) {
+        (Ok(n), Ok(d)) if n > 0 && d > 0 => ffmpeg_next::Rational(n, d),
+        _ => {
+            let rounded = ((fps_num as f64 / fps_den as f64) * 1000.0)
+                .round()
+                .clamp(1_000.0, 240_000.0) as i32;
+            ffmpeg_next::Rational(rounded, 1000)
+        }
+    };
+    let frame_step_enc: i64 = (((ENC_TB_DEN as i128).saturating_mul(fps_den)) / fps_num)
+        .clamp(1, i64::MAX as i128) as i64;
 
     let pref: Vec<String> = if hw_encode {
         vec![

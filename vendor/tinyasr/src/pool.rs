@@ -88,12 +88,13 @@ mod imp {
         if n < MIN {
             return None;
         }
+        let max_cap = n.saturating_mul(2);
         let mut p = lock();
         let i = (0..p.free.len())
-            .filter(|&i| (n..=2 * n).contains(&p.free[i].capacity()))
+            .filter(|&i| (n..=max_cap).contains(&p.free[i].capacity()))
             .min_by_key(|&i| p.free[i].capacity())?;
         let v = p.free.swap_remove(i);
-        p.kept -= v.capacity();
+        p.kept = p.kept.saturating_sub(v.capacity());
         Some(v)
     }
 
@@ -104,7 +105,16 @@ mod imp {
             return;
         }
         let mut p = lock();
-        if p.kept + c <= CAP {
+        let cap_bytes = CAP.saturating_mul(core::mem::size_of::<f32>());
+        let used_bytes = p
+            .kept
+            .saturating_mul(core::mem::size_of::<f32>())
+            .saturating_add(p.kept_i8);
+        let add_bytes = c.checked_mul(core::mem::size_of::<f32>());
+        if add_bytes
+            .and_then(|b| used_bytes.checked_add(b))
+            .is_some_and(|next| next <= cap_bytes)
+        {
             p.kept += c;
             p.free.push(v);
         }
@@ -115,12 +125,13 @@ mod imp {
         if n < MIN {
             return None;
         }
+        let max_cap = n.saturating_mul(2);
         let mut p = lock();
         let i = (0..p.free_i8.len())
-            .filter(|&i| (n..=2 * n).contains(&p.free_i8[i].capacity()))
+            .filter(|&i| (n..=max_cap).contains(&p.free_i8[i].capacity()))
             .min_by_key(|&i| p.free_i8[i].capacity())?;
         let v = p.free_i8.swap_remove(i);
-        p.kept_i8 -= v.capacity();
+        p.kept_i8 = p.kept_i8.saturating_sub(v.capacity());
         Some(v)
     }
 
@@ -131,7 +142,15 @@ mod imp {
             return;
         }
         let mut p = lock();
-        if p.kept_i8 + c <= CAP {
+        let cap_bytes = CAP.saturating_mul(core::mem::size_of::<f32>());
+        let used_bytes = p
+            .kept
+            .saturating_mul(core::mem::size_of::<f32>())
+            .saturating_add(p.kept_i8);
+        if used_bytes
+            .checked_add(c)
+            .is_some_and(|next| next <= cap_bytes)
+        {
             p.kept_i8 += c;
             p.free_i8.push(v);
         }

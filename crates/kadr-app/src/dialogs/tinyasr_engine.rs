@@ -518,35 +518,46 @@ pub fn resolve_transcription_target(
     }
 
     let mut best_video: Option<(Time, TranscriptionTarget)> = None;
-    for trk in &project.timeline.video_tracks {
-        if trk.muted {
-            continue;
-        }
-        for clip in &trk.clips {
-            if let Some(asset) = project.media.get(clip.source)
-                && let Some(audio) = &asset.audio
-            {
-                let replace = best_video
-                    .as_ref()
-                    .is_none_or(|(t, _)| clip.timeline_start < *t);
-                if replace {
-                    best_video = Some((
-                        clip.timeline_start,
-                        TranscriptionTarget {
-                            media_path: asset.path.clone(),
-                            stream_index: Some(audio.stream_index.0),
-                            source_in: Some(clip.source_in),
-                            source_end: Some(clip.source_end()),
-                            timeline_offset: clip.timeline_start,
-                            speed: clip.speed.as_f64().max(0.01),
-                        },
-                    ));
+    if !any_audio_solo {
+        for trk in &project.timeline.video_tracks {
+            if trk.muted {
+                continue;
+            }
+            for clip in &trk.clips {
+                if let Some(asset) = project.media.get(clip.source)
+                    && let Some(audio) = &asset.audio
+                {
+                    let replace = best_video
+                        .as_ref()
+                        .is_none_or(|(t, _)| clip.timeline_start < *t);
+                    if replace {
+                        best_video = Some((
+                            clip.timeline_start,
+                            TranscriptionTarget {
+                                media_path: asset.path.clone(),
+                                stream_index: Some(audio.stream_index.0),
+                                source_in: Some(clip.source_in),
+                                source_end: Some(clip.source_end()),
+                                timeline_offset: clip.timeline_start,
+                                speed: clip.speed.as_f64().max(0.01),
+                            },
+                        ));
+                    }
                 }
             }
         }
     }
     if let Some((_, target)) = best_video {
         return Ok(target);
+    }
+
+    if any_audio_solo {
+        return Err(ui_lang
+            .t(
+                "No audio clip found on soloed audio tracks.",
+                "На солированных аудиодорожках нет аудиоклипов.",
+            )
+            .to_string());
     }
 
     if let Some(asset) = project.media.assets.values().find(|a| a.audio.is_some()) {
@@ -911,6 +922,10 @@ where
         }
     };
 
+    if resolved_lang.is_some() || tinylid_path.is_none() {
+        vad_bytes.clear();
+        vad_bytes.shrink_to_fit();
+    }
     let mut transcription: Option<tinyasr::Transcription<'_>> = None;
     if let Some(ref lang_code) = resolved_lang {
         // Explicit language does not need TinyLID, release raw VAD bytes immediately.
@@ -1255,11 +1270,12 @@ pub fn words_to_caption_cues(
 
         if cur_words_count > 0 {
             let pause = w_start - cur_end;
-            if pause >= PAUSE_SPLIT_SECS
-                || projected_chars > MAX_CUE_CHARS
-                || cur_words_count >= MAX_CUE_WORDS
-                || projected_dur > MAX_CUE_SECS
-            {
+            let split_for_limit = !w.join
+                && (pause >= PAUSE_SPLIT_SECS
+                    || projected_chars > MAX_CUE_CHARS
+                    || cur_words_count >= MAX_CUE_WORDS
+                    || projected_dur > MAX_CUE_SECS);
+            if split_for_limit || (w.join && pause >= PAUSE_SPLIT_SECS) {
                 flush(
                     &mut cues,
                     &mut cur_text,
@@ -1283,6 +1299,7 @@ pub fn words_to_caption_cues(
                 start: abs_w_start,
                 end: abs_w_end,
             });
+            cur_words_count = 1;
         } else {
             if !w.join {
                 cur_text.push(' ');
@@ -1292,6 +1309,7 @@ pub fn words_to_caption_cues(
                     start: abs_w_start,
                     end: abs_w_end,
                 });
+                cur_words_count += 1;
             } else if let Some(last_w) = cur_word_spans.last_mut() {
                 last_w.text.push_str(token);
                 last_w.end = last_w.end.max(abs_w_end);
@@ -1300,7 +1318,6 @@ pub fn words_to_caption_cues(
         }
         cur_text.push_str(token);
         cur_chars += token_chars;
-        cur_words_count += 1;
 
         if ends_with_sentence_punct(token)
             || (cur_chars >= CLAUSE_MIN_CHARS && ends_with_clause_punct(token))
@@ -1331,8 +1348,18 @@ pub fn words_to_caption_cues(
     for i in 0..cues.len().saturating_sub(1) {
         let next_start = cues[i + 1].start;
         if cues[i].end > next_start {
-            let min_end = cues[i].start + Time::from_millis(1);
-            cues[i].end = next_start.max(min_end);
+            if next_start > cues[i].start {
+                cues[i].end = next_start;
+            } else {
+                cues[i].end = cues[i].start + Time::from_millis(1);
+                if cues[i + 1].start < cues[i].end {
+                    cues[i + 1].start = cues[i].end;
+                    if cues[i + 1].end <= cues[i + 1].start {
+                        cues[i + 1].end = cues[i + 1].start + Time::from_millis(1);
+                    }
+                    cues[i + 1].clamp_words_to_bounds();
+                }
+            }
             cues[i].clamp_words_to_bounds();
         }
     }

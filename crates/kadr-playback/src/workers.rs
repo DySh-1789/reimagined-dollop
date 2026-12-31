@@ -1,6 +1,6 @@
 use crate::engine::{AudioChunkReq, AudioSharedState, ImageCache, ImageLoadReq};
-use kadr_audio::render_timeline_audio_block_streaming;
-use kadr_core::{MediaId, Project};
+use kadr_audio::{ClipDspState, render_timeline_audio_block_streaming_with_dsp};
+use kadr_core::{ClipId, MediaId, Project};
 use kadr_media::{
     RepaintCallback, StreamingAudioDecoder, VideoDecoderWorker, load_image_frame_capped,
 };
@@ -13,10 +13,12 @@ use std::time::{Duration, Instant};
 
 const AUDIO_FEED_BLOCK_FRAMES: usize = 512;
 const FLUSH_GATE_TIMEOUT: Duration = Duration::from_millis(250);
+const REAPER_QUEUE_CAP: usize = 32;
 
 /// Spawns the background reaper thread that drops evicted `VideoDecoderWorker`s off the UI thread.
-pub(crate) fn spawn_reaper_thread() -> (mpsc::Sender<VideoDecoderWorker>, Option<JoinHandle<()>>) {
-    let (tx, rx) = mpsc::channel::<VideoDecoderWorker>();
+pub(crate) fn spawn_reaper_thread() -> (mpsc::SyncSender<VideoDecoderWorker>, Option<JoinHandle<()>>)
+{
+    let (tx, rx) = mpsc::sync_channel::<VideoDecoderWorker>(REAPER_QUEUE_CAP);
     let handle = thread::Builder::new()
         .name("kadr-vdec-reaper".into())
         .spawn(move || {
@@ -212,6 +214,19 @@ fn run_audio_decode_loop(shared: Arc<AudioSharedState>) {
                             cap.saturating_sub(1),
                         );
                     }
+                    let hard_cap = cap.saturating_mul(2).max(cap.saturating_add(4));
+                    while decoders.len() >= hard_cap {
+                        let oldest = decoders
+                            .iter()
+                            .filter(|(id, _)| **id != req.media_id)
+                            .min_by_key(|(_, (_, last))| *last)
+                            .map(|(k, _)| *k);
+                        if let Some(oldest) = oldest {
+                            decoders.remove(&oldest);
+                        } else {
+                            break;
+                        }
+                    }
                     match StreamingAudioDecoder::open(
                         &req.path,
                         req.stream_index,
@@ -276,6 +291,9 @@ fn run_audio_feed_loop(shared: Arc<AudioSharedState>, mut prod: rtrb::Producer<f
     let mut missing_keys: Vec<(MediaId, u64)> = Vec::new();
     let mut to_enqueue: Vec<AudioChunkReq> = Vec::new();
     let mut chunk_refs: Vec<(u64, Arc<Vec<i16>>)> = Vec::with_capacity(4);
+    let mut dsp_states: HashMap<ClipId, ClipDspState> = HashMap::new();
+    let mut last_dsp_gen: u32 = 0;
+    let mut last_dsp_epoch: u64 = 0;
     let mut flush_wait: Option<(u64, Instant)> = None;
     let chunk_frames = shared.chunk_frames;
     let ring_cap = prod.buffer().capacity();
@@ -286,6 +304,7 @@ fn run_audio_feed_loop(shared: Arc<AudioSharedState>, mut prod: rtrb::Producer<f
 
     while !shared.quit.load(Ordering::Acquire) {
         if !shared.playing_unity.load(Ordering::Acquire) {
+            dsp_states.clear();
             flush_wait = None;
             let mut g = shared.feed_lock.lock();
             while !shared.quit.load(Ordering::Acquire)
@@ -332,13 +351,31 @@ fn run_audio_feed_loop(shared: Arc<AudioSharedState>, mut prod: rtrb::Producer<f
             continue;
         }
         let gen_before = shared.reset_generation.load(Ordering::Acquire);
+        // Odd reset_generation indicates seek()/shuttle() is mid-update; wait for it to settle.
+        if gen_before & 1 != 0 {
+            thread::yield_now();
+            continue;
+        }
         let epoch_before = shared.cache_epoch.load(Ordering::Acquire);
+        if gen_before != last_dsp_gen || epoch_before != last_dsp_epoch {
+            dsp_states.clear();
+            last_dsp_gen = gen_before;
+            last_dsp_epoch = epoch_before;
+        }
         let start_sample = shared.feed_sample.load(Ordering::Acquire);
         missing_keys.clear();
         to_enqueue.clear();
         {
             let proj = Arc::clone(&shared.project.read());
-            render_timeline_audio_block_streaming(
+            if dsp_states.len() > 64 {
+                dsp_states.retain(|id, _| {
+                    proj.timeline
+                        .audio_tracks
+                        .iter()
+                        .any(|t| t.clips.iter().any(|c| c.id == *id))
+                });
+            }
+            render_timeline_audio_block_streaming_with_dsp(
                 &proj.timeline,
                 shared.sample_rate,
                 start_sample,
@@ -403,6 +440,7 @@ fn run_audio_feed_loop(shared: Arc<AudioSharedState>, mut prod: rtrb::Producer<f
                     }
                     any_hit
                 },
+                Some(&mut dsp_states),
                 &mut mix_buf,
             );
             if clip_scratch.capacity() > 65_536 {
@@ -463,13 +501,23 @@ fn run_audio_feed_loop(shared: Arc<AudioSharedState>, mut prod: rtrb::Producer<f
             if !s2.is_empty() {
                 s2.copy_from_slice(&mix_buf[n1..]);
             }
+            // Final TOCTOU check before committing samples to the RT ring buffer.
+            if shared.reset_generation.load(Ordering::Acquire) != gen_before
+                || !shared.playing_unity.load(Ordering::Acquire)
+                || shared.cache_epoch.load(Ordering::Acquire) != epoch_before
+            {
+                drop(chunk);
+                continue;
+            }
             chunk.commit_all();
-            let _ = shared.feed_sample.compare_exchange(
-                start_sample,
-                start_sample + AUDIO_FEED_BLOCK_FRAMES as u64,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            );
+            if shared.reset_generation.load(Ordering::Acquire) == gen_before {
+                let _ = shared.feed_sample.compare_exchange(
+                    start_sample,
+                    start_sample + AUDIO_FEED_BLOCK_FRAMES as u64,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+            }
         }
     }
 }

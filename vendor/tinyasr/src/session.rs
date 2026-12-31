@@ -232,6 +232,22 @@ impl<'m> Session<'m> {
                 self.ev.push(Event::Replace(formatted));
             }
         }
+        self.aud.clear();
+        self.aud.shrink_to_fit();
+        self.vf.clear();
+        self.vf.shrink_to_fit();
+        self.stoks.clear();
+        self.stoks.shrink_to_fit();
+        self.open.clear();
+        self.open.shrink_to_fit();
+        self.sure.clear();
+        self.sure.shrink_to_fit();
+        self.open_ends.clear();
+        self.open_ends.shrink_to_fit();
+        self.prev_ends.clear();
+        self.prev_ends.shrink_to_fit();
+        self.pending.clear();
+        self.pending.shrink_to_fit();
         core::mem::take(&mut self.ev)
     }
 
@@ -324,6 +340,10 @@ impl<'m> Session<'m> {
         if let Some(j) = drain_n {
             self.stoks.drain(..j);
             self.ntok = self.ntok.saturating_sub(j);
+        } else if !self.stoks.is_empty() && !self.stoks.iter().any(first) {
+            let drained = self.stoks.len();
+            self.stoks.clear();
+            self.ntok = self.ntok.saturating_sub(drained);
         }
     }
 
@@ -554,6 +574,11 @@ impl<'m> Session<'m> {
             self.last_end = w.end as f64;
         }
         if self.m.para.is_some() {
+            const MAX_COMMITTED_PIECES: usize = 512;
+            if self.committed.len() >= MAX_COMMITTED_PIECES {
+                let drop_n = self.committed.len() + 1 - MAX_COMMITTED_PIECES;
+                self.committed.drain(..drop_n);
+            }
             self.committed.push(words.clone());
         }
         self.ev.push(Event::Commit(words));
@@ -565,6 +590,9 @@ impl<'m> Session<'m> {
             .collect();
         let b = (cut as f64 / FR as f64).round() as i64 * FR;
         self.open.drain(..n);
+        self.sure.clear();
+        self.open_ends.clear();
+        self.prev_ends.clear();
         self.open0 = b;
         self.ctx_len = ctx;
         self.trim();

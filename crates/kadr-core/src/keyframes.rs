@@ -174,6 +174,11 @@ impl KeyframeTrack {
     }
 
     /// Splits keys into `(< local_split)` and `(>= local_split)` shifted by `-local_split`.
+    ///
+    /// Note: When `local_split` falls strictly between two keyframes, the inserted boundary
+    /// keyframe at `Time::ZERO` preserves the sampled value and copies the preceding keyframe's
+    /// `Easing` variant. Because [`Easing`] has no Bezier control points or tangent handles,
+    /// nonlinear curves (`EaseIn`, `EaseOut`, `EaseInOut`) are approximated rather than subdivided.
     pub fn split_at(&self, local_split: Time) -> (Self, Self) {
         let local_split = local_split.max(Time::ZERO);
         let mut left = Vec::new();
@@ -213,6 +218,10 @@ impl KeyframeTrack {
     /// Shifts clip-local keyframes when the clip's left edge is trimmed by `delta`
     /// (`delta > 0` trims inward, `delta < 0` extends outward), keeping all timestamps `>= Time::ZERO`
     /// and preserving the curve value at the new `Time::ZERO` boundary.
+    ///
+    /// Note: When trimming into the interior of an easing span, the inserted `Time::ZERO` keyframe
+    /// copies the preceding keyframe's `Easing` variant; nonlinear curves are approximated rather
+    /// than subdivided (see [`Self::split_at`]).
     pub(crate) fn shift_on_left_trim(&mut self, delta: Time) {
         if self.keys.is_empty() || delta == Time::ZERO {
             return;

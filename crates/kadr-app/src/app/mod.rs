@@ -380,7 +380,10 @@ impl KadrApp {
         for id in removed_proxy_ids {
             self.media_workers.cancel_proxy_for(id);
         }
+        self.media_workers
+            .retain_media_gens(|id| self.project.media.assets.contains_key(id));
         self.media_caches.retain_for_project(&self.project);
+        self.media_caches.waveforms.enforce_cap(256);
         self.clipboard
             .retain(|(_, _, c)| self.project.media.assets.contains_key(&c.source));
         self.selected_clips

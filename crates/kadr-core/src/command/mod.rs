@@ -26,13 +26,13 @@ pub use title::{AddTitle, RemoveTitle, UpdateTitle};
 pub use track::{AddTrack, RemoveTrack, SetSequenceSettings, SetTrackFlags};
 pub use transition::{AddTransition, RemoveTransition, SetTransitionDuration, SetTransitionKind};
 
-use crate::captions::{CaptionCue, CaptionId};
+use crate::captions::{CaptionAppearance, CaptionCue, CaptionId, CaptionStyle};
 use crate::clip::ClipId;
 use crate::marker::{Marker, MarkerId};
 use crate::media::MediaId;
 use crate::project::Project;
 use crate::timeline::{Timeline, Track, TrackId, ValidationError};
-use crate::titles::TitleId;
+use crate::titles::{TitleId, TitleOverlay};
 use crate::transition::TransitionId;
 use std::collections::{BTreeSet, VecDeque};
 use thiserror::Error;
@@ -163,10 +163,15 @@ struct TimelineDelta {
     audio_tracks: Vec<(usize, Track)>,
     markers: Option<Vec<Marker>>,
     captions: Option<Vec<CaptionCue>>,
+    titles: Option<Vec<TitleOverlay>>,
+    caption_style: Option<CaptionStyle>,
+    caption_appearance: Option<CaptionAppearance>,
+    captions_hidden: Option<bool>,
+    captions_locked: Option<bool>,
 }
 
 impl TimelineDelta {
-    /// Captures only the tracks, markers, and captions from `before` that differ from `after`.
+    /// Captures only the tracks, markers, captions, and titles from `before` that differ from `after`.
     fn from_diff(before: Timeline, after: &Timeline) -> Self {
         let video_tracks = before
             .video_tracks
@@ -182,45 +187,91 @@ impl TimelineDelta {
             .collect();
         let markers = (before.markers != after.markers).then_some(before.markers);
         let captions = (before.captions != after.captions).then_some(before.captions);
+        let titles = (before.titles != after.titles).then_some(before.titles);
+        let caption_style =
+            (before.caption_style != after.caption_style).then_some(before.caption_style);
+        let caption_appearance = (before.caption_appearance != after.caption_appearance)
+            .then_some(before.caption_appearance);
+        let captions_hidden =
+            (before.captions_hidden != after.captions_hidden).then_some(before.captions_hidden);
+        let captions_locked =
+            (before.captions_locked != after.captions_locked).then_some(before.captions_locked);
         Self {
             video_tracks,
             audio_tracks,
             markers,
             captions,
+            titles,
+            caption_style,
+            caption_appearance,
+            captions_hidden,
+            captions_locked,
         }
     }
 
-    /// Captures the subset of `source` matching the track/marker/caption slots touched by `mask`.
+    /// Captures the subset of `source` matching the track/marker/caption/title slots touched by `mask`.
     fn capture_matching(source: &Timeline, mask: &TimelineDelta) -> Self {
         let video_tracks = mask
             .video_tracks
             .iter()
-            .filter_map(|(i, _)| source.video_tracks.get(*i).cloned().map(|t| (*i, t)))
+            .filter_map(|(i, masked)| {
+                let found = source
+                    .video_tracks
+                    .get(*i)
+                    .filter(|t| t.id == masked.id)
+                    .or_else(|| source.video_tracks.iter().find(|t| t.id == masked.id));
+                found.cloned().map(|t| (*i, t))
+            })
             .collect();
         let audio_tracks = mask
             .audio_tracks
             .iter()
-            .filter_map(|(i, _)| source.audio_tracks.get(*i).cloned().map(|t| (*i, t)))
+            .filter_map(|(i, masked)| {
+                let found = source
+                    .audio_tracks
+                    .get(*i)
+                    .filter(|t| t.id == masked.id)
+                    .or_else(|| source.audio_tracks.iter().find(|t| t.id == masked.id));
+                found.cloned().map(|t| (*i, t))
+            })
             .collect();
         let markers = mask.markers.as_ref().map(|_| source.markers.clone());
         let captions = mask.captions.as_ref().map(|_| source.captions.clone());
+        let titles = mask.titles.as_ref().map(|_| source.titles.clone());
+        let caption_style = mask.caption_style.map(|_| source.caption_style);
+        let caption_appearance = mask.caption_appearance.map(|_| source.caption_appearance);
+        let captions_hidden = mask.captions_hidden.map(|_| source.captions_hidden);
+        let captions_locked = mask.captions_locked.map(|_| source.captions_locked);
         Self {
             video_tracks,
             audio_tracks,
             markers,
             captions,
+            titles,
+            caption_style,
+            caption_appearance,
+            captions_hidden,
+            captions_locked,
         }
     }
 
-    /// Applies saved tracks, markers, and captions back onto `timeline`.
+    /// Applies saved tracks, markers, captions, and titles back onto `timeline`.
     fn restore(self, timeline: &mut Timeline) {
         for (i, t) in self.video_tracks {
-            if let Some(slot) = timeline.video_tracks.get_mut(i) {
+            if let Some(slot) = timeline.video_tracks.get_mut(i)
+                && slot.id == t.id
+            {
+                *slot = t;
+            } else if let Some(slot) = timeline.video_tracks.iter_mut().find(|s| s.id == t.id) {
                 *slot = t;
             }
         }
         for (i, t) in self.audio_tracks {
-            if let Some(slot) = timeline.audio_tracks.get_mut(i) {
+            if let Some(slot) = timeline.audio_tracks.get_mut(i)
+                && slot.id == t.id
+            {
+                *slot = t;
+            } else if let Some(slot) = timeline.audio_tracks.iter_mut().find(|s| s.id == t.id) {
                 *slot = t;
             }
         }
@@ -229,6 +280,21 @@ impl TimelineDelta {
         }
         if let Some(captions) = self.captions {
             timeline.captions = captions;
+        }
+        if let Some(titles) = self.titles {
+            timeline.titles = titles;
+        }
+        if let Some(style) = self.caption_style {
+            timeline.caption_style = style;
+        }
+        if let Some(appearance) = self.caption_appearance {
+            timeline.caption_appearance = appearance;
+        }
+        if let Some(hidden) = self.captions_hidden {
+            timeline.captions_hidden = hidden;
+        }
+        if let Some(locked) = self.captions_locked {
+            timeline.captions_locked = locked;
         }
     }
 }

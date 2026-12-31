@@ -613,6 +613,7 @@ pub fn render_timeline_audio_block<'a, S, F>(
             }
 
             let src_step = clip.speed.as_f64();
+            // Reverse playback (negative speed) is not yet supported in audio mixing; output silence.
             if !src_step.is_finite() || src_step <= 0.0 {
                 continue;
             }
@@ -794,7 +795,37 @@ pub fn render_timeline_audio_block_streaming<F>(
     start_frame: u64,
     frame_count: usize,
     clip_scratch: &mut Vec<f32>,
+    fill_source_window: F,
+    out_interleaved: &mut [f32],
+) where
+    F: FnMut(kadr_core::ClipId, kadr_core::MediaId, u64, usize, &mut [f32]) -> bool,
+{
+    render_timeline_audio_block_streaming_with_dsp(
+        timeline,
+        sample_rate,
+        start_frame,
+        frame_count,
+        clip_scratch,
+        fill_source_window,
+        None,
+        out_interleaved,
+    );
+}
+
+/// Same as [`render_timeline_audio_block_streaming`], but accepts an optional map of persistent
+/// per-clip [`crate::dsp::ClipDspState`] instances so EQ biquads and dynamics envelopes carry
+/// cleanly across consecutive audio blocks without clicks.
+#[allow(clippy::too_many_arguments)]
+pub fn render_timeline_audio_block_streaming_with_dsp<F>(
+    timeline: &kadr_core::Timeline,
+    sample_rate: u32,
+    start_frame: u64,
+    frame_count: usize,
+    clip_scratch: &mut Vec<f32>,
     mut fill_source_window: F,
+    mut dsp_states: Option<
+        &mut std::collections::HashMap<kadr_core::ClipId, crate::dsp::ClipDspState>,
+    >,
     out_interleaved: &mut [f32],
 ) where
     F: FnMut(kadr_core::ClipId, kadr_core::MediaId, u64, usize, &mut [f32]) -> bool,
@@ -893,6 +924,7 @@ pub fn render_timeline_audio_block_streaming<F>(
             }
 
             let src_step = clip.speed.as_f64();
+            // Reverse playback (negative speed) is not yet supported in audio mixing; output silence.
             if !src_step.is_finite() || src_step <= 0.0 {
                 continue;
             }
@@ -1094,7 +1126,14 @@ pub fn render_timeline_audio_block_streaming<F>(
                     .get_or_insert_with(ThreadLocalScratchGuard::take)
                     .0;
                 let slice = &mut dsp_scratch[i_lo * 2..i_hi * 2];
-                crate::dsp::process_block_dsp(slice, sample_rate, &dsp);
+                if let Some(states) = dsp_states.as_deref_mut() {
+                    let state = states
+                        .entry(clip.id)
+                        .or_insert_with(|| crate::dsp::ClipDspState::new(sample_rate, &dsp));
+                    state.process_interleaved(slice, sample_rate, &dsp);
+                } else {
+                    crate::dsp::process_block_dsp(slice, sample_rate, &dsp);
+                }
                 for (out_s, &dsp_s) in out_interleaved[i_lo * 2..i_hi * 2]
                     .iter_mut()
                     .zip(slice.iter())

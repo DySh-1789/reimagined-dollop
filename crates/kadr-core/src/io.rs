@@ -102,6 +102,99 @@ fn canonicalize_f32_zero(v: &mut f32) {
     }
 }
 
+fn canonicalize_effect_zeros(kind: &mut crate::clip::EffectKind) {
+    use crate::clip::EffectKind;
+    match kind {
+        EffectKind::ColorAdjust {
+            brightness,
+            contrast,
+            saturation,
+        } => {
+            canonicalize_f32_zero(brightness);
+            canonicalize_f32_zero(contrast);
+            canonicalize_f32_zero(saturation);
+        }
+        EffectKind::Vignette { strength } => canonicalize_f32_zero(strength),
+        EffectKind::WhiteBalance { temperature, tint } => {
+            canonicalize_f32_zero(temperature);
+            canonicalize_f32_zero(tint);
+        }
+        EffectKind::ChromaKey {
+            key_rgb,
+            similarity,
+            smoothness,
+        } => {
+            for c in key_rgb {
+                canonicalize_f32_zero(c);
+            }
+            canonicalize_f32_zero(similarity);
+            canonicalize_f32_zero(smoothness);
+        }
+        EffectKind::Crop {
+            left,
+            right,
+            top,
+            bottom,
+        } => {
+            canonicalize_f32_zero(left);
+            canonicalize_f32_zero(right);
+            canonicalize_f32_zero(top);
+            canonicalize_f32_zero(bottom);
+        }
+        EffectKind::HueShift { degrees } => canonicalize_f32_zero(degrees),
+        EffectKind::Blur { radius } => canonicalize_f32_zero(radius),
+        EffectKind::Sharpen { amount } => canonicalize_f32_zero(amount),
+        EffectKind::ColorWheels { lift, gamma, gain } => {
+            for c in lift
+                .iter_mut()
+                .chain(gamma.iter_mut())
+                .chain(gain.iter_mut())
+            {
+                canonicalize_f32_zero(c);
+            }
+        }
+        EffectKind::AudioEq {
+            low_db,
+            mid_db,
+            high_db,
+        } => {
+            canonicalize_f32_zero(low_db);
+            canonicalize_f32_zero(mid_db);
+            canonicalize_f32_zero(high_db);
+        }
+        EffectKind::AudioDynamics {
+            gate_threshold_db,
+            comp_threshold_db,
+            comp_ratio,
+        } => {
+            canonicalize_f32_zero(gate_threshold_db);
+            canonicalize_f32_zero(comp_threshold_db);
+            canonicalize_f32_zero(comp_ratio);
+        }
+        EffectKind::Flip { .. } | EffectKind::BlendMode { .. } | EffectKind::AudioFades { .. } => {}
+    }
+}
+
+fn canonicalize_keyframes_zeros(kf: &mut crate::keyframes::ClipKeyframes) {
+    let tracks = [
+        &mut kf.pos_x,
+        &mut kf.pos_y,
+        &mut kf.scale_x,
+        &mut kf.scale_y,
+        &mut kf.rotation_deg,
+        &mut kf.opacity,
+        &mut kf.brightness,
+        &mut kf.contrast,
+        &mut kf.saturation,
+        &mut kf.volume_db,
+    ];
+    for trk in tracks {
+        for key in &mut trk.keys {
+            canonicalize_f32_zero(&mut key.value);
+        }
+    }
+}
+
 fn canonicalize_timeline_zeros(timeline: &mut Timeline) {
     for track in timeline
         .video_tracks
@@ -117,6 +210,10 @@ fn canonicalize_timeline_zeros(timeline: &mut Timeline) {
             canonicalize_f32_zero(&mut clip.opacity);
             canonicalize_f32_zero(&mut clip.audio.gain_db);
             canonicalize_f32_zero(&mut clip.audio.pan);
+            for eff in &mut clip.effects {
+                canonicalize_effect_zeros(&mut eff.kind);
+            }
+            canonicalize_keyframes_zeros(&mut clip.keyframes);
         }
     }
     for title in &mut timeline.titles {
@@ -125,6 +222,9 @@ fn canonicalize_timeline_zeros(timeline: &mut Timeline) {
         canonicalize_f32_zero(&mut title.font_size);
         canonicalize_f32_zero(&mut title.outline_px);
     }
+    canonicalize_f32_zero(&mut timeline.caption_appearance.y_pos_norm);
+    canonicalize_f32_zero(&mut timeline.caption_appearance.font_scale);
+    canonicalize_f32_zero(&mut timeline.caption_appearance.bg_opacity);
 }
 
 fn deterministic_pretty_config() -> ron::ser::PrettyConfig {
@@ -186,6 +286,80 @@ fn is_neg_zero(v: f32) -> bool {
     v.to_bits() == (-0.0_f32).to_bits()
 }
 
+fn effect_has_neg_zero(kind: &crate::clip::EffectKind) -> bool {
+    use crate::clip::EffectKind;
+    match kind {
+        EffectKind::ColorAdjust {
+            brightness,
+            contrast,
+            saturation,
+        } => is_neg_zero(*brightness) || is_neg_zero(*contrast) || is_neg_zero(*saturation),
+        EffectKind::Vignette { strength } => is_neg_zero(*strength),
+        EffectKind::WhiteBalance { temperature, tint } => {
+            is_neg_zero(*temperature) || is_neg_zero(*tint)
+        }
+        EffectKind::ChromaKey {
+            key_rgb,
+            similarity,
+            smoothness,
+        } => {
+            key_rgb.iter().copied().any(is_neg_zero)
+                || is_neg_zero(*similarity)
+                || is_neg_zero(*smoothness)
+        }
+        EffectKind::Crop {
+            left,
+            right,
+            top,
+            bottom,
+        } => is_neg_zero(*left) || is_neg_zero(*right) || is_neg_zero(*top) || is_neg_zero(*bottom),
+        EffectKind::HueShift { degrees } => is_neg_zero(*degrees),
+        EffectKind::Blur { radius } => is_neg_zero(*radius),
+        EffectKind::Sharpen { amount } => is_neg_zero(*amount),
+        EffectKind::ColorWheels { lift, gamma, gain } => lift
+            .iter()
+            .chain(gamma.iter())
+            .chain(gain.iter())
+            .copied()
+            .any(is_neg_zero),
+        EffectKind::AudioEq {
+            low_db,
+            mid_db,
+            high_db,
+        } => is_neg_zero(*low_db) || is_neg_zero(*mid_db) || is_neg_zero(*high_db),
+        EffectKind::AudioDynamics {
+            gate_threshold_db,
+            comp_threshold_db,
+            comp_ratio,
+        } => {
+            is_neg_zero(*gate_threshold_db)
+                || is_neg_zero(*comp_threshold_db)
+                || is_neg_zero(*comp_ratio)
+        }
+        EffectKind::Flip { .. } | EffectKind::BlendMode { .. } | EffectKind::AudioFades { .. } => {
+            false
+        }
+    }
+}
+
+fn keyframes_has_neg_zero(kf: &crate::keyframes::ClipKeyframes) -> bool {
+    let tracks = [
+        &kf.pos_x,
+        &kf.pos_y,
+        &kf.scale_x,
+        &kf.scale_y,
+        &kf.rotation_deg,
+        &kf.opacity,
+        &kf.brightness,
+        &kf.contrast,
+        &kf.saturation,
+        &kf.volume_db,
+    ];
+    tracks
+        .iter()
+        .any(|trk| trk.keys.iter().any(|k| is_neg_zero(k.value)))
+}
+
 fn timeline_has_neg_zero(timeline: &Timeline) -> bool {
     for track in timeline
         .video_tracks
@@ -201,6 +375,8 @@ fn timeline_has_neg_zero(timeline: &Timeline) -> bool {
                 || is_neg_zero(clip.opacity)
                 || is_neg_zero(clip.audio.gain_db)
                 || is_neg_zero(clip.audio.pan)
+                || clip.effects.iter().any(|e| effect_has_neg_zero(&e.kind))
+                || keyframes_has_neg_zero(&clip.keyframes)
             {
                 return true;
             }
@@ -211,7 +387,9 @@ fn timeline_has_neg_zero(timeline: &Timeline) -> bool {
             || is_neg_zero(t.pos_y)
             || is_neg_zero(t.font_size)
             || is_neg_zero(t.outline_px)
-    })
+    }) || is_neg_zero(timeline.caption_appearance.y_pos_norm)
+        || is_neg_zero(timeline.caption_appearance.font_scale)
+        || is_neg_zero(timeline.caption_appearance.bg_opacity)
 }
 
 pub fn save_project(project: &Project, path: &Path) -> Result<(), IoError> {
@@ -303,7 +481,9 @@ pub fn migrate_ron(input: &str) -> Result<Project, IoError> {
         }
     };
     let mut proj = apply_migrations(parsed)?;
-    if proj.timeline.caption_appearance.style == crate::captions::CaptionStyle::Classic
+    let has_caption_appearance = input.contains("caption_appearance:");
+    if !has_caption_appearance
+        && proj.timeline.caption_appearance.style == crate::captions::CaptionStyle::Classic
         && proj.timeline.caption_style != crate::captions::CaptionStyle::Classic
     {
         proj.timeline.caption_appearance.style = proj.timeline.caption_style;
@@ -339,6 +519,33 @@ fn strip_leading_ron_trivia(mut s: &str) -> &str {
                 Some(pos) => s = &after_comment[pos + 1..],
                 None => return "",
             }
+        } else if let Some(after_open) = trimmed.strip_prefix("/*") {
+            let mut rest = after_open;
+            let mut depth = 1usize;
+            while depth > 0 {
+                let bytes = rest.as_bytes();
+                let mut i = 0;
+                let mut found = false;
+                while i + 1 < bytes.len() {
+                    if bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                        depth += 1;
+                        rest = &rest[i + 2..];
+                        found = true;
+                        break;
+                    }
+                    if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                        depth -= 1;
+                        rest = &rest[i + 2..];
+                        found = true;
+                        break;
+                    }
+                    i += 1;
+                }
+                if !found {
+                    return "";
+                }
+            }
+            s = rest;
         } else {
             return trimmed;
         }

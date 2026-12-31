@@ -182,13 +182,25 @@ impl WaveformPeaks {
     /// Detects audio onset timestamps (in seconds) over `self.peaks` using positive
     /// half-wave rectified energy delta with an adaptive local-average threshold and
     /// `min_gap_secs` debounce. Assumes the standard 48 kHz sample rate because
-    /// `WaveformPeaks` does not store a sample rate field.
+    /// `WaveformPeaks` does not store a sample rate field; prefer
+    /// [`Self::detect_onsets_at_sample_rate`] when the source sample rate is known.
     pub fn detect_onsets(&self, sensitivity: f32, min_gap_secs: f32) -> Vec<f64> {
-        const DEFAULT_SAMPLE_RATE: f64 = 48_000.0;
+        self.detect_onsets_at_sample_rate(48_000, sensitivity, min_gap_secs)
+    }
+
+    /// Detects audio onset timestamps (in seconds) over `self.peaks` using the caller-provided
+    /// `sample_rate` (Hz), positive half-wave rectified energy delta, adaptive local-average
+    /// threshold, and `min_gap_secs` debounce.
+    pub fn detect_onsets_at_sample_rate(
+        &self,
+        sample_rate: u32,
+        sensitivity: f32,
+        min_gap_secs: f32,
+    ) -> Vec<f64> {
         const WINDOW_RADIUS: usize = 8;
         const NOISE_FLOOR: f32 = 1e-4;
 
-        if self.peaks.len() < 2 || self.samples_per_peak == 0 {
+        if self.peaks.len() < 2 || self.samples_per_peak == 0 || sample_rate == 0 {
             return Vec::new();
         }
 
@@ -205,7 +217,7 @@ impl WaveformPeaks {
 
         // Higher sensitivity lowers the adaptive threshold multiplier.
         let threshold_mult = 3.0 - 1.8 * sens;
-        let peak_dt_secs = self.samples_per_peak as f64 / DEFAULT_SAMPLE_RATE;
+        let peak_dt_secs = self.samples_per_peak as f64 / sample_rate as f64;
 
         // Positive half-wave rectified energy delta (onset strength envelope).
         let n = self.peaks.len();
@@ -267,4 +279,21 @@ impl WaveformPeaks {
 #[derive(Debug, Default)]
 pub struct WaveformCache {
     pub entries: HashMap<MediaId, WaveformPeaks>,
+}
+
+impl WaveformCache {
+    pub fn retain_media(&mut self, keep: &std::collections::HashSet<MediaId>) {
+        self.entries.retain(|id, _| keep.contains(id));
+    }
+
+    pub fn enforce_cap(&mut self, max_entries: usize) {
+        if self.entries.len() <= max_entries {
+            return;
+        }
+        let excess = self.entries.len() - max_entries;
+        let to_remove: Vec<MediaId> = self.entries.keys().take(excess).copied().collect();
+        for id in to_remove {
+            self.entries.remove(&id);
+        }
+    }
 }

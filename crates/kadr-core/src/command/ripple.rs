@@ -107,6 +107,7 @@ impl Command for RippleDelete {
 
         // 3. Monotonic fixed-point clamp: guarantee non-negative start and zero overlap on every
         //    track while keeping every linked group strictly synchronized (`shift[v] == shift[a]`).
+        let raw_shifts = shifts.clone();
         let mut changed = true;
         while changed {
             changed = false;
@@ -114,13 +115,17 @@ impl Command for RippleDelete {
                 let mut prev_new_end = Time::ZERO;
                 for c in &trk.clips {
                     let cur = shifts.get(&c.id).copied().unwrap_or(Time::ZERO);
-                    let max_allowed = Time((c.timeline_start - prev_new_end).0.max(0));
+                    let max_allowed =
+                        Time(c.timeline_start.0.saturating_sub(prev_new_end.0).max(0));
                     let clamped = Time(cur.0.min(max_allowed.0));
                     if clamped != cur {
                         shifts.insert(c.id, clamped);
                         changed = true;
                     }
-                    prev_new_end = (c.timeline_start - clamped) + c.duration;
+                    prev_new_end = c
+                        .timeline_start
+                        .saturating_sub(clamped)
+                        .saturating_add(c.duration);
                 }
             }
             if !self.unlinked {
@@ -142,22 +147,76 @@ impl Command for RippleDelete {
             }
         }
 
+        // Compute effective removed spans matching the actual post-clamp shifts before mutating
+        // clip starts so captions and titles stay synchronized when Step 3 clamps a ripple.
+        let mut sorted_spans = all_removed_spans;
+        sorted_spans.sort_by_key(|(start, _)| *start);
+        let was_clamped = raw_shifts
+            .iter()
+            .any(|(cid, &raw_s)| shifts.get(cid).copied().unwrap_or(Time::ZERO) < raw_s);
+        let effective_spans: Vec<(Time, Time)> = if was_clamped {
+            let mut eff = Vec::new();
+            let mut cum_eff = Time::ZERO;
+            for (rem_start, rem_dur) in sorted_spans {
+                if rem_dur <= Time::ZERO {
+                    continue;
+                }
+                let min_actual = shifts
+                    .iter()
+                    .filter(|(cid, _)| {
+                        raw_shifts.get(cid).copied().unwrap_or(Time::ZERO) > Time::ZERO
+                    })
+                    .filter_map(|(cid, &actual)| {
+                        let (_, c) = project.timeline.find_clip(*cid)?;
+                        (c.timeline_start >= rem_start).then_some(actual)
+                    })
+                    .min();
+                let eff_dur = if let Some(actual) = min_actual {
+                    actual.saturating_sub(cum_eff).min(rem_dur).max(Time::ZERO)
+                } else {
+                    rem_dur
+                };
+                if eff_dur > Time::ZERO {
+                    eff.push((rem_start, eff_dur));
+                    cum_eff = cum_eff.saturating_add(eff_dur);
+                }
+            }
+            eff
+        } else {
+            sorted_spans
+        };
+
         // 4. Commit computed shifts and prune invalidated transitions/markers.
-        for trk in project.timeline.all_tracks_mut() {
+        let mut rollback_err: Option<EditError> = None;
+        'tracks: for trk in project.timeline.all_tracks_mut() {
             for c in &mut trk.clips {
                 if let Some(&s) = shifts.get(&c.id)
                     && s > Time::ZERO
                 {
-                    c.timeline_start -= s;
+                    let Some(next_start) = c.timeline_start.checked_sub(s) else {
+                        rollback_err =
+                            Some(EditError::InvalidEdit("ripple delete timestamp underflow"));
+                        break 'tracks;
+                    };
+                    c.timeline_start = next_start;
                 }
             }
             trk.sort_clips();
             prune_invalid_transitions_on_track(trk, &project.media);
         }
+        if let Some(err) = rollback_err {
+            project.timeline = backup;
+            return Err(err);
+        }
         project.timeline.prune_orphan_clip_markers();
-        project
-            .timeline
-            .shift_captions_for_removed_spans(&all_removed_spans);
+        if !effective_spans.is_empty() {
+            project
+                .timeline
+                .shift_captions_for_removed_spans(&effective_spans);
+            project
+                .timeline
+                .shift_titles_for_removed_spans(&effective_spans);
+        }
 
         if let Err(e) = project.timeline.validate(&project.media) {
             project.timeline = backup;
@@ -236,6 +295,8 @@ impl Command for RippleTrim {
         // 1. Apply the edge trim directly to each target clip and compute initial per-clip
         //    downstream ripple shifts on the tracks containing those targets.
         let mut shifts: HashMap<ClipId, Time> = HashMap::new();
+        let mut primary_actual_delta = self.delta;
+        let mut trim_overflow = false;
         for trk in project.timeline.all_tracks_mut() {
             let mut cumulative = Time::ZERO;
             for c in &mut trk.clips {
@@ -243,43 +304,74 @@ impl Command for RippleTrim {
                     if cumulative != Time::ZERO {
                         shifts.insert(c.id, cumulative);
                     }
-                    match self.edge {
+                    let this_shift = match self.edge {
                         TrimEdge::Right => {
-                            c.duration += self.delta;
+                            let Some(new_dur) = c.duration.checked_add(self.delta) else {
+                                trim_overflow = true;
+                                break;
+                            };
+                            c.duration = new_dur;
+                            if c.id == self.clip_id {
+                                primary_actual_delta = self.delta;
+                            }
+                            self.delta
                         }
                         TrimEdge::Left => {
                             let speed = c.speed;
                             let prev_source_in = c.source_in;
-                            c.source_in = prev_source_in.saturating_add(self.delta.scale(speed));
-                            c.duration -= self.delta;
+                            let mut new_source_in =
+                                prev_source_in.saturating_add(self.delta.scale(speed));
+                            let Some(tentative_dur) = c.duration.checked_sub(self.delta) else {
+                                trim_overflow = true;
+                                break;
+                            };
                             let mut clamped = false;
                             if let Some(asset) = project.media.get(c.source)
                                 && !asset.is_image
-                                && c.source_end() > asset.duration
+                                && new_source_in.saturating_add(tentative_dur.scale(speed))
+                                    > asset.duration
                             {
-                                let max_in = asset.duration.saturating_sub(c.duration.scale(speed));
-                                if c.source_in > max_in {
-                                    c.source_in = max_in;
+                                let max_in =
+                                    asset.duration.saturating_sub(tentative_dur.scale(speed));
+                                if new_source_in > max_in {
+                                    new_source_in = max_in;
                                     clamped = true;
                                 }
                             }
                             let actual_delta = if clamped && speed.num > 0 && speed.den > 0 {
                                 let src_delta =
-                                    (c.source_in.0 as i128) - (prev_source_in.0 as i128);
+                                    (new_source_in.0 as i128) - (prev_source_in.0 as i128);
                                 let tl_delta =
                                     (src_delta * (speed.den as i128)) / (speed.num as i128);
                                 Time(tl_delta.clamp(i64::MIN as i128, i64::MAX as i128) as i64)
                             } else {
                                 self.delta
                             };
+                            let Some(new_dur) = c.duration.checked_sub(actual_delta) else {
+                                trim_overflow = true;
+                                break;
+                            };
+                            c.source_in = new_source_in;
+                            c.duration = new_dur;
                             c.keyframes.shift_on_left_trim(actual_delta);
+                            if c.id == self.clip_id {
+                                primary_actual_delta = actual_delta;
+                            }
+                            Time(actual_delta.0.saturating_neg())
                         }
-                    }
-                    cumulative = cumulative.saturating_add(shift_per_target);
+                    };
+                    cumulative = cumulative.saturating_add(this_shift);
                 } else if cumulative != Time::ZERO {
                     shifts.insert(c.id, cumulative);
                 }
             }
+            if trim_overflow {
+                break;
+            }
+        }
+        if trim_overflow {
+            project.timeline = backup;
+            return Err(EditError::InvalidEdit("ripple trim duration overflow"));
         }
 
         // 2. Collect surviving LinkId groups so linked downstream A/V clips stay synchronized.
@@ -427,6 +519,17 @@ impl Command for RippleTrim {
             }
         }
 
+        // Compute effective downstream shift from Step 3 before mutating clip starts.
+        let primary_downstream_shift: Option<Time> = project
+            .timeline
+            .find_clip(self.clip_id)
+            .and_then(|(trk, c)| {
+                let idx = trk.clips.iter().position(|x| x.id == c.id)?;
+                trk.clips
+                    .get(idx + 1)
+                    .and_then(|next| shifts.get(&next.id).copied())
+            });
+
         // 4. Commit computed shifts and prune invalidated transitions.
         for trk in project.timeline.all_tracks_mut() {
             let mut track_touched = trk.clips.iter().any(|c| targets.contains(&c.id));
@@ -447,17 +550,26 @@ impl Command for RippleTrim {
         if let Some((old_start, old_end)) = primary_bounds {
             match self.edge {
                 TrimEdge::Right => {
-                    project.timeline.shift_captions_after(old_end, self.delta);
+                    let eff_delta = primary_downstream_shift.unwrap_or(primary_actual_delta);
+                    if eff_delta != Time::ZERO {
+                        project.timeline.shift_captions_after(old_end, eff_delta);
+                        project.timeline.shift_titles_after(old_end, eff_delta);
+                    }
                 }
                 TrimEdge::Left => {
-                    if self.delta > Time::ZERO {
+                    let eff_shift = primary_downstream_shift
+                        .unwrap_or(Time(primary_actual_delta.0.saturating_neg()));
+                    if eff_shift < Time::ZERO {
+                        let span_dur = Time(eff_shift.0.saturating_neg());
                         project
                             .timeline
-                            .shift_captions_for_removed_spans(&[(old_start, self.delta)]);
-                    } else if self.delta < Time::ZERO {
+                            .shift_captions_for_removed_spans(&[(old_start, span_dur)]);
                         project
                             .timeline
-                            .shift_captions_after(old_start, -self.delta);
+                            .shift_titles_for_removed_spans(&[(old_start, span_dur)]);
+                    } else if eff_shift > Time::ZERO {
+                        project.timeline.shift_captions_after(old_start, eff_shift);
+                        project.timeline.shift_titles_after(old_start, eff_shift);
                     }
                 }
             }
@@ -557,6 +669,10 @@ impl Command for RollingEdit {
         };
         pairs.push((self.track_id, self.left_clip_id, self.right_clip_id));
 
+        let mut paired_ids: BTreeSet<ClipId> = BTreeSet::new();
+        paired_ids.insert(self.left_clip_id);
+        paired_ids.insert(self.right_clip_id);
+
         if !self.unlinked {
             for trk in project.timeline.all_tracks() {
                 if trk.id == self.track_id {
@@ -572,7 +688,20 @@ impl Command for RollingEdit {
                         if trk.locked {
                             return Err(EditError::TrackLocked(trk.id));
                         }
+                        paired_ids.insert(l.id);
+                        paired_ids.insert(r.id);
                         pairs.push((trk.id, l.id, r.id));
+                    }
+                }
+            }
+            for trk in project.timeline.all_tracks() {
+                for c in &trk.clips {
+                    let shares_link = (left_link.is_some() && c.link == left_link)
+                        || (right_link.is_some() && c.link == right_link);
+                    if shares_link && !paired_ids.contains(&c.id) {
+                        return Err(EditError::InvalidEdit(
+                            "linked clip does not share an exact rolling edit junction",
+                        ));
                     }
                 }
             }
@@ -584,11 +713,32 @@ impl Command for RollingEdit {
                 if let Some(li) = trk.clips.iter().position(|c| c.id == lid)
                     && trk.clips.get(li + 1).is_some_and(|c| c.id == rid)
                 {
-                    trk.clips[li].duration += self.delta;
+                    let Some(left_dur) = trk.clips[li].duration.checked_add(self.delta) else {
+                        project.timeline = backup;
+                        return Err(EditError::InvalidEdit("rolling edit duration overflow"));
+                    };
                     let r_speed = trk.clips[li + 1].speed;
-                    trk.clips[li + 1].timeline_start += self.delta;
-                    trk.clips[li + 1].source_in += self.delta.scale(r_speed);
-                    trk.clips[li + 1].duration -= self.delta;
+                    let Some(right_start) =
+                        trk.clips[li + 1].timeline_start.checked_add(self.delta)
+                    else {
+                        project.timeline = backup;
+                        return Err(EditError::InvalidEdit("rolling edit timestamp overflow"));
+                    };
+                    let Some(right_src_in) = trk.clips[li + 1]
+                        .source_in
+                        .checked_add(self.delta.scale(r_speed))
+                    else {
+                        project.timeline = backup;
+                        return Err(EditError::InvalidEdit("rolling edit source_in overflow"));
+                    };
+                    let Some(right_dur) = trk.clips[li + 1].duration.checked_sub(self.delta) else {
+                        project.timeline = backup;
+                        return Err(EditError::InvalidEdit("rolling edit duration overflow"));
+                    };
+                    trk.clips[li].duration = left_dur;
+                    trk.clips[li + 1].timeline_start = right_start;
+                    trk.clips[li + 1].source_in = right_src_in;
+                    trk.clips[li + 1].duration = right_dur;
                     trk.clips[li + 1].keyframes.shift_on_left_trim(self.delta);
                 }
                 prune_invalid_transitions_on_track(trk, &project.media);
@@ -658,17 +808,29 @@ impl Command for SlipClip {
             }
         }
         let backup = project.timeline.clone();
+        let mut slip_overflow = false;
         for trk in project.timeline.all_tracks_mut() {
             let mut touched = false;
             for c in &mut trk.clips {
                 if targets.contains(&c.id) {
                     touched = true;
-                    c.source_in += self.delta.scale(c.speed);
+                    let Some(next_in) = c.source_in.checked_add(self.delta.scale(c.speed)) else {
+                        slip_overflow = true;
+                        break;
+                    };
+                    c.source_in = next_in;
                 }
+            }
+            if slip_overflow {
+                break;
             }
             if touched {
                 prune_invalid_transitions_on_track(trk, &project.media);
             }
+        }
+        if slip_overflow {
+            project.timeline = backup;
+            return Err(EditError::InvalidEdit("slip source_in overflow"));
         }
         if let Err(e) = project.timeline.validate(&project.media) {
             project.timeline = backup;
@@ -732,43 +894,109 @@ impl Command for SlideClip {
                 return Err(EditError::TrackLocked(trk.id));
             }
         }
-        let backup = project.timeline.clone();
-        for trk in project.timeline.all_tracks_mut() {
-            let indices: Vec<usize> = trk
-                .clips
-                .iter()
-                .enumerate()
-                .filter_map(|(i, c)| targets.contains(&c.id).then_some(i))
-                .collect();
-            if indices.is_empty() {
-                continue;
-            }
-            let old_spans: Vec<(Time, Time)> = trk
-                .clips
-                .iter()
-                .map(|c| (c.timeline_start, c.timeline_end()))
-                .collect();
-            for &idx in &indices {
-                let (old_start, old_end) = old_spans[idx];
+
+        // Collect neighbor edge trims (left neighbors trim Right, right neighbors trim Left)
+        // and expand across their LinkId groups when linked editing is enabled.
+        let mut left_neighbors: BTreeSet<ClipId> = BTreeSet::new();
+        let mut right_neighbors: BTreeSet<ClipId> = BTreeSet::new();
+        for trk in project.timeline.all_tracks() {
+            for (idx, c) in trk.clips.iter().enumerate() {
+                if !targets.contains(&c.id) {
+                    continue;
+                }
                 if idx > 0
                     && !targets.contains(&trk.clips[idx - 1].id)
-                    && old_spans[idx - 1].1 == old_start
+                    && trk.clips[idx - 1].timeline_end() == c.timeline_start
                 {
-                    trk.clips[idx - 1].duration += self.delta;
+                    left_neighbors.insert(trk.clips[idx - 1].id);
                 }
-                trk.clips[idx].timeline_start += self.delta;
                 if idx + 1 < trk.clips.len()
                     && !targets.contains(&trk.clips[idx + 1].id)
-                    && old_spans[idx + 1].0 == old_end
+                    && trk.clips[idx + 1].timeline_start == c.timeline_end()
                 {
-                    let r_speed = trk.clips[idx + 1].speed;
-                    trk.clips[idx + 1].timeline_start += self.delta;
-                    trk.clips[idx + 1].source_in += self.delta.scale(r_speed);
-                    trk.clips[idx + 1].duration -= self.delta;
-                    trk.clips[idx + 1].keyframes.shift_on_left_trim(self.delta);
+                    right_neighbors.insert(trk.clips[idx + 1].id);
                 }
             }
-            prune_invalid_transitions_on_track(trk, &project.media);
+        }
+        if !self.unlinked {
+            let ln_vec: Vec<ClipId> = left_neighbors.iter().copied().collect();
+            for sid in expand_linked(&project.timeline, &ln_vec, false)? {
+                if !targets.contains(&sid) {
+                    left_neighbors.insert(sid);
+                }
+            }
+            let rn_vec: Vec<ClipId> = right_neighbors.iter().copied().collect();
+            for sid in expand_linked(&project.timeline, &rn_vec, false)? {
+                if !targets.contains(&sid) {
+                    right_neighbors.insert(sid);
+                }
+            }
+        }
+        for trk in project.timeline.all_tracks() {
+            if trk.locked
+                && trk
+                    .clips
+                    .iter()
+                    .any(|c| left_neighbors.contains(&c.id) || right_neighbors.contains(&c.id))
+            {
+                return Err(EditError::TrackLocked(trk.id));
+            }
+        }
+
+        let backup = project.timeline.clone();
+        let mut slide_overflow: Option<&'static str> = None;
+        for trk in project.timeline.all_tracks_mut() {
+            let mut touched = false;
+            for c in &mut trk.clips {
+                if targets.contains(&c.id) {
+                    let Some(next_start) = c.timeline_start.checked_add(self.delta) else {
+                        slide_overflow = Some("slide clip timestamp overflow");
+                        break;
+                    };
+                    c.timeline_start = next_start;
+                    touched = true;
+                } else {
+                    if left_neighbors.contains(&c.id) {
+                        let Some(next_dur) = c.duration.checked_add(self.delta) else {
+                            slide_overflow = Some("slide clip neighbor duration overflow");
+                            break;
+                        };
+                        c.duration = next_dur;
+                        touched = true;
+                    }
+                    if right_neighbors.contains(&c.id) {
+                        let r_speed = c.speed;
+                        let Some(next_start) = c.timeline_start.checked_add(self.delta) else {
+                            slide_overflow = Some("slide clip neighbor timestamp overflow");
+                            break;
+                        };
+                        let Some(next_in) = c.source_in.checked_add(self.delta.scale(r_speed))
+                        else {
+                            slide_overflow = Some("slide clip neighbor source_in overflow");
+                            break;
+                        };
+                        let Some(next_dur) = c.duration.checked_sub(self.delta) else {
+                            slide_overflow = Some("slide clip neighbor duration overflow");
+                            break;
+                        };
+                        c.timeline_start = next_start;
+                        c.source_in = next_in;
+                        c.duration = next_dur;
+                        c.keyframes.shift_on_left_trim(self.delta);
+                        touched = true;
+                    }
+                }
+            }
+            if slide_overflow.is_some() {
+                break;
+            }
+            if touched {
+                prune_invalid_transitions_on_track(trk, &project.media);
+            }
+        }
+        if let Some(msg) = slide_overflow {
+            project.timeline = backup;
+            return Err(EditError::InvalidEdit(msg));
         }
 
         if let Err(e) = project.timeline.validate(&project.media) {

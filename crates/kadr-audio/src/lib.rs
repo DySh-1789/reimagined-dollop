@@ -6,12 +6,12 @@ pub mod silence;
 pub mod sink;
 pub mod waveform;
 
-pub use dsp::LookaheadLimiter;
+pub use dsp::{ClipDspState, LookaheadLimiter};
 pub use loudness::{LoudnessStats, measure_loudness};
 pub use meter::{AudioMeterState, CLIP_THRESHOLD, METER_MIN_DB, MeterSnapshot, linear_to_dbfs};
 pub use mixer::{
     MixInput, PcmSample, db_to_linear, mix_stereo_block, pan_gains, render_timeline_audio_block,
-    render_timeline_audio_block_streaming,
+    render_timeline_audio_block_streaming, render_timeline_audio_block_streaming_with_dsp,
 };
 pub use silence::{SilenceConfig, detect_silences};
 pub use sink::{AudioError, AudioSink, CpalSink, NullSink};

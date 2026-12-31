@@ -76,6 +76,8 @@ impl KadrApp {
         self.dialogs.command_palette.open = false;
         self.dialogs.command_palette.query.clear();
         self.timeline_state = TimelineViewState::default();
+        self.ui_panels.captions_editor = Default::default();
+        self.compositor.clear_caches();
         self.media_caches.clear_media_caches();
         self.session.unsaved_changes = false;
         self.session.autosave_dirty = false;
@@ -274,7 +276,6 @@ impl KadrApp {
                 {
                     self.session.join_autosave();
                     let rev = self.session.edit_revision;
-                    self.session.last_autosave = Instant::now();
                     let proj_snapshot = self.project.clone();
                     let path_snapshot = self.session.project_path.clone();
                     let flag = Arc::clone(&self.session.autosave_in_flight);
@@ -294,9 +295,11 @@ impl KadrApp {
                             cb_ctx.request_repaint();
                         }) {
                         Ok(handle) => {
+                            self.session.last_autosave = Instant::now();
                             self.session.autosave_handle = Some(handle);
                         }
-                        Err(_) => {
+                        Err(err) => {
+                            tracing::warn!("failed to spawn autosave thread: {err}");
                             self.session
                                 .autosave_in_flight
                                 .store(false, Ordering::Release);

@@ -17,6 +17,8 @@ pub fn show(
     lang: Language,
     actions: &mut Vec<AppAction>,
 ) {
+    // Lock used width so resizable Panel::left cannot creep on mouse movement.
+    ui.take_available_width();
     ui.horizontal(|ui| {
         ui.selectable_value(active_tab, PoolTab::Media, lang.t("Media", "Медиа"));
         ui.selectable_value(
@@ -81,7 +83,7 @@ fn show_media_grid(
     const ROW_H: f32 = 76.0;
 
     egui::ScrollArea::vertical().show_rows(ui, ROW_H, assets.len(), |ui, row_range| {
-        let card_w = (ui.available_width() - 8.0).max(160.0);
+        let card_w = (ui.available_width() - 8.0).max(120.0);
         for asset in &assets[row_range] {
             let asset = *asset;
             let is_missing = missing_media.contains(&asset.id);

@@ -151,6 +151,12 @@ impl Project {
                     title.id, title.start.0, title.duration.0
                 ));
             }
+            if title.checked_end().is_none() {
+                return Err(format!(
+                    "title {:?} has overflowing end timestamp (start={}, duration={})",
+                    title.id, title.start.0, title.duration.0
+                ));
+            }
             if !(title.pos_x.is_finite()
                 && title.pos_y.is_finite()
                 && title.font_size.is_finite()
@@ -180,10 +186,19 @@ impl Project {
                     caption.id, caption.start.0, caption.end.0
                 ));
             }
+            for w in &caption.words {
+                if w.start < caption.start || w.end < w.start || w.end > caption.end {
+                    return Err(format!(
+                        "caption {:?} word '{}' has out-of-bounds timing",
+                        caption.id, w.text
+                    ));
+                }
+            }
         }
         let mut seen_track_ids = std::collections::HashSet::new();
         let mut seen_clip_ids = std::collections::HashSet::new();
         let mut seen_transition_ids = std::collections::HashSet::new();
+        let mut seen_effect_ids = std::collections::HashSet::new();
         for trk in self.timeline.all_tracks() {
             if !seen_track_ids.insert(trk.id) {
                 return Err(format!("duplicate track id {:?}", trk.id));
@@ -213,6 +228,12 @@ impl Project {
                     ));
                 }
                 for eff in &clip.effects {
+                    if !seen_effect_ids.insert(eff.id) {
+                        return Err(format!(
+                            "duplicate effect id {:?} on clip {:?}",
+                            eff.id, clip.id
+                        ));
+                    }
                     let ok = match &eff.kind {
                         crate::clip::EffectKind::ColorAdjust {
                             brightness,
@@ -309,6 +330,12 @@ impl Project {
                     if kf_trk.keys.iter().any(|k| k.time.0 < 0) {
                         return Err(format!(
                             "clip {:?} keyframe contains negative timestamp",
+                            clip.id
+                        ));
+                    }
+                    if kf_trk.keys.windows(2).any(|w| w[0].time > w[1].time) {
+                        return Err(format!(
+                            "clip {:?} keyframe track is not sorted by timestamp",
                             clip.id
                         ));
                     }

@@ -234,8 +234,13 @@ impl Command for AddTransition {
                     }
                 }
 
+                let old_junction = trk.clips[left_idx].timeline_end();
                 if need_left.0 > 0 {
-                    trk.clips[left_idx].duration -= need_left;
+                    let Some(new_dur) = trk.clips[left_idx].duration.checked_sub(need_left) else {
+                        project.timeline = backup;
+                        return Err(EditError::InvalidEdit("transition trim duration overflow"));
+                    };
+                    trk.clips[left_idx].duration = new_dur;
                 }
                 let new_junction = trk.clips[left_idx].timeline_end();
 
@@ -244,19 +249,95 @@ impl Command for AddTransition {
                     right.timeline_start = new_junction;
                     if need_right.0 > 0 {
                         right.source_in = new_right_source_in;
-                        right.duration -= need_right;
+                        let Some(new_dur) = right.duration.checked_sub(need_right) else {
+                            project.timeline = backup;
+                            return Err(EditError::InvalidEdit(
+                                "transition trim duration overflow",
+                            ));
+                        };
+                        right.duration = new_dur;
                         right.keyframes.shift_on_left_trim(need_right);
                     }
                 }
 
-                let ripple_shift = need_left + need_right;
+                let Some(ripple_shift) = need_left.checked_add(need_right) else {
+                    project.timeline = backup;
+                    return Err(EditError::InvalidEdit("transition ripple shift overflow"));
+                };
+                let mut shifted_links = std::collections::BTreeSet::new();
                 if ripple_shift.0 > 0 {
                     for clip in trk.clips.iter_mut().skip(right_idx + 1) {
-                        clip.timeline_start -= ripple_shift;
+                        let Some(next_start) = clip.timeline_start.checked_sub(ripple_shift) else {
+                            project.timeline = backup;
+                            return Err(EditError::InvalidEdit(
+                                "transition ripple timestamp underflow",
+                            ));
+                        };
+                        clip.timeline_start = next_start;
+                        if let Some(lid) = clip.link {
+                            shifted_links.insert(lid);
+                        }
                     }
                 }
                 if need_left.0 > 0 || need_right.0 > 0 {
                     prune_invalid_transitions_on_track(trk, &project.media);
+                }
+
+                if ripple_shift.0 > 0 {
+                    let mut rollback_err: Option<EditError> = None;
+                    'tracks: for other_trk in project.timeline.all_tracks_mut() {
+                        if other_trk.id == self.track_id {
+                            continue;
+                        }
+                        let has_linked = other_trk
+                            .clips
+                            .iter()
+                            .any(|c| c.link.is_some_and(|l| shifted_links.contains(&l)));
+                        if !has_linked {
+                            continue;
+                        }
+                        if other_trk.locked {
+                            rollback_err = Some(EditError::TrackLocked(other_trk.id));
+                            break 'tracks;
+                        }
+                        let mut touched = false;
+                        for clip in &mut other_trk.clips {
+                            if clip.link.is_some_and(|l| shifted_links.contains(&l))
+                                || clip.timeline_start >= old_junction
+                            {
+                                let Some(next_start) =
+                                    clip.timeline_start.checked_sub(ripple_shift)
+                                else {
+                                    rollback_err = Some(EditError::InvalidEdit(
+                                        "transition ripple timestamp underflow",
+                                    ));
+                                    break 'tracks;
+                                };
+                                if next_start < Time::ZERO {
+                                    rollback_err = Some(EditError::InvalidEdit(
+                                        "transition ripple would move linked clip before 0",
+                                    ));
+                                    break 'tracks;
+                                }
+                                clip.timeline_start = next_start;
+                                touched = true;
+                            }
+                        }
+                        if touched {
+                            other_trk.sort_clips();
+                            prune_invalid_transitions_on_track(other_trk, &project.media);
+                        }
+                    }
+                    if let Some(err) = rollback_err {
+                        project.timeline = backup;
+                        return Err(err);
+                    }
+                    project
+                        .timeline
+                        .shift_captions_for_removed_spans(&[(new_junction, ripple_shift)]);
+                    project
+                        .timeline
+                        .shift_titles_for_removed_spans(&[(new_junction, ripple_shift)]);
                 }
 
                 effective_dur
@@ -282,6 +363,12 @@ impl Command for AddTransition {
             }
             clamped
         };
+
+        // Re-borrow target track after any cross-track ripple edits.
+        let trk = project
+            .timeline
+            .find_track_mut(self.track_id)
+            .ok_or(EditError::TrackNotFound(self.track_id))?;
 
         // Replace existing transition on the same junction if any.
         trk.transitions
@@ -407,13 +494,14 @@ impl Command for SetTransitionDuration {
             .iter_mut()
             .find(|t| t.id == self.transition_id)
             .ok_or(EditError::TransitionNotFound(self.transition_id))?;
-        if self.prev_duration.is_none() {
-            self.prev_duration = Some(tr.duration);
-        }
+        let old_duration = tr.duration;
         tr.duration = self.duration;
         if let Err(e) = project.timeline.validate(&project.media) {
             project.timeline = backup;
             return Err(e.into());
+        }
+        if self.prev_duration.is_none() {
+            self.prev_duration = Some(old_duration);
         }
         Ok(())
     }

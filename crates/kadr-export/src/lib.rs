@@ -1,7 +1,7 @@
 mod caption_burnin;
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
-use kadr_audio::render_timeline_audio_block_streaming;
+use kadr_audio::{ClipDspState, render_timeline_audio_block_streaming_with_dsp};
 use kadr_core::{
     ActiveVideoSource, BlendMode, CaptionAppearance, CaptionCue, CaptionStyle, ClipEffectsParams,
     ClipId, MediaId, Project, Rational, SequenceSettings, TICKS_PER_SECOND, Time, TransitionKind,
@@ -392,9 +392,9 @@ impl ExportSettings {
                 self.height
             )));
         }
-        if self.fps.num <= 0 || self.fps.den <= 0 {
+        if self.fps.num <= 0 || self.fps.den <= 0 || self.fps.as_f64() < 1.0 {
             return Err(ExportError::InvalidSettings(format!(
-                "fps {}/{} must be strictly positive",
+                "fps {}/{} must be at least 1.0",
                 self.fps.num, self.fps.den
             )));
         }
@@ -465,6 +465,9 @@ impl ExportHandle {
 impl Drop for ExportHandle {
     fn drop(&mut self) {
         self.request_cancel();
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
     }
 }
 
@@ -597,6 +600,8 @@ impl EvaluatedClipParams {
 
 enum DecodedLayerMeta {
     Single {
+        clip_id: ClipId,
+        media_id: MediaId,
         frame: Arc<VideoFrame>,
         transform: kadr_core::Transform,
         base_rot: i32,
@@ -605,12 +610,16 @@ enum DecodedLayerMeta {
         effects: ClipEffectsParams,
     },
     Transition {
+        left_clip_id: ClipId,
+        left_media_id: MediaId,
         left_frame: Arc<VideoFrame>,
         left_transform: kadr_core::Transform,
         left_rot: i32,
         left_opacity: f32,
         left_color: (f32, f32, f32),
         left_effects: ClipEffectsParams,
+        right_clip_id: ClipId,
+        right_media_id: MediaId,
         right_frame: Arc<VideoFrame>,
         right_transform: kadr_core::Transform,
         right_rot: i32,
@@ -1112,6 +1121,7 @@ struct ExportMediaPool {
     pts_indexes: HashMap<(MediaId, usize), Arc<PtsIndex>>,
     decoders: HashMap<ClipId, (VideoDecoder, bool)>,
     audio_decoders: HashMap<ClipId, StreamingAudioDecoder>,
+    audio_dsp_states: HashMap<ClipId, ClipDspState>,
 }
 
 impl ExportMediaPool {
@@ -1122,6 +1132,7 @@ impl ExportMediaPool {
             pts_indexes: HashMap::new(),
             decoders: HashMap::new(),
             audio_decoders: HashMap::new(),
+            audio_dsp_states: HashMap::new(),
         }
     }
 
@@ -1233,6 +1244,8 @@ impl ExportMediaPool {
                     )? {
                         let occludes = params.is_opaque_occluder(clip, project, canvas_settings);
                         owned_layers.push(DecodedLayerMeta::Single {
+                            clip_id: clip.id,
+                            media_id: clip.source,
                             frame,
                             transform: params.transform,
                             base_rot,
@@ -1277,12 +1290,16 @@ impl ExportMediaPool {
                                 && lp.is_opaque_occluder(left_clip, project, canvas_settings)
                                 && rp.is_opaque_occluder(right_clip, project, canvas_settings);
                             owned_layers.push(DecodedLayerMeta::Transition {
+                                left_clip_id: left_clip.id,
+                                left_media_id: left_clip.source,
                                 left_frame: lf,
                                 left_transform: lp.transform,
                                 left_rot: lr,
                                 left_opacity: lp.opacity,
                                 left_color: lp.color_adjust,
                                 left_effects: lp.effects,
+                                right_clip_id: right_clip.id,
+                                right_media_id: right_clip.source,
                                 right_frame: rf,
                                 right_transform: rp.transform,
                                 right_rot: rr,
@@ -1301,6 +1318,8 @@ impl ExportMediaPool {
                             let occludes =
                                 lp.is_opaque_occluder(left_clip, project, canvas_settings);
                             owned_layers.push(DecodedLayerMeta::Single {
+                                clip_id: left_clip.id,
+                                media_id: left_clip.source,
                                 frame: lf,
                                 transform: lp.transform,
                                 base_rot: lr,
@@ -1317,6 +1336,8 @@ impl ExportMediaPool {
                             let occludes =
                                 rp.is_opaque_occluder(right_clip, project, canvas_settings);
                             owned_layers.push(DecodedLayerMeta::Single {
+                                clip_id: right_clip.id,
+                                media_id: right_clip.source,
                                 frame: rf,
                                 transform: rp.transform,
                                 base_rot: rr,
@@ -1337,6 +1358,7 @@ impl ExportMediaPool {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn mix_audio_block(
         &mut self,
         project: &Project,
@@ -1345,9 +1367,13 @@ impl ExportMediaPool {
         frame_count: usize,
         clip_scratch: &mut Vec<f32>,
         out_buf: &mut [f32],
+        cancel: &AtomicBool,
     ) -> Result<(), ExportError> {
+        if cancel.load(Ordering::Acquire) {
+            return Err(ExportError::Cancelled);
+        }
         let mut audio_err: Option<ExportError> = None;
-        render_timeline_audio_block_streaming(
+        render_timeline_audio_block_streaming_with_dsp(
             &project.timeline,
             sample_rate,
             start_sample,
@@ -1355,6 +1381,10 @@ impl ExportMediaPool {
             clip_scratch,
             |clip_id, media_id, s_min, win_frames, dst| {
                 if audio_err.is_some() {
+                    return false;
+                }
+                if cancel.load(Ordering::Acquire) {
+                    audio_err = Some(ExportError::Cancelled);
                     return false;
                 }
                 let Some(asset) = project.media.get(media_id) else {
@@ -1382,6 +1412,7 @@ impl ExportMediaPool {
                 dec.read_frames(s_min, win_frames, dst);
                 true
             },
+            Some(&mut self.audio_dsp_states),
             out_buf,
         );
         if let Some(err) = audio_err {
@@ -1401,6 +1432,12 @@ impl ExportMediaPool {
 
     fn evict_finished_audio(&mut self, lifetimes: &ExportLifetimes, block_t1: Time) {
         self.audio_decoders.retain(|id, _| {
+            lifetimes
+                .audio_clip_eff_end
+                .get(id)
+                .is_some_and(|&end| end > block_t1)
+        });
+        self.audio_dsp_states.retain(|id, _| {
             lifetimes
                 .audio_clip_eff_end
                 .get(id)
@@ -1476,6 +1513,8 @@ fn compute_frame_fingerprint(
     for layer in owned_layers {
         match layer {
             DecodedLayerMeta::Single {
+                clip_id,
+                media_id,
                 frame,
                 transform,
                 base_rot,
@@ -1484,10 +1523,14 @@ fn compute_frame_fingerprint(
                 effects,
             } => {
                 0u8.hash(&mut hasher);
-                let ptr = Arc::as_ptr(frame) as usize;
-                ptr.hash(&mut hasher);
-                ptr.hash(&mut clip_set_hasher);
+                clip_id.hash(&mut hasher);
+                media_id.hash(&mut hasher);
+                frame.width.hash(&mut hasher);
+                frame.height.hash(&mut hasher);
                 frame.pts.0.hash(&mut hasher);
+                clip_id.hash(&mut clip_set_hasher);
+                media_id.hash(&mut clip_set_hasher);
+                frame.pts.0.hash(&mut clip_set_hasher);
                 hash_transform(transform, &mut hasher);
                 base_rot.hash(&mut hasher);
                 hash_f32(*opacity, &mut hasher);
@@ -1497,12 +1540,16 @@ fn compute_frame_fingerprint(
                 hash_effects(effects, &mut hasher);
             }
             DecodedLayerMeta::Transition {
+                left_clip_id,
+                left_media_id,
                 left_frame,
                 left_transform,
                 left_rot,
                 left_opacity,
                 left_color,
                 left_effects,
+                right_clip_id,
+                right_media_id,
                 right_frame,
                 right_transform,
                 right_rot,
@@ -1513,14 +1560,22 @@ fn compute_frame_fingerprint(
                 kind,
             } => {
                 1u8.hash(&mut hasher);
-                let lptr = Arc::as_ptr(left_frame) as usize;
-                let rptr = Arc::as_ptr(right_frame) as usize;
-                lptr.hash(&mut hasher);
-                rptr.hash(&mut hasher);
-                lptr.hash(&mut clip_set_hasher);
-                rptr.hash(&mut clip_set_hasher);
+                left_clip_id.hash(&mut hasher);
+                left_media_id.hash(&mut hasher);
+                left_frame.width.hash(&mut hasher);
+                left_frame.height.hash(&mut hasher);
                 left_frame.pts.0.hash(&mut hasher);
+                right_clip_id.hash(&mut hasher);
+                right_media_id.hash(&mut hasher);
+                right_frame.width.hash(&mut hasher);
+                right_frame.height.hash(&mut hasher);
                 right_frame.pts.0.hash(&mut hasher);
+                left_clip_id.hash(&mut clip_set_hasher);
+                left_media_id.hash(&mut clip_set_hasher);
+                left_frame.pts.0.hash(&mut clip_set_hasher);
+                right_clip_id.hash(&mut clip_set_hasher);
+                right_media_id.hash(&mut clip_set_hasher);
+                right_frame.pts.0.hash(&mut clip_set_hasher);
                 hash_transform(left_transform, &mut hasher);
                 hash_transform(right_transform, &mut hasher);
                 left_rot.hash(&mut hasher);
@@ -1576,6 +1631,8 @@ fn fill_render_layers<'a>(owned_layers: &'a [DecodedLayerMeta], out: &mut Vec<Re
     out.clear();
     out.extend(owned_layers.iter().map(|m| match m {
         DecodedLayerMeta::Single {
+            clip_id: _,
+            media_id: _,
             frame,
             transform,
             base_rot,
@@ -1591,12 +1648,16 @@ fn fill_render_layers<'a>(owned_layers: &'a [DecodedLayerMeta], out: &mut Vec<Re
             effects: *effects,
         }),
         DecodedLayerMeta::Transition {
+            left_clip_id: _,
+            left_media_id: _,
             left_frame,
             left_transform,
             left_rot,
             left_opacity,
             left_color,
             left_effects,
+            right_clip_id: _,
+            right_media_id: _,
             right_frame,
             right_transform,
             right_rot,
@@ -1632,6 +1693,7 @@ struct FrameEmitter<'a> {
     project: &'a Project,
     settings: &'a ExportSettings,
     lifetimes: &'a ExportLifetimes,
+    cancel: &'a AtomicBool,
     total_frames: u64,
     opened_encoder: String,
     progress_tx: Option<&'a Sender<ExportProgress>>,
@@ -1651,6 +1713,7 @@ impl<'a> FrameEmitter<'a> {
         project: &'a Project,
         settings: &'a ExportSettings,
         lifetimes: &'a ExportLifetimes,
+        cancel: &'a AtomicBool,
         total_frames: u64,
         opened_encoder: String,
         progress_tx: Option<&'a Sender<ExportProgress>>,
@@ -1661,6 +1724,7 @@ impl<'a> FrameEmitter<'a> {
             project,
             settings,
             lifetimes,
+            cancel,
             total_frames,
             opened_encoder,
             progress_tx,
@@ -1728,6 +1792,7 @@ impl<'a> FrameEmitter<'a> {
                     frame_audio_count,
                     &mut self.audio_clip_scratch,
                     &mut self.audio_buf[..needed],
+                    self.cancel,
                 )?;
             } else {
                 self.audio_buf[..needed].fill(0.0);
@@ -1794,8 +1859,14 @@ impl StagedCaptionSidecars {
 
             if let Err(e) = rename_with_retry(&tmp, &dst) {
                 tracing::error!("failed to commit {kind} sidecar to {}: {e}", dst.display());
-                if let Some(bak) = backup {
-                    let _ = rename_with_retry(&bak, &dst);
+                if let Some(bak) = backup
+                    && let Err(re) = rename_with_retry(&bak, &dst)
+                {
+                    tracing::error!(
+                        "failed to restore backup {} for {kind} sidecar {}: {re}",
+                        bak.display(),
+                        dst.display()
+                    );
                 }
                 rollback_sidecars(committed);
                 return Err(ExportError::Io(e));
@@ -1805,8 +1876,10 @@ impl StagedCaptionSidecars {
         }
 
         for (_, backup) in committed {
-            if let Some(bak) = backup {
-                let _ = std::fs::remove_file(&bak);
+            if let Some(bak) = backup
+                && let Err(e) = std::fs::remove_file(&bak)
+            {
+                tracing::warn!("failed to remove sidecar backup {}: {e}", bak.display());
             }
         }
         Ok(())
@@ -1817,11 +1890,27 @@ fn rollback_sidecars(committed: Vec<(PathBuf, Option<PathBuf>)>) {
     for (dst, backup) in committed.into_iter().rev() {
         match backup {
             Some(bak) => {
-                let _ = std::fs::remove_file(&dst);
-                let _ = rename_with_retry(&bak, &dst);
+                if let Err(e) = std::fs::remove_file(&dst) {
+                    tracing::warn!(
+                        "failed to remove committed sidecar {} during rollback: {e}",
+                        dst.display()
+                    );
+                }
+                if let Err(e) = rename_with_retry(&bak, &dst) {
+                    tracing::error!(
+                        "failed to restore sidecar backup {} to {}: {e}",
+                        bak.display(),
+                        dst.display()
+                    );
+                }
             }
             None => {
-                let _ = std::fs::remove_file(&dst);
+                if let Err(e) = std::fs::remove_file(&dst) {
+                    tracing::warn!(
+                        "failed to remove sidecar {} during rollback: {e}",
+                        dst.display()
+                    );
+                }
             }
         }
     }
@@ -1836,21 +1925,22 @@ fn stage_caption_sidecars(
         return Ok(StagedCaptionSidecars { entries });
     }
     if settings.export_srt_sidecar {
-        let srt_path = settings.output_path.with_extension("srt");
         let srt_text = kadr_core::format_srt(&project.timeline.captions);
-        match stage_temp_file_synced(&srt_path, srt_text.as_bytes()) {
-            Ok((tmp, guard)) => entries.push(("SRT", srt_path, tmp, guard)),
-            Err(e) => {
-                tracing::error!(
-                    "failed to stage SRT sidecar for {}: {e}",
-                    srt_path.display()
-                );
-                return Err(ExportError::Io(e));
+        if !srt_text.trim().is_empty() {
+            let srt_path = settings.output_path.with_extension("srt");
+            match stage_temp_file_synced(&srt_path, srt_text.as_bytes()) {
+                Ok((tmp, guard)) => entries.push(("SRT", srt_path, tmp, guard)),
+                Err(e) => {
+                    tracing::error!(
+                        "failed to stage SRT sidecar for {}: {e}",
+                        srt_path.display()
+                    );
+                    return Err(ExportError::Io(e));
+                }
             }
         }
     }
     if settings.export_ass_sidecar {
-        let ass_path = settings.output_path.with_extension("ass");
         let appearance = effective_caption_appearance(project);
         let ass_text = kadr_core::format_ass_with_appearance(
             &project.timeline.captions,
@@ -1858,18 +1948,87 @@ fn stage_caption_sidecars(
             settings.height,
             &appearance,
         );
-        match stage_temp_file_synced(&ass_path, ass_text.as_bytes()) {
-            Ok((tmp, guard)) => entries.push(("ASS", ass_path, tmp, guard)),
-            Err(e) => {
-                tracing::error!(
-                    "failed to stage ASS sidecar for {}: {e}",
-                    ass_path.display()
-                );
-                return Err(ExportError::Io(e));
+        if ass_text.lines().any(|line| line.starts_with("Dialogue:")) {
+            let ass_path = settings.output_path.with_extension("ass");
+            match stage_temp_file_synced(&ass_path, ass_text.as_bytes()) {
+                Ok((tmp, guard)) => entries.push(("ASS", ass_path, tmp, guard)),
+                Err(e) => {
+                    tracing::error!(
+                        "failed to stage ASS sidecar for {}: {e}",
+                        ass_path.display()
+                    );
+                    return Err(ExportError::Io(e));
+                }
             }
         }
     }
     Ok(StagedCaptionSidecars { entries })
+}
+
+fn commit_output_and_sidecars(
+    temp_path: &std::path::Path,
+    output_path: &std::path::Path,
+    temp_guard: &mut TempFileGuard,
+    staged_sidecars: StagedCaptionSidecars,
+) -> Result<(), ExportError> {
+    let mut backup_path: Option<PathBuf> = None;
+    if output_path.exists() {
+        let seq = EXPORT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut bak_name = output_path
+            .file_name()
+            .map(|n| n.to_os_string())
+            .unwrap_or_default();
+        bak_name.push(format!(".kadr-bak-{}-{seq}", std::process::id()));
+        let bak = output_path.with_file_name(bak_name);
+        match rename_with_retry(output_path, &bak) {
+            Ok(()) => backup_path = Some(bak),
+            Err(e) => tracing::warn!(
+                "failed to back up existing output {} to {}: {e}",
+                output_path.display(),
+                bak.display()
+            ),
+        }
+    }
+
+    if let Err(e) = rename_with_retry(temp_path, output_path) {
+        if let Some(bak) = backup_path.as_deref()
+            && let Err(re) = rename_with_retry(bak, output_path)
+        {
+            tracing::error!(
+                "failed to restore output backup {} to {}: {re}",
+                bak.display(),
+                output_path.display()
+            );
+        }
+        return Err(ExportError::Io(e));
+    }
+    temp_guard.disarm();
+
+    if let Err(e) = staged_sidecars.commit() {
+        if let Err(rm_err) = std::fs::remove_file(output_path) {
+            tracing::warn!(
+                "failed to remove output {} during sidecar rollback: {rm_err}",
+                output_path.display()
+            );
+        }
+        if let Some(bak) = backup_path.as_deref()
+            && let Err(re) = rename_with_retry(bak, output_path)
+        {
+            tracing::error!(
+                "failed to restore output backup {} to {}: {re}",
+                bak.display(),
+                output_path.display()
+            );
+        }
+        return Err(e);
+    }
+
+    if let Some(bak) = backup_path
+        && let Err(e) = std::fs::remove_file(&bak)
+    {
+        tracing::warn!("failed to remove output backup {}: {e}", bak.display());
+    }
+    Ok(())
 }
 
 fn build_wav_header(sample_rate: u32, data_bytes: u32) -> Result<[u8; 44], ExportError> {
@@ -1990,6 +2149,7 @@ fn export_audio_only_wav(
                     block_frames,
                     &mut clip_scratch,
                     &mut audio_buf[..needed],
+                    cancel,
                 )?;
                 if clip_scratch.capacity() > 65_536 {
                     clip_scratch.clear();
@@ -2049,9 +2209,12 @@ fn export_audio_only_wav(
         return Err(ExportError::Cancelled);
     }
     let staged_sidecars = stage_caption_sidecars(project, settings)?;
-    rename_with_retry(&temp_path, &settings.output_path)?;
-    temp_guard.disarm();
-    staged_sidecars.commit()?;
+    commit_output_and_sidecars(
+        &temp_path,
+        &settings.output_path,
+        &mut temp_guard,
+        staged_sidecars,
+    )?;
     send_progress(total_samples, 1.0, 0.0, true);
     Ok(())
 }
@@ -2167,6 +2330,7 @@ fn export_project_sync_inner(
         project,
         settings,
         &lifetimes,
+        cancel,
         total_frames,
         opened_encoder,
         progress_tx,
@@ -2311,9 +2475,12 @@ fn export_project_sync_inner(
         return Err(ExportError::Cancelled);
     }
     let staged_sidecars = stage_caption_sidecars(project, settings)?;
-    rename_with_retry(&temp_path, &settings.output_path)?;
-    temp_guard.disarm();
-    staged_sidecars.commit()?;
+    commit_output_and_sidecars(
+        &temp_path,
+        &settings.output_path,
+        &mut temp_guard,
+        staged_sidecars,
+    )?;
     emitter.send_progress(total_frames, 1.0, 0.0, true);
     Ok(())
 }

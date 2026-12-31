@@ -347,7 +347,14 @@ impl CubeLut {
             .saturating_mul(self.size)
             .saturating_mul(self.size);
         if self.size < MIN_LUT_3D_SIZE || self.table.len() < expected {
-            return [r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0)];
+            let clamp01 = |v: f32| {
+                if v.is_finite() {
+                    v.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                }
+            };
+            return [clamp01(r), clamp01(g), clamp01(b)];
         }
 
         let inv = self.inv_span();

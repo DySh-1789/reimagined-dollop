@@ -23,13 +23,16 @@ const MALLOC_ALIGN: usize = core::mem::align_of::<usize>();
 
 unsafe impl GlobalAlloc for HostAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if layout.size() == 0 {
+            return core::ptr::null_mut();
+        }
         if layout.align() <= MALLOC_ALIGN {
             return unsafe { malloc(layout.size()) };
         }
-        let Some(padded) = layout
-            .size()
-            .checked_add(layout.align() + core::mem::size_of::<usize>())
-        else {
+        let Some(header_pad) = layout.align().checked_add(core::mem::size_of::<usize>()) else {
+            return core::ptr::null_mut();
+        };
+        let Some(padded) = layout.size().checked_add(header_pad) else {
             return core::ptr::null_mut();
         };
         let raw = unsafe { malloc(padded) };
@@ -37,7 +40,12 @@ unsafe impl GlobalAlloc for HostAlloc {
             return raw;
         }
         let reserved = unsafe { raw.add(core::mem::size_of::<*mut u8>()) };
-        let aligned = unsafe { reserved.add(reserved.align_offset(layout.align())) };
+        let off = reserved.align_offset(layout.align());
+        if off == usize::MAX || off >= layout.align() {
+            unsafe { free(raw) };
+            return core::ptr::null_mut();
+        }
+        let aligned = unsafe { reserved.add(off) };
         // SAFETY: `aligned` is at least one word above `raw` and inside the padded block.
         unsafe { (aligned as *mut *mut u8).sub(1).write(raw) };
         aligned

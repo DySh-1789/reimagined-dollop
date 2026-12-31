@@ -253,11 +253,14 @@ impl Command for ReplaceCaptions {
             if !seen.insert(cue.id) {
                 return Err(EditError::InvalidEdit("duplicate caption id"));
             }
-            if cue.start.0 >= 0 && cue.end > cue.start {
-                let mut c = cue.clone();
-                c.clamp_words_to_bounds();
-                next.push(c);
+            if cue.start.0 < 0 || cue.end <= cue.start {
+                return Err(EditError::InvalidEdit(
+                    "caption cue must have non-negative start and end > start",
+                ));
             }
+            let mut c = cue.clone();
+            c.clamp_words_to_bounds();
+            next.push(c);
         }
         sort_captions(&mut next);
         self.prev_cues = Some(std::mem::replace(&mut project.timeline.captions, next));

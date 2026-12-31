@@ -1231,7 +1231,7 @@ impl VideoDecoderWorker {
                         }
                     };
                     if epoch_stale {
-                        continue;
+                        return;
                     }
                     if already {
                         if is_urgent {

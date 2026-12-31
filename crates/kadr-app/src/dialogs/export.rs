@@ -16,8 +16,12 @@ fn cached_h264_encoders(preference: &[String]) -> Vec<String> {
             return encoders.clone();
         }
     }
+    const MAX_ENCODER_CACHE_ENTRIES: usize = 8;
     let computed = available_h264_encoders(preference);
     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= MAX_ENCODER_CACHE_ENTRIES {
+        guard.clear();
+    }
     guard.entry(preference.to_vec()).or_insert(computed).clone()
 }
 
@@ -124,6 +128,12 @@ impl ExportDialogState {
             let _ = handle.join();
         }
         self.was_running = false;
+    }
+}
+
+impl Drop for ExportDialogState {
+    fn drop(&mut self) {
+        self.cancel_and_join();
     }
 }
 
@@ -316,6 +326,13 @@ pub fn show(
                         ui.label(lang.t("Subtitles:", "Субтитры:"));
                         let cue_count = project.timeline.captions.len();
                         let has_captions = cue_count > 0;
+                        if !has_captions {
+                            dlg.settings.export_srt_sidecar = false;
+                            dlg.settings.export_ass_sidecar = false;
+                            dlg.settings.burn_in_captions = false;
+                        } else if project.timeline.captions_hidden {
+                            dlg.settings.burn_in_captions = false;
+                        }
                         ui.horizontal(|ui| {
                             ui.add_enabled_ui(has_captions, |ui| {
                                 ui.checkbox(
@@ -402,18 +419,36 @@ pub fn show(
                                 dlg.settings.output_path = PathBuf::from(path_str);
                             }
                             if ui.button(lang.t("Browse...", "Обзор...")).clicked() {
-                                let picked = if dlg.settings.audio_only_wav {
+                                let fallback_name = if dlg.settings.audio_only_wav {
+                                    "export.wav"
+                                } else {
+                                    "export.mp4"
+                                };
+                                let file_name = dlg
+                                    .settings
+                                    .output_path
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .filter(|n| !n.is_empty())
+                                    .unwrap_or(fallback_name);
+                                let mut dialog = if dlg.settings.audio_only_wav {
                                     rfd::FileDialog::new()
                                         .add_filter("WAV Audio", &["wav"])
-                                        .set_file_name("export.wav")
-                                        .save_file()
+                                        .set_file_name(file_name)
                                 } else {
                                     rfd::FileDialog::new()
                                         .add_filter("MP4 Video", &["mp4"])
-                                        .set_file_name("export.mp4")
-                                        .save_file()
+                                        .set_file_name(file_name)
                                 };
-                                if let Some(p) = picked {
+                                if let Some(parent) = dlg
+                                    .settings
+                                    .output_path
+                                    .parent()
+                                    .filter(|p| !p.as_os_str().is_empty())
+                                {
+                                    dialog = dialog.set_directory(parent);
+                                }
+                                if let Some(p) = dialog.save_file() {
                                     dlg.settings.output_path = p;
                                 }
                             }

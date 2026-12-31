@@ -231,7 +231,7 @@ pub struct PlaybackEngine {
     repaint: RepaintCallback,
 
     /// Background reaper dropping evicted `VideoDecoderWorker`s off the UI thread.
-    reaper_tx: Option<mpsc::Sender<VideoDecoderWorker>>,
+    reaper_tx: Option<mpsc::SyncSender<VideoDecoderWorker>>,
     reaper_thread: Option<JoinHandle<()>>,
     /// Dedicated background thread for lazy image loading (replaces rayon).
     img_loader_tx: Option<mpsc::Sender<ImageLoadReq>>,
@@ -683,8 +683,10 @@ impl PlaybackEngine {
         self.frame_cache.lock().clear_and_bump_epoch();
         self.image_cache.lock().clear();
         self.failed_images.lock().clear();
+        self.loading_images.lock().clear();
         self.audio_shared.audio_chunks.lock().clear();
         self.audio_shared.failed_audio.write().clear();
+        self.audio_shared.protected_audio.write().clear();
         self.audio_shared.audio_dec_queue.clear_all();
         self.last_decode_schedule = None;
         self.cached_snapshot = None;
@@ -886,6 +888,7 @@ impl PlaybackEngine {
             .playing_unity
             .store(false, Ordering::Release);
         self.sink.set_playing(false);
+        self.audio_shared.protected_audio.write().clear();
         self.audio_shared.notify_feed();
     }
 

@@ -46,6 +46,8 @@ pub enum ValidationError {
     NonPositiveClipDuration(ClipId),
     #[error("clip {0:?} has negative timeline_start or source_in")]
     NegativeTimestamp(ClipId),
+    #[error("clip {0:?} has overflowing timestamp or duration")]
+    TimestampOverflow(ClipId),
     #[error("clip {0:?} has non-positive speed")]
     InvalidSpeed(ClipId),
     #[error("clip {0:?} references missing media asset")]
@@ -262,12 +264,23 @@ impl Track {
                 }
                 _ => {}
             }
-            if !asset.is_image && clip.source_end() > asset.duration {
-                return Err(ValidationError::ExceedsMediaDuration(clip.id));
+            if clip.checked_timeline_end().is_none() {
+                return Err(ValidationError::TimestampOverflow(clip.id));
+            }
+            if !asset.is_image {
+                let src_end = clip
+                    .checked_source_end()
+                    .ok_or(ValidationError::TimestampOverflow(clip.id))?;
+                if src_end > asset.duration {
+                    return Err(ValidationError::ExceedsMediaDuration(clip.id));
+                }
             }
             if i > 0 {
                 let prev = &self.clips[i - 1];
-                if prev.timeline_end() > clip.timeline_start {
+                let prev_end = prev
+                    .checked_timeline_end()
+                    .ok_or(ValidationError::TimestampOverflow(prev.id))?;
+                if prev_end > clip.timeline_start {
                     return Err(ValidationError::ClipOverlap(prev.id, clip.id));
                 }
             }
@@ -305,10 +318,16 @@ impl Track {
                 .get(right.source)
                 .ok_or(ValidationError::MissingMedia(right.id))?;
 
-            if !left_asset.is_image
-                && left.source_end() + right_half.scale(left.speed) > left_asset.duration
-            {
-                return Err(ValidationError::InsufficientTransitionHandles(tr.id));
+            if !left_asset.is_image {
+                let Some(needed_end) = left
+                    .checked_source_end()
+                    .and_then(|e| e.checked_add(right_half.scale(left.speed)))
+                else {
+                    return Err(ValidationError::InsufficientTransitionHandles(tr.id));
+                };
+                if needed_end > left_asset.duration {
+                    return Err(ValidationError::InsufficientTransitionHandles(tr.id));
+                }
             }
             if !right_asset.is_image && right.source_in < left_half.scale(right.speed) {
                 return Err(ValidationError::InsufficientTransitionHandles(tr.id));
@@ -572,8 +591,8 @@ impl Timeline {
         }
         if delta.0 < 0 {
             let remove_dur = Time(delta.0.saturating_neg());
-            let remove_start = Time((pivot.0 - remove_dur.0).max(0));
-            let actual_dur = pivot - remove_start;
+            let remove_start = Time(pivot.0.saturating_sub(remove_dur.0).max(0));
+            let actual_dur = pivot.saturating_sub(remove_start);
             if actual_dur.0 > 0 {
                 self.shift_captions_for_removed_spans(&[(remove_start, actual_dur)]);
             }
@@ -595,6 +614,84 @@ impl Timeline {
             }
         }
         self.captions.sort_by_key(|c| (c.start, c.end, c.id));
+    }
+
+    /// Shifts and trims title overlays when timeline intervals `[start, start + dur)` are removed.
+    pub fn shift_titles_for_removed_spans(&mut self, removed_spans: &[(Time, Time)]) {
+        if self.titles.is_empty() || removed_spans.is_empty() {
+            return;
+        }
+        let mut intervals: Vec<(Time, Time)> = removed_spans
+            .iter()
+            .filter(|(_, dur)| dur.0 > 0)
+            .map(|&(s, dur)| (s.max(Time::ZERO), s.max(Time::ZERO).saturating_add(dur)))
+            .collect();
+        if intervals.is_empty() {
+            return;
+        }
+        intervals.sort_by_key(|&(s, e)| (s, e));
+        let mut merged: Vec<(Time, Time)> = Vec::with_capacity(intervals.len());
+        for (s, e) in intervals {
+            if let Some(last) = merged.last_mut()
+                && s <= last.1
+            {
+                last.1 = last.1.max(e);
+            } else {
+                merged.push((s, e));
+            }
+        }
+        let map_time = |t: Time| -> Time {
+            let mut removed = Time::ZERO;
+            for &(rs, re) in &merged {
+                if t <= rs {
+                    break;
+                } else if t >= re {
+                    removed = removed.saturating_add(re.saturating_sub(rs));
+                } else {
+                    removed = removed.saturating_add(t.saturating_sub(rs));
+                    break;
+                }
+            }
+            Time(t.0.saturating_sub(removed.0).max(0))
+        };
+        let mut next = Vec::with_capacity(self.titles.len());
+        for mut title in std::mem::take(&mut self.titles) {
+            let old_end = title.end();
+            let new_start = map_time(title.start);
+            let new_end = map_time(old_end);
+            if new_end <= new_start {
+                continue;
+            }
+            title.start = new_start;
+            title.duration = new_end.saturating_sub(new_start);
+            next.push(title);
+        }
+        next.sort_by_key(|t| (t.start, t.duration, t.id));
+        self.titles = next;
+    }
+
+    /// Shifts title overlays at or after `pivot` by `delta`.
+    pub fn shift_titles_after(&mut self, pivot: Time, delta: Time) {
+        if self.titles.is_empty() || delta == Time::ZERO {
+            return;
+        }
+        if delta.0 < 0 {
+            let remove_dur = Time(delta.0.saturating_neg());
+            let remove_start = Time(pivot.0.saturating_sub(remove_dur.0).max(0));
+            let actual_dur = pivot.saturating_sub(remove_start);
+            if actual_dur.0 > 0 {
+                self.shift_titles_for_removed_spans(&[(remove_start, actual_dur)]);
+            }
+            return;
+        }
+        for title in &mut self.titles {
+            if title.start >= pivot {
+                title.start = title.start.saturating_add(delta);
+            } else if title.end() > pivot {
+                title.duration = title.duration.saturating_add(delta);
+            }
+        }
+        self.titles.sort_by_key(|t| (t.start, t.duration, t.id));
     }
 
     /// Returns sorted, deduplicated caption start and end timestamps in seconds for semantic snapping.

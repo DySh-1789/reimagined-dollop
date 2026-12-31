@@ -103,13 +103,13 @@ impl Transition {
     }
 
     pub fn right_half(&self) -> Time {
-        Time(self.duration.0 - self.duration.0 / 2)
+        Time(self.duration.0.saturating_sub(self.duration.0 / 2))
     }
 
     /// Returns `[start, end)` timeline span centered on `junction`.
     pub fn span_at_junction(&self, junction: Time) -> (Time, Time) {
-        let start = junction - self.left_half();
-        let end = junction + self.right_half();
+        let start = junction.saturating_sub(self.left_half());
+        let end = junction.saturating_add(self.right_half());
         (start, end)
     }
 }

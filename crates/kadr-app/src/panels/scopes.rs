@@ -440,10 +440,10 @@ fn draw_histogram(
             let py = rect.bottom() - norm * rect.height();
             pts_scratch.push(Pos2::new(x, py));
         }
-        painter.add(egui::Shape::line(
-            pts_scratch.clone(),
-            Stroke::new(1.4, color),
-        ));
+        let stroke = Stroke::new(1.4, color);
+        for w in pts_scratch.windows(2) {
+            painter.line_segment([w[0], w[1]], stroke);
+        }
     };
 
     draw_channel(y, Color32::from_rgba_unmultiplied(226, 232, 240, 170));
